@@ -255,7 +255,16 @@ void checkWiFi() {
 
 void setup() {
   delay(1000);
+#if ARDUINO_USB_CDC_ON_BOOT
+  // Native USB serial: with the port plugged in but unread, every write waits
+  // out the TX timeout, which stalled boot ~45 s. Never block; the larger
+  // buffer (default 256) keeps bursts intact while a monitor is reading.
+  Serial.setTxBufferSize(4096);
+#endif
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+#endif
   delay(1000);
   Serial.println("=== Starting setup ===");
 
