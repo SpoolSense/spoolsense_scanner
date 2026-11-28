@@ -283,7 +283,7 @@ private:
 
     // Write batch tracking: prevents tag re-reads during batched writes
     volatile bool suppressReDetection_ = false;
-    // Set by requestCurrentSpool() / unverified raw write: the next detect of
+    // Set by forceRescan() / requestCurrentSpool() / unverified raw write: the next detect of
     // the current tag must be read, not deduped. Cleared when a read starts.
     volatile bool forceReread_ = false;
     char suppressReDetectionUid_[17] = {0};

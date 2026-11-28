@@ -2002,14 +2002,11 @@ bool NFCManager::validateWriteUid(const char* expectedUid, const char* writeType
 }
 
 void NFCManager::forceRescan() {
+    // Re-read the tag after a write. present stays true: clearing it stalled
+    // the rest of a write batch (processWriteQueue() needs it while
+    // suppression skips the re-read), so the read waits for the batch instead.
     if (xSemaphoreTake(tagMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        currentSpool.present = false;
-        // Forget the tag as "last seen" too, so the next poll really re-reads
-        // it. With removal debounced (3 missed detects), a tag that stays on
-        // the reader never clears lastSeenValid by itself, and the duplicate
-        // check (incl. the 3 s prefix cooldown) would skip it for good.
-        lastSeenValid = false;
-        lastSeenUidLength = 0;
+        forceReread_ = true;
         xSemaphoreGive(tagMutex);
     }
 }
