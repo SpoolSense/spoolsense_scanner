@@ -489,7 +489,8 @@ const char OPENTAG3D_WRITER_HTML[] PROGMEM = R"rawliteral(
         }
         if (modifiers && modifiers.toUpperCase() === suffix) baseMaterial = baseMaterial.substring(0, dash);
       }
-      baseMaterial = baseMaterial.substring(0, 5);
+      // The tag trims trailing spaces on read, so drop them here too
+      baseMaterial = baseMaterial.substring(0, 5).replace(/\s+$/, '');
 
       var body = {
         uid: uid || '',
@@ -560,6 +561,7 @@ const char OPENTAG3D_WRITER_HTML[] PROGMEM = R"rawliteral(
           if (status.tag_kind !== 'OpenTag3D' || !status.opentag3d) return false;
           var ot = status.opentag3d;
           return ot.base_material === payload.base_material &&
+                 (ot.modifiers || '') === (payload.material_modifiers || '') &&
                  ot.manufacturer === payload.manufacturer &&
                  ot.target_weight_g === payload.target_weight_g;
         },
