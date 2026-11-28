@@ -627,6 +627,7 @@ void NFCManager::clearSelectedUid() {
 }
 
 void NFCManager::handleNewTag(uint8_t* uid, uint8_t uidLength) {
+    forceReread_ = false;
     Serial.println("NFCManager: New spool detected, reading tag...");
     SCAN_PHASE(10);
     TagScanResult scan = classifyTag(uid, uidLength);
@@ -1927,7 +1928,7 @@ bool NFCManager::writeRawTag(const NFCWriteRequest& request) {
     currentSpool.tag_data_valid = true;
     currentSpool.blank_tag_present = false;
     currentSpool.kind = TagKind::OpenPrintTag;
-    lastSeenValid = false;
+    forceReread_ = true;  // unverified: replace the in-memory copy with a real read
     addToRecentSpoolsLocked();
     sendOpenPrintTagMessage();
     xSemaphoreGive(tagMutex);
@@ -2682,10 +2683,10 @@ void NFCManager::markRequestCompleted(uint32_t request_id) {
 }
 
 bool NFCManager::isDuplicateSpool(const uint8_t* uid, uint8_t uid_length) {
-    // Benign race: reads lastSeenValid/lastSeenUid without mutex. These are only
-    // written by the scan task (same task calling this), so no torn reads.
-    // requestCurrentSpool() can clear lastSeenValid, but worst case we do
-    // one extra NFC read — no correctness issue.
+    if (forceReread_) return false;
+
+    // Reads lastSeen* without the mutex: only the scan task (this caller) writes
+    // them. Other tasks request a fresh read through forceReread_, checked first.
 
     // Even if lastSeenValid is false (cleared by setupRF recovery), check if the
     // current spool UID matches — avoids re-processing the same tag as GenericUid
@@ -2693,13 +2694,18 @@ bool NFCManager::isDuplicateSpool(const uint8_t* uid, uint8_t uid_length) {
     if (!lastSeenValid && currentSpool.present &&
         uid_length == currentSpool.uid_length &&
         memcmp(uid, currentSpool.uid, uid_length) == 0) {
-        // Still the current tag: mark it seen again. Otherwise lastSeenValid
-        // stays false while the tag sits there, and every cycle does a full
-        // reset (de-powering the tag) and logs "Tag detected!" again.
-        memcpy(lastSeenUid, uid, uid_length);
-        lastSeenUidLength = uid_length;
-        lastSeenValid = true;
-        lastSeenMs = millis();
+        // Still the current tag: mark it seen again, or every cycle does a full
+        // reset (de-powering the tag) and logs "Tag detected!" again. Re-check
+        // under the mutex so a refresh requested meanwhile is not overwritten.
+        if (xSemaphoreTake(tagMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (!lastSeenValid && !forceReread_) {
+                memcpy(lastSeenUid, uid, uid_length);
+                lastSeenUidLength = uid_length;
+                lastSeenValid = true;
+                lastSeenMs = millis();
+            }
+            xSemaphoreGive(tagMutex);
+        }
         return true;
     }
 
@@ -2725,9 +2731,7 @@ bool NFCManager::isDuplicateSpool(const uint8_t* uid, uint8_t uid_length) {
 
 void NFCManager::requestCurrentSpool() {
     if (xSemaphoreTake(tagMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        lastSeenValid = false;
-        memset(lastSeenUid, 0, sizeof(lastSeenUid));
-        lastSeenUidLength = 0;
+        forceReread_ = true;
         xSemaphoreGive(tagMutex);
     }
 }
