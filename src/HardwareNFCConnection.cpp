@@ -5,6 +5,12 @@
 #include <cstring>
 #include <esp_task_wdt.h>
 
+// NTAG FAST_READ in readISO14443Pages. -DPN5180_FAST_READ=0 falls back to 4-page block reads
+// (the pre-FAST_READ behavior), for A/B comparison on the bench.
+#ifndef PN5180_FAST_READ
+#define PN5180_FAST_READ 1
+#endif
+
 // NFCScanTask feeds the task watchdog once per scan-loop iteration, but a
 // single iteration can legally grind for minutes when RF operations fail
 // slowly (each BUSY/IRQ wait is bounded at 1-2s) across a multi-block read
@@ -162,6 +168,9 @@ bool HardwareNFCConnection::begin() {
     if (busyLow) {
         logBuf.logPrintf("HardwareNFCConnection: BUSY went LOW after %lums\n", millis() - start);
     }
+    // BUSY reads low right after RST is released (0 ms), before the chip can take a command.
+    // Let it boot first: the first SPI command used to rely on slow NSS delays to get through.
+    delay(PN5180_BOOT_WAIT_MS);
 
     // IDLE_IRQ_STAT (bit 2) confirms RF initialization complete; without it, transceive fails
     start = millis();
@@ -236,6 +245,7 @@ bool HardwareNFCConnection::hardwareReset() {
         }
         delay(1);
     }
+    delay(PN5180_BOOT_WAIT_MS);  // same settle wait as begin(): BUSY low is not "booted"
 
     // Wait for IDLE IRQ with timeout
     start = millis();
@@ -260,6 +270,7 @@ bool HardwareNFCConnection::setupRF() {
     // RF reconfiguration sequence: turn off field to clear stale state from previous protocol
     // (matters when switching between ISO15693 and ISO14443A detection loops)
     nfc_->setRF_off();
+    const uint32_t rfOffAt = micros();
 
     // SYSTEM_CONFIG bits [2:0] control state machine: mask to 000 = Idle/StopCom (safe state)
     nfc_->writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8);
@@ -269,6 +280,13 @@ bool HardwareNFCConnection::setupRF() {
 
     // Config 0x0d/0x8d = ISO15693 (15.4kHz tuning); returns false on comms failure only
     if (!nfc_->loadRFConfig(0x0d, 0x8d)) return false;
+
+    // Keep the field off >= 5.1 ms so tags drop back to their idle state (5 ms is too
+    // short per jef-sure/esp32-component-pn5180). The per-poll chip reset used to
+    // provide this; the shortened SPI delays no longer guarantee it by themselves.
+    while ((uint32_t)(micros() - rfOffAt) < 5100) {
+        delayMicroseconds(100);
+    }
     if (!nfc_->setRF_on()) return false;
 
     // Set SYSTEM_CONFIG bits [2:0] to 011 = Transceive mode (required for tag reads/writes)
@@ -299,11 +317,28 @@ bool HardwareNFCConnection::detectTag(uint8_t* uid, uint8_t* uidLength) {
 
     // Fallback to ISO14443A for 4-byte and 7-byte tags (NTAG, MIFARE, etc.)
     // Dual-protocol scanner allows PN5180 (ISO15693) + PN532 (ISO14443A only) to coexist
-    if (iso14443a_) {
-        iso14443a_->setupRF();
+    if (iso14443a_ && iso14443a_->switchToTypeA()) {
+        // The ISO15693 inventory above ran with the ISO15693 configuration. Moving to ISO14443A
+        // cycles the field (off >= 5.1 ms, load config, on, 5.1 ms guard), as other PN5180
+        // drivers do. activateTypeA() reloads the config with the field on (needed for MIFARE Classic).
         // activateTypeA populates response: [0..1]=ATQA, [2]=SAK, [3..9]=UID (4, 7, or 10 bytes)
         uint8_t response[10] = {0};
         uint8_t uidLen = iso14443a_->activateTypeA(response, 1);
+#if defined(NFC_TIMING_LOG) && NFC_TIMING_LOG
+        {   // Log only when the stage or receive length changes, so an empty reader stays quiet
+            static uint8_t lastStage = 0xFF;
+            static uint16_t lastLen = 0xFFFF;
+            static uint8_t lastErr = 0xFF;
+            const uint8_t err = (uint8_t)((iso14443a_->lastRxStatus >> 16) & 0x7);  // RX_STATUS bits 16-18
+            if (iso14443a_->activateStage != lastStage || iso14443a_->lastRxWaitLen != lastLen || err != lastErr) {
+                lastStage = iso14443a_->activateStage;
+                lastLen = iso14443a_->lastRxWaitLen;
+                lastErr = err;
+                LogBuffer::getInstance().logPrintf("PN5180: activate stage=%u rxwait=%u rxerr=%u uidLen=%u\n",
+                                                   lastStage, lastLen, err, uidLen);
+            }
+        }
+#endif
         if (uidLen >= 4) {
             // Reject spurious activations: ATQA/SAK all 0xFF or UID all 0x00 or 0xFF (transceiver noise)
             if ((response[0] == 0xFF && response[1] == 0xFF) ||
@@ -336,6 +371,9 @@ bool HardwareNFCConnection::detectTag(uint8_t* uid, uint8_t* uidLength) {
                         }
                     }
                 }
+
+                // GET_VERSION answering means NTAG21x / Ultralight EV1, which support FAST_READ.
+                fastReadOk_ = lastVersionValid_;
 
                 // Don't halt — keep tag active for subsequent page reads.
                 // readISO14443Pages will skip re-activation when tagSessionActive_ is set.
@@ -382,9 +420,58 @@ uint16_t HardwareNFCConnection::readISO14443Pages(uint8_t startPage, uint8_t pag
         }
     }
 
+    extern volatile uint32_t g_nfcScanPhasePage;
+
+    // NTAG21x FAST_READ: one exchange per up-to-96 pages instead of one per 4 pages. Each PN5180
+    // exchange costs ~8 SPI transactions, so this is the bulk of the read time. On any failure,
+    // fall back to block reads for this tag (after re-activating it, as the failed command may
+    // have dropped it out of the active state).
+    if (PN5180_FAST_READ && fastReadOk_ && pageCount > 4) {
+        bool fastOk = true;
+        for (int page = startPage; page < startPage + pageCount && fastOk; ) {
+            feedTaskWatchdog();
+            g_nfcScanPhasePage = page;
+            int n = startPage + pageCount - page;
+            if (n > 96) n = 96;
+            fastOk = iso14443a_->ntagFastRead((uint8_t)page, (uint8_t)(page + n - 1),
+                                              buffer + (page - startPage) * 4);
+            if (fastOk) page += n;
+        }
+        if (fastOk) {
+            if (!keepSession) {
+                iso14443a_->mifareHalt();
+                tagSessionActive_ = false;
+            }
+            return totalBytes;
+        }
+        fastReadOk_ = false;
+        LogBuffer::getInstance().logPrintf(
+            "PN5180: FAST_READ failed (stage=%u, rx=%u bytes, irq=0x%08lX, rxstatus=0x%08lX, pages %d-%d), using block reads for this tag\n",
+            iso14443a_->fastReadFailStage, iso14443a_->fastReadRxLen,
+            (unsigned long)iso14443a_->fastReadIrq, (unsigned long)iso14443a_->fastReadRxStatus,
+            (int)startPage, (int)(startPage + pageCount - 1));
+        // A tag that took the command but whose reply we rejected is still ACTIVE and ignores
+        // WUPA, so cycle the field: that returns it to idle.
+        uint8_t response[10] = {0};
+        uint8_t uidLen = 0;
+        if (iso14443a_->switchToTypeA())
+            uidLen = iso14443a_->activateTypeA(response, 1);
+        if (uidLen < 4) {
+            LogBuffer::getInstance().logPrintf("PN5180: tag reactivation after FAST_READ failed\n");
+            tagSessionActive_ = false;
+            return 0;
+        }
+        // The tag may have been swapped meanwhile: only go on with the one we were reading.
+        if (uidLen != currentUidLen_ || memcmp(response + 3, currentUid_, uidLen) != 0) {
+            LogBuffer::getInstance().logPrintf("PN5180: a different tag answered after FAST_READ failed\n");
+            tagSessionActive_ = false;
+            return 0;
+        }
+        tagSessionActive_ = true;
+    }
+
     // mifareBlockRead reads 16 bytes (4 pages) per call; read in 4-page chunks starting from startPage
     uint16_t bytesRead = 0;
-    extern volatile uint32_t g_nfcScanPhasePage;
     for (uint8_t page = startPage; page < startPage + pageCount; page += 4) {
         feedTaskWatchdog();
         g_nfcScanPhasePage = page;
@@ -489,7 +576,8 @@ bool HardwareNFCConnection::writeISO14443Pages(uint8_t startPage, uint8_t pageCo
 }
 
 void HardwareNFCConnection::setCurrentUid(const uint8_t* uid, uint8_t length) {
-    memcpy(currentUid_, uid, length < 8 ? length : 8);
+    currentUidLen_ = length < 8 ? length : 8;
+    memcpy(currentUid_, uid, currentUidLen_);
     readCacheValid_ = false;  // new tag invalidates cached page reads
 }
 
@@ -604,7 +692,16 @@ void HardwareNFCConnection::logDiagnostics() {
 
 bool HardwareNFCConnection::mifareAuthenticate(uint8_t blockNo, uint8_t keyType, const uint8_t* key) {
     if (!iso14443a_) return false;
-    return iso14443a_->mifareAuthenticate(blockNo, keyType, key, currentUid_, 4);
+    const bool ok = iso14443a_->mifareAuthenticate(blockNo, keyType, key, currentUid_, 4);
+    if (!ok) {
+        // Put the chip's status byte in the web log (0xFF = the SPI exchange itself failed).
+        // 0x02 means the tag did not answer. A MIFARE tag also stays silent on a wrong key, so
+        // that value does not tell a wrong key from an RF problem.
+        LogBuffer::getInstance().logPrintf("PN5180: MFC auth block %u failed (status=0x%02X, spi=%s, uid=%02X%02X%02X%02X)\n",
+            blockNo, iso14443a_->mfcLastResponse, iso14443a_->mfcLastTransceiveOk ? "ok" : "fail",
+            currentUid_[0], currentUid_[1], currentUid_[2], currentUid_[3]);
+    }
+    return ok;
 }
 
 bool HardwareNFCConnection::mifareClassicRead(uint8_t blockNo, uint8_t* buffer) {

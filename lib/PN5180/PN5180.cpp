@@ -453,6 +453,8 @@ bool PN5180::mfcAuthenticate(const uint8_t *key, uint8_t keyType, uint8_t blockN
 
   uint8_t response = 0xFF;
   bool ok = transceiveCommand(cmd, 13, &response, 1);
+  mfcLastResponse = response;
+  mfcLastTransceiveOk = ok;
 
   if (!ok || response != 0x00) {
     Serial.printf("PN5180: mfcAuthenticate block %d failed (ok=%d resp=0x%02X)\n", blockNo, ok, response);
@@ -575,6 +577,10 @@ status register contain information on the exception.
 // within one 50ms scan cycle.
 static volatile bool pn5180_busWedged = false;
 
+// Longest a single BUSY handshake step may take before the bus is declared wedged. Commands
+// finish in a few ms; 1000 ms meant a wedge stalled the scan task for a full second.
+static const unsigned long PN5180_BUSY_TIMEOUT_MS = 100;
+
 static PN5180::TimeoutLogSink pn5180_timeoutSink = nullptr;
 
 void PN5180::setTimeoutLogSink(TimeoutLogSink sink) {
@@ -583,12 +589,19 @@ void PN5180::setTimeoutLogSink(TimeoutLogSink sink) {
 
 // One line per handshake timeout, routed through the installed sink so the
 // application can mirror it into its web log (#293).
+// The command being sent is appended (opcode / first parameter, e.g. 0x04/0x1D = READ_REGISTER
+// of register 0x1D; for MFC_AUTHENTICATE the block number) so a stall can be tied to the command
+// that caused it.
+static uint8_t pn5180_lastCmd[2] = {0, 0};
+
 static void logBusyTimeout(const char* phase) {
+  char msg[56];
+  snprintf(msg, sizeof(msg), "%s cmd=0x%02X/0x%02X", phase, pn5180_lastCmd[0], pn5180_lastCmd[1]);
   if (pn5180_timeoutSink) {
-    pn5180_timeoutSink(phase);
+    pn5180_timeoutSink(msg);
   } else {
     Serial.print("PN5180: TIMEOUT ");
-    Serial.println(phase);
+    Serial.println(msg);
   }
 }
 
@@ -602,6 +615,17 @@ bool PN5180::isBusWedged() {
 
 bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_t *recvBuffer, size_t recvBufferLen) {
   if (pn5180_busWedged) return false;
+  pn5180_lastCmd[0] = sendBufferLen > 0 ? sendBuffer[0] : 0;
+  // Second byte for the timeout log: the register address for register commands. For
+  // MFC_AUTHENTICATE sendBuffer[1] is the first key byte, so log the block number instead.
+  if (pn5180_lastCmd[0] == 0x0C)
+    pn5180_lastCmd[1] = sendBufferLen > 8 ? sendBuffer[8] : 0;
+  else
+    pn5180_lastCmd[1] = sendBufferLen > 1 ? sendBuffer[1] : 0;
+  // MFC_AUTHENTICATE (0x0C) runs the whole Crypto1 exchange with the tag while BUSY stays high,
+  // which can legitimately exceed the short limit when the tag answers slowly (bench: a Bambu
+  // tag timed out at 100 ms). Every other command keeps the short limit.
+  const unsigned long busyTimeoutMs = (pn5180_lastCmd[0] == 0x0C) ? 1000UL : PN5180_BUSY_TIMEOUT_MS;
 
   // Hold the board-level recursive guard for the complete logical command,
   // including all bounded BUSY waits. This prevents the TFT or PN532 from
@@ -624,7 +648,7 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
   {
     unsigned long t = millis();
     while (LOW != digitalRead(PN5180_BUSY)) { // wait until busy is low
-      if (millis() - t > 1000) {
+      if (millis() - t > busyTimeoutMs) {
         logBusyTimeout("BUSY-LOW pre-send");
         pn5180_busWedged = true;
         return false;
@@ -632,7 +656,11 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
     }
   }
   // 1.
-  digitalWrite(PN5180_NSS, LOW); delay(2);
+  // History: a 1 ms delay here made the first command after reset time out on BUSY-HIGH
+  // (ESP32-S3 @ 7 MHz, bench 2026-11-25) because the chip had not booted yet; the reset paths
+  // now wait PN5180_BOOT_WAIT_MS, so no fixed NSS delay is needed (see PN5180.h).
+  digitalWrite(PN5180_NSS, LOW);
+  if (PN5180_SEND_NSS_LOW_US) delayMicroseconds(PN5180_SEND_NSS_LOW_US);
   // 2.
   for (size_t i=0; i<sendBufferLen; i++) {
     pn5180_spi.transfer(sendBuffer[i]);
@@ -641,7 +669,7 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
   {
     unsigned long t = millis();
     while(HIGH != digitalRead(PN5180_BUSY)) {  // wait until BUSY is high
-      if (millis() - t > 1000) {
+      if (millis() - t > busyTimeoutMs) {
         logBusyTimeout("BUSY-HIGH post-send");
         digitalWrite(PN5180_NSS, HIGH);
         pn5180_busWedged = true;
@@ -650,12 +678,13 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
     }
   }
   // 4.
-  digitalWrite(PN5180_NSS, HIGH); delay(1);
+  digitalWrite(PN5180_NSS, HIGH);
+  if (PN5180_SEND_NSS_HIGH_US) delayMicroseconds(PN5180_SEND_NSS_HIGH_US);
   // 5.
   {
     unsigned long t = millis();
     while (LOW != digitalRead(PN5180_BUSY)) { // wait until BUSY is low
-      if (millis() - t > 1000) {
+      if (millis() - t > busyTimeoutMs) {
         logBusyTimeout("BUSY-LOW post-send");
         pn5180_busWedged = true;
         return false;
@@ -669,7 +698,10 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
   PN5180DEBUG(F("Receiving SPI frame...\n"));
 
   // 1.
-  digitalWrite(PN5180_NSS, LOW); delay(2);
+  // The receive phase used to wait 2 ms here. A full ms is not needed (tueddy/PN5180-Library has
+  // none), but a rare "BUSY-LOW post-recv" wedge appeared once with no delay at all, so keep a
+  // short setup time before clocking data out: 100 us is nearly free.
+  digitalWrite(PN5180_NSS, LOW); delayMicroseconds(PN5180_RECV_NSS_LOW_US);
   // 2.
   for (size_t i=0; i<recvBufferLen; i++) {
     recvBuffer[i] = pn5180_spi.transfer(0xff);
@@ -678,7 +710,7 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
   {
     unsigned long t = millis();
     while(HIGH != digitalRead(PN5180_BUSY)) {  // wait until BUSY is high
-      if (millis() - t > 1000) {
+      if (millis() - t > busyTimeoutMs) {
         logBusyTimeout("BUSY-HIGH post-recv");
         pn5180_busWedged = true;
         digitalWrite(PN5180_NSS, HIGH);
@@ -687,12 +719,12 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
     }
   }
   // 4.
-  digitalWrite(PN5180_NSS, HIGH); delay(1);
+  digitalWrite(PN5180_NSS, HIGH);
   // 5.
   {
     unsigned long t = millis();
     while(LOW != digitalRead(PN5180_BUSY)) {  // wait until BUSY is low
-      if (millis() - t > 1000) {
+      if (millis() - t > busyTimeoutMs) {
         logBusyTimeout("BUSY-LOW post-recv");
         pn5180_busWedged = true;
         return false;
@@ -717,9 +749,9 @@ bool PN5180::transceiveCommand(uint8_t *sendBuffer, size_t sendBufferLen, uint8_
  */
 bool PN5180::reset() {
   digitalWrite(PN5180_RST, LOW);  // at least 10us required
-  delay(10);
-  digitalWrite(PN5180_RST, HIGH); // 2ms to ramp up required
-  delay(10);
+  delay(1);
+  digitalWrite(PN5180_RST, HIGH); // 2ms to ramp up required; boot measured ~4-7 ms, IDLE IRQ polled below
+  delay(PN5180_BOOT_WAIT_MS);     // no SPI command before the chip has booted
   clearBusWedged();  // fresh chip state — allow transactions again
 
   unsigned long t = millis();

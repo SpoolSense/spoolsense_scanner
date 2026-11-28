@@ -32,10 +32,38 @@ public:
 
 private:
   uint16_t rxBytesReceived();
+  // Polls the receive length until `expected` bytes have arrived or budgetUs has passed, and
+  // returns the last length seen. A frame needs ~0.5-1.5 ms on air; a single read straight after
+  // sendData() only worked while every SPI transaction took ~3 ms.
+  uint16_t waitForRxBytes(uint16_t expected, uint32_t budgetUs);
 public:
+  // Diagnostics: how far the last activateTypeA() got (the step it was attempting when it
+  // returned; 99 = completed) and the last receive length waitForRxBytes() saw.
+  uint8_t activateStage = 0;
+  uint16_t lastRxWaitLen = 0;
+  // RX_STATUS as read by the last wait; bits 16-18 are the data-integrity / protocol / collision
+  // error flags, which waitForRxBytes() treats as a failed reception.
+  uint32_t lastRxStatus = 0;
+private:
+public:
+  // Switch the field from another protocol to ISO14443A the way other PN5180 drivers do:
+  // field off for >= 5.1 ms (cards fall back to idle), load the TypeA configuration, field on,
+  // then a 5.1 ms guard time before the first command. activateTypeA() then loads the
+  // configuration once more with the field on (see there).
+  bool switchToTypeA();
   // Mifare TypeA
   uint8_t activateTypeA(uint8_t *buffer, uint8_t kind);
   bool mifareBlockRead(uint8_t blockno,uint8_t *buffer);
+  // NTAG21x / Ultralight EV1 FAST_READ (0x3A): reads startPage..endPage (inclusive) in one
+  // exchange into buffer ((endPage-startPage+1)*4 bytes, at most 100 pages). Returns false on
+  // NAK, timeout or short/garbled reply; the tag may need re-activation afterwards.
+  bool ntagFastRead(uint8_t startPage, uint8_t endPage, uint8_t *buffer);
+  // Why the last ntagFastRead() failed, for diagnostics: stage 1 = send failed, 2 = reply length
+  // differs from expected (fastReadRxLen), 3 = general-error IRQ (fastReadIrq), 4 = readData failed.
+  uint8_t fastReadFailStage = 0;
+  uint16_t fastReadRxLen = 0;
+  uint32_t fastReadIrq = 0;
+  uint32_t fastReadRxStatus = 0;  // RX_STATUS of the failed attempt (error flags in bits 16-18)
   uint8_t mifareBlockWrite16(uint8_t blockno, uint8_t *buffer);
   bool mifareBlockWrite4(uint8_t pageno, const uint8_t *data);
   bool mifareHalt();

@@ -577,11 +577,21 @@ bool NFCManager::prepareRF() {
         attemptRecovery();
     }
 
-    // Full hardware reset only when no tag present — reset cuts RF, de-powering passive tags
-    if (!lastSeenValid) {
+    // Full hardware reset only when no tag present — reset cuts RF, de-powering passive tags.
+    // Readers whose setupRF() already restores a clean state skip it and are reset
+    // only when setupRF() fails (retry below).
+    bool didReset = false;
+    if (!lastSeenValid && connection_->resetEveryIdlePoll()) {
         connection_->reset();
+        didReset = true;
     }
-    if (!connection_->setupRF()) {
+    bool rfReady = connection_->setupRF();
+    if (!rfReady && !didReset) {
+        Serial.println("NFCManager: setupRF() failed, resetting reader and retrying");
+        connection_->reset();
+        rfReady = connection_->setupRF();
+    }
+    if (!rfReady) {
         consecutiveFailures_++;
         Serial.printf("NFCManager: setupRF() failed (consecutive=%lu, lastSeenValid=%d)\n",
                       consecutiveFailures_, lastSeenValid ? 1 : 0);
@@ -636,6 +646,22 @@ void NFCManager::handleNewTag(uint8_t* uid, uint8_t uidLength) {
         SCAN_PHASE(11);
         BambuTagData bambuData;
         bool readOk = readBambuTag(uid, uidLength, bambuData);
+
+        if (readOk) {
+            bambuReadFailCount_ = 0;
+        } else if (bambuReadFailCount_ + 1 < BAMBU_MAX_READ_ATTEMPTS) {
+            // Not final: leave the tag unmarked and unpublished. The next poll re-activates it
+            // (a failed authentication unselects the tag) and reads again. forceReread_ was
+            // cleared above; set it again, or a tag already marked as seen (forced re-read)
+            // would be skipped as a duplicate. The count is per placement, not per UID: with two
+            // tags in the field the reader can alternate, and a per-UID count would restart on
+            // every switch and retry forever.
+            bambuReadFailCount_++;
+            forceReread_ = true;
+            LogBuffer::getInstance().logPrintf("Bambu read failed, retry %u/%u\n",
+                (unsigned)bambuReadFailCount_, (unsigned)(BAMBU_MAX_READ_ATTEMPTS - 1));
+            return;
+        }
 
         if (xSemaphoreTake(tagMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             memcpy(currentSpool.spool_id, scan.uid_hex, sizeof(scan.uid_hex));
@@ -751,6 +777,7 @@ void NFCManager::handleTagAbsent() {
     lastOpenTag3DValid_ = false;
     openTag3DMimeSeen_ = false;
     clearOpenTag3DRawBaselineLocked();
+    bambuReadFailCount_ = 0;            // the next placement starts fresh
     suppressReDetection_ = false;       // allow fresh detection on next tag
     suppressReDetectionUid_[0] = '\0';
     clearSelectedUid();                 // no tag selected — bound writes fail closed
@@ -758,6 +785,13 @@ void NFCManager::handleTagAbsent() {
 }
 
 // ── Main scan loop ──────────────────────────────────────────
+
+// Per-phase scan timing for comparing readers (build with -DNFC_TIMING_LOG=1).
+// Logs to the web log: one line per processed tag and an idle average every
+// 100 empty polls. Compiled out by default.
+#ifndef NFC_TIMING_LOG
+#define NFC_TIMING_LOG 0
+#endif
 
 void NFCManager::scanLoop() {
     Serial.println("NFCManager: scanLoop() started, polling every 50ms");
@@ -814,22 +848,28 @@ void NFCManager::scanLoop() {
         SCAN_PHASE(1);
         uint8_t uid[8];
         uint8_t uidLength = 0;
+#if NFC_TIMING_LOG
+        const unsigned long tStart = millis();
+#endif
 
         SCAN_PHASE(2);
         if (!prepareRF()) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
+#if NFC_TIMING_LOG
+        const unsigned long tRf = millis();
+#endif
 
         SCAN_PHASE(3);
-        if (connection_->detectTag(uid, &uidLength)) {
+        const bool found = connection_->detectTag(uid, &uidLength);
+#if NFC_TIMING_LOG
+        const unsigned long tDetect = millis();
+#endif
+        if (found) {
             absentMisses_ = 0;
-            if (!lastSeenValid || memcmp(uid, lastSeenUid, uidLength) != 0) {
-                char uidHex[17]; uidHex[0] = '\0';
-                for (uint8_t i = 0; i < uidLength; i++) snprintf(uidHex + i*2, 3, "%02X", uid[i]);
-                Serial.printf("NFCManager: Tag detected! UID=%s\n", uidHex);
-                LogBuffer::getInstance().logPrintf("Tag detected: UID=%s\n", uidHex);
-            }
+            char uidHex[17]; uidHex[0] = '\0';
+            for (uint8_t i = 0; i < uidLength; i++) snprintf(uidHex + i*2, 3, "%02X", uid[i]);
             connection_->setCurrentUid(uid, uidLength);
             // Bind pending writes to the tag we just selected, not to whatever
             // currentSpool still describes — the cooldown dedup below can skip
@@ -837,16 +877,43 @@ void NFCManager::scanLoop() {
             recordSelectedUid(uid, uidLength);
 
             SCAN_PHASE(4);
+            const bool wasSeen = lastSeenValid;
             if (!isSkippableDuplicate(uid, uidLength)) {
+                // Logged only when the tag is actually processed, so a run of
+                // suppressed cycles does not print one "Tag detected" each.
+                Serial.printf("NFCManager: Tag detected! UID=%s\n", uidHex);
+                LogBuffer::getInstance().logPrintf("Tag detected: UID=%s\n", uidHex);
                 SCAN_PHASE(5);
+#if NFC_TIMING_LOG
+                const unsigned long tRead0 = millis();
+#endif
                 handleNewTag(uid, uidLength);
+#if NFC_TIMING_LOG
+                const unsigned long tRead1 = millis();
+                LogBuffer::getInstance().logPrintf(
+                    "Timing: rf=%lu detect=%lu read=%lu total=%lu ms\n",
+                    tRf - tStart, tDetect - tRf, tRead1 - tRead0, tRead1 - tStart);
+#endif
+            } else if (!wasSeen && !lastSeenValid) {
+                // Detected, but the read is held back by the scan cooldown (or a write
+                // batch). Say so, at most once a second, so a repeat is explainable.
+                static unsigned long lastSuppressLogMs = 0;
+                if (millis() - lastSuppressLogMs > 1000) {
+                    lastSuppressLogMs = millis();
+                    LogBuffer::getInstance().logPrintf("Tag re-detected UID=%s, read skipped (cooldown)\n", uidHex);
+                }
             }
             SCAN_PHASE(6);
             processWriteQueue();
         } else if (!lastSeenValid) {
-            // Nothing was present — no debounce needed, keep state cleared
+            // Nothing was present — no debounce needed, keep state cleared. The one exception: a
+            // Bambu read is being retried, and its tag was not marked as seen. A single missed
+            // poll must not end that placement, or the retry count would restart every time.
             SCAN_PHASE(7);
-            handleTagAbsent();
+            if (bambuReadFailCount_ == 0 || ++absentMisses_ >= TAG_ABSENT_MISS_THRESHOLD) {
+                handleTagAbsent();
+                absentMisses_ = 0;
+            }
         } else if (++absentMisses_ >= TAG_ABSENT_MISS_THRESHOLD) {
             SCAN_PHASE(8);
             // Debounce removal: single failed reads happen with stationary tags
@@ -856,6 +923,22 @@ void NFCManager::scanLoop() {
             handleTagAbsent();
             absentMisses_ = 0;
         }
+
+#if NFC_TIMING_LOG
+        if (!found) {
+            static unsigned long idleN = 0, idleRf = 0, idleDetect = 0;
+            idleN++;
+            idleRf += tRf - tStart;
+            idleDetect += tDetect - tRf;
+            if (idleN >= 100) {
+                LogBuffer::getInstance().logPrintf(
+                    "Timing idle (avg of %lu polls): rf=%lu.%lu detect=%lu.%lu ms, +50 ms pacing\n", idleN,
+                    idleRf / idleN, (idleRf * 10 / idleN) % 10,
+                    idleDetect / idleN, (idleDetect * 10 / idleN) % 10);
+                idleN = idleRf = idleDetect = 0;
+            }
+        }
+#endif
 
         SCAN_PHASE(9);
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -2049,9 +2132,24 @@ bool NFCManager::verifyISO14443Readback(uint8_t startPage, uint8_t pageCount, co
         if (n < chunkBytes) {
             Serial.printf("NFCManager: verify read returned %u of %u bytes at page %u\n",
                           n, chunkBytes, startPage + pagesDone);
+            LogBuffer::getInstance().logPrintf("Verify: read returned %u of %u bytes at page %u\n",
+                          n, chunkBytes, startPage + pagesDone);
             return false;
         }
-        if (memcmp(readback, expected + ((size_t)pagesDone * 4), chunkBytes) != 0) return false;
+        const uint8_t* want = expected + ((size_t)pagesDone * 4);
+        if (memcmp(readback, want, chunkBytes) != 0) {
+            // Say which page differs: a write that is only partly programmed and a flaky
+            // read-back look the same as a bare "mismatch".
+            uint16_t at = 0;
+            while (at < chunkBytes && readback[at] == want[at]) at++;
+            const uint16_t base = at & ~3u;
+            LogBuffer::getInstance().logPrintf(
+                "Verify: page %u differs (got %02X%02X%02X%02X, wanted %02X%02X%02X%02X)\n",
+                startPage + pagesDone + at / 4,
+                readback[base], readback[base + 1], readback[base + 2], readback[base + 3],
+                want[base], want[base + 1], want[base + 2], want[base + 3]);
+            return false;
+        }
         pagesDone += chunkPages;
     }
     return true;

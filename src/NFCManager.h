@@ -227,6 +227,10 @@ private:
     bool lastOpenSpoolValid_ = false;
     BambuTagData lastBambuTag_;
     bool lastBambuTagValid_ = false;
+    // A MIFARE read right after a tag arrives often fails while the coupling is still weak, so a
+    // failed read is tried again on the next poll; only the last attempt reports "no data".
+    static constexpr uint8_t BAMBU_MAX_READ_ATTEMPTS = 3;
+    uint8_t bambuReadFailCount_ = 0;         // failed reads since the tag(s) arrived (scan task)
 
     // Resolved Spoolman data for the current generic UID tag
     GenericTagSpoolInfo lastGenericTagSpoolInfo_ = {};

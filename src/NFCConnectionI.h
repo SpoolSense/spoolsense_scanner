@@ -17,6 +17,11 @@ public:
     virtual void reset() = 0;
     virtual bool setupRF() = 0;
 
+    // Whether the scan loop should call reset() before every poll with no tag
+    // present. Readers whose setupRF() already returns the chip to a clean state
+    // (PN5180) return false and are only reset when setupRF() fails.
+    virtual bool resetEveryIdlePoll() const { return true; }
+
     // Full hardware reset + RF re-init for recovery from bad chip state
     virtual bool hardwareReset() = 0;
 

@@ -31,6 +31,36 @@
 #error "PN5180_SPI_HZ must be 1..7000000 — the PN5180 datasheet maximum is 7 Mbps"
 #endif
 
+// Fixed waits around the NSS edges of a command frame, in microseconds. The BUSY handshake
+// already paces every frame, and other PN5180 drivers (e.g. LaneTag) use no fixed delay at all;
+// these used to be 2000 / 1000 us, which cost ~3 ms per SPI transaction. Override with
+// -DPN5180_SEND_NSS_LOW_US=... if a board needs them back.
+#ifndef PN5180_SEND_NSS_LOW_US
+#define PN5180_SEND_NSS_LOW_US 10  // jef-sure/esp32-component-pn5180 uses 10 us as well
+#endif
+#ifndef PN5180_SEND_NSS_HIGH_US
+#define PN5180_SEND_NSS_HIGH_US 0
+#endif
+
+// Setup time after NSS goes low on the response (read) frame. Other drivers use 10 us; 100 us
+// was added as a hedge while chasing a rare BUSY timeout.
+#ifndef PN5180_RECV_NSS_LOW_US
+#define PN5180_RECV_NSS_LOW_US 100
+#endif
+
+// Reject an ISO14443 reply whose RX_STATUS flags a data-integrity (parity/CRC), protocol or
+// collision error (bits 16-18), instead of trusting the byte count alone. -DPN5180_RX_ERROR_CHECK=0
+// switches it off should a board report them spuriously.
+#ifndef PN5180_RX_ERROR_CHECK
+#define PN5180_RX_ERROR_CHECK 1
+#endif
+
+// Wait after RST goes high before the first SPI command. A 1 ms NSS delay failed the first
+// command after reset; waiting for the chip to boot instead makes short NSS delays safe.
+#ifndef PN5180_BOOT_WAIT_MS
+#define PN5180_BOOT_WAIT_MS 10
+#endif
+
 // PN5180 Registers
 #define SYSTEM_CONFIG       (0x00)
 #define IRQ_ENABLE          (0x01)
@@ -137,6 +167,10 @@ public:
 
   /* cmd 0x0C */
   bool mfcAuthenticate(const uint8_t *key, uint8_t keyType, uint8_t blockNo, const uint8_t *uid);
+  // Result of the last mfcAuthenticate(): the chip's status byte (0x00 = success), or 0xFF
+  // when the SPI exchange itself failed. Lets callers report why authentication failed.
+  uint8_t mfcLastResponse = 0xFF;
+  bool mfcLastTransceiveOk = false;
 
   /* cmd 0x11 */
   bool loadRFConfig(uint8_t txConf, uint8_t rxConf);
