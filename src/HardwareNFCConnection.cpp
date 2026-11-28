@@ -531,8 +531,8 @@ void HardwareNFCConnection::logDiagnostics() {
     nfc_->readRegister(SYSTEM_STATUS, &sysStatus);
 
     uint8_t transceiverState = (rfStatus >> 24) & 0x07;
-    bool rfFieldOn = (rfStatus & 0x01);  // TX_RF_STATUS bit = field active
-    bool extFieldDet = (rfStatus & 0x02);  // RF_DET_STATUS bit = external field detected
+    bool rfFieldOn = (rfStatus & RF_STATUS_TX_RF_ON);
+    bool extFieldDet = (rfStatus & RF_STATUS_RF_DET);
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
 
@@ -554,7 +554,7 @@ void HardwareNFCConnection::logDiagnostics() {
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
         Serial.printf("HardwareNFC DIAG: After reset: RF=0x%08lX field=%s\n",
-                    rfStatus, (rfStatus & 0x01) ? "ON" : "OFF");
+                    rfStatus, (rfStatus & RF_STATUS_TX_RF_ON) ? "ON" : "OFF");
     #endif
 
     nfc_->loadRFConfig(0x0d, 0x8d);  // ISO15693 tuning
@@ -562,7 +562,7 @@ void HardwareNFCConnection::logDiagnostics() {
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
         Serial.printf("HardwareNFC DIAG: After loadRFConfig: RF=0x%08lX field=%s\n",
-                    rfStatus, (rfStatus & 0x01) ? "ON" : "OFF");
+                    rfStatus, (rfStatus & RF_STATUS_TX_RF_ON) ? "ON" : "OFF");
     #endif
 
     nfc_->setRF_on();
@@ -571,7 +571,7 @@ void HardwareNFCConnection::logDiagnostics() {
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
         Serial.printf("HardwareNFC DIAG: After setRF_on: RF=0x%08lX IRQ=0x%08lX field=%s\n",
-                    rfStatus, irqStatus, (rfStatus & 0x01) ? "ON" : "OFF");
+                    rfStatus, irqStatus, (rfStatus & RF_STATUS_TX_RF_ON) ? "ON" : "OFF");
     #endif
 
     delay(50);  // RF field stabilization
@@ -579,7 +579,7 @@ void HardwareNFCConnection::logDiagnostics() {
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
         Serial.printf("HardwareNFC DIAG: After 50ms wait: RF=0x%08lX field=%s\n",
-                    rfStatus, (rfStatus & 0x01) ? "ON" : "OFF");
+                    rfStatus, (rfStatus & RF_STATUS_TX_RF_ON) ? "ON" : "OFF");
     #endif
 
     // Transition to Transceive state (bits [2:0] = 011)
@@ -588,7 +588,7 @@ void HardwareNFCConnection::logDiagnostics() {
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
         Serial.printf("HardwareNFC DIAG: After Idle cmd: RF=0x%08lX field=%s\n",
-                    rfStatus, (rfStatus & 0x01) ? "ON" : "OFF");
+                    rfStatus, (rfStatus & RF_STATUS_TX_RF_ON) ? "ON" : "OFF");
     #endif
 
     nfc_->writeRegisterWithOrMask(SYSTEM_CONFIG, 0x00000003);
@@ -596,7 +596,7 @@ void HardwareNFCConnection::logDiagnostics() {
 
     #ifdef ENABLE_NFC_DEBUG_LOGS
         Serial.printf("HardwareNFC DIAG: After Transceive cmd: RF=0x%08lX field=%s\n",
-                    rfStatus, (rfStatus & 0x01) ? "ON" : "OFF");
+                    rfStatus, (rfStatus & RF_STATUS_TX_RF_ON) ? "ON" : "OFF");
 
         Serial.println("HardwareNFC DIAG: --- end test ---");
     #endif

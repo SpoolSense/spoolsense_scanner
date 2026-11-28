@@ -473,25 +473,23 @@ bool PN5180::setRF_on() {
 
   uint8_t cmd[2] = { PN5180_RF_ON, 0x00 };
 
+  // Drop a TX_RFON left over from an earlier transition, so only this
+  // command's edge can end the wait below.
+  clearIRQStatus(TX_RFON_IRQ_STAT);
+
   bool rfOk = transceiveCommand(cmd, 2);
   if (!rfOk) return false;
 
-  {
-    unsigned long t = millis();
-    while (0 == (TX_RFON_IRQ_STAT & getIRQStatus())) { // wait for RF field to set up
-      // TX_RFON is a TRANSITION interrupt — commanding RF on while the field
-      // is already energized produces no edge and no IRQ. Check the live
-      // field state before calling it a failure: an already-on field is
-      // success (this fired as a false "TIMEOUT TX_RFON_IRQ" on every idle
-      // scan cycle once the timeout logs became always-on).
-      uint32_t rfStatus = 0;
-      if (readRegister(RF_STATUS, &rfStatus) && (rfStatus & RF_STATUS_TX_RF_ON)) {
-        return true;  // TX_RF_STATUS: field is on
-      }
-      if (millis() - t > 500) {
-        Serial.println("PN5180: TIMEOUT TX_RFON_IRQ");
-        return false;
-      }
+  unsigned long t = millis();
+  while (0 == (TX_RFON_IRQ_STAT & getIRQStatus())) {
+    // TX_RFON is a transition IRQ: an already-on field never raises it.
+    uint32_t rfStatus = 0;
+    if (readRegister(RF_STATUS, &rfStatus) && (rfStatus & RF_STATUS_TX_RF_ON)) {
+      break;
+    }
+    if (millis() - t > 500) {
+      Serial.println("PN5180: TIMEOUT TX_RFON_IRQ");
+      return false;
     }
   }
   clearIRQStatus(TX_RFON_IRQ_STAT);
@@ -508,21 +506,21 @@ bool PN5180::setRF_off() {
 
   uint8_t cmd[2] { PN5180_RF_OFF, 0x00 };
 
+  clearIRQStatus(TX_RFOFF_IRQ_STAT);
+
   bool rfOffOk = transceiveCommand(cmd, 2);
   if (!rfOffOk) return false;
 
-  {
-    unsigned long t = millis();
-    while (0 == (TX_RFOFF_IRQ_STAT & getIRQStatus())) { // wait for RF field to shut down
-      // Mirror of setRF_on: no edge when the field was already off
-      uint32_t rfStatus = 0;
-      if (readRegister(RF_STATUS, &rfStatus) && !(rfStatus & RF_STATUS_TX_RF_ON)) {
-        return true;  // field is off
-      }
-      if (millis() - t > 500) {
-        Serial.println("PN5180: TIMEOUT TX_RFOFF_IRQ");
-        return false;
-      }
+  unsigned long t = millis();
+  while (0 == (TX_RFOFF_IRQ_STAT & getIRQStatus())) {
+    // Mirror of setRF_on: an already-off field raises no edge.
+    uint32_t rfStatus = 0;
+    if (readRegister(RF_STATUS, &rfStatus) && !(rfStatus & RF_STATUS_TX_RF_ON)) {
+      break;
+    }
+    if (millis() - t > 500) {
+      Serial.println("PN5180: TIMEOUT TX_RFOFF_IRQ");
+      return false;
     }
   }
   clearIRQStatus(TX_RFOFF_IRQ_STAT);

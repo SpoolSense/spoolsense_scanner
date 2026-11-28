@@ -90,6 +90,8 @@ enum PN5180TransceiveStat {
 // PN5180 FW 4.0: field on -> 0x000200xx, field off after reset -> 0x00740150,
 // so it is bit 17; bit 20 (used before) is set while the field is OFF.
 #define RF_STATUS_TX_RF_ON  (1UL<<17)
+// RF_DET_STATUS: set while an external RF field is detected
+#define RF_STATUS_RF_DET    (1UL<<16)
 
 class PN5180 {
 private:
