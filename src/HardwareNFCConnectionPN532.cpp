@@ -13,7 +13,7 @@
 extern byte pn532_packetbuffer[];
 
 namespace {
-// Longest UID the firmware stores (SpoolInfo::uid, lastSeenUid), as in the RC522 connection
+// Longest UID the firmware stores (CurrentSpoolState::uid, lastSeenUid), as in the RC522 connection
 constexpr uint8_t MAX_SUPPORTED_UID_LEN = 8;
 }
 
@@ -182,10 +182,12 @@ bool HardwareNFCConnectionPN532::reactivateTag() {
     if (!pn532_) return false;
     SharedSPIBus::Guard spiGuard;
     if (!spiGuard) return false;
-    uint8_t uid[10];
+    // Same unbounded library copy as in detectTag()
+    uint8_t uid[UINT8_MAX];
     uint8_t uidLen = 0;
     if (!pn532_->readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &uidLen, 200))
         return false;
+    if (uidLen > MAX_SUPPORTED_UID_LEN) return false;
     // Verify same tag still present: guards against user swapping tags during multi-block ops
     // (cross-tag writes would corrupt different spool's filament type or tool assignment)
     if (uidLen != currentUidLen_ || memcmp(uid, currentUid_, uidLen) != 0)
