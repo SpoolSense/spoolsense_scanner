@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.11.4] - 2026-11-28
+
+### Fixed
+
+- **A print started with the spool already on the scanner now deducts its weight** -- at print start the scanner asks for a fresh read of the spool, but the tag still on the reader was skipped as a duplicate, so the print could end with "No spool found" and no deduction. Forced re-reads now always read the tag, and they wait for any queued tag writes to finish instead of stalling them. (#352)
+- **Tags are read again after a write when they stay on the reader** -- after a TigerTag, OpenTag3D or OpenSpool write, a tag left on the reader showed as absent until it was removed, and the writer page ended in "Verification timed out" although the write had worked. Contributed by @MangaValk. (#346)
+- **The reader no longer resets in a loop after an OpenPrintTag write** -- with the tag left on the reader, every scan cycle cut its power and logged "Tag detected!" again, and taking the tag off sent no removal. Contributed by @MangaValk. (#344)
+- **OpenTag3D materials longer than 5 characters verify** -- the tag stores 5 characters of base material, so "PETG-CF" was cut to "PETG-" and the writer page always timed out. A known modifier ending such as -CF or -HT now moves to the modifier field. Contributed by @MangaValk. (#347)
+- **PN532 tags with long UIDs can no longer corrupt memory** -- a 10-byte UID or a corrupted reply overflowed the 8-byte UID buffers. Such tags are now refused with a log message, as on the RC522. Contributed by @MangaValk. (#348)
+- **PN5180 checks the right bit for "field on"** -- the RF field wait read a power-control bit instead of the field status, so it could report the field on before it was up, or off while it was still on. Contributed by @MangaValk. (#343)
+- **USB boards no longer stall at boot when plugged into a PC with no monitor open** -- serial logging waited on every line, which held up boot and the web page by about 45 seconds. Contributed by @MangaValk. (#342)
+
+### Changed
+
+- **The ESP32-C3 build leaves out the TFT and keypad code** -- the C3 has neither, so the firmware is about 148 KB smaller, and the C3 is no longer at its flash limit. Contributed by @githubber4ever. (#349)
+
 ## [1.11.3] - 2026-10-17
 
 ### Fixed
