@@ -285,7 +285,7 @@ private:
     volatile bool suppressReDetection_ = false;
     // Set by forceRescan() / requestCurrentSpool() / unverified raw write: the next detect of
     // the current tag must be read, not deduped. Cleared when a read starts.
-    volatile bool forceReread_ = false;
+    std::atomic<bool> forceReread_{false};
     char suppressReDetectionUid_[17] = {0};
     volatile bool batchHadSuppressSync_ = false;  // Track if any write in batch had suppress_sync
 };

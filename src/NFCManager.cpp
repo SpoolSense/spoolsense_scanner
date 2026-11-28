@@ -2824,6 +2824,7 @@ bool NFCManager::scanOnce() {
         }
 
         if (!shouldSkipReRead) {
+            forceReread_ = false;
             // readAndParseTag manages its own mutex internally
             if (readAndParseTag(uid, uidLength)) {
                 result = true;
