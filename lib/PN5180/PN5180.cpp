@@ -475,7 +475,7 @@ bool PN5180::setRF_on() {
 
   // Drop a TX_RFON left over from an earlier transition, so only this
   // command's edge can end the wait below.
-  clearIRQStatus(TX_RFON_IRQ_STAT);
+  if (!clearIRQStatus(TX_RFON_IRQ_STAT)) return false;
 
   bool rfOk = transceiveCommand(cmd, 2);
   if (!rfOk) return false;
@@ -506,7 +506,7 @@ bool PN5180::setRF_off() {
 
   uint8_t cmd[2] { PN5180_RF_OFF, 0x00 };
 
-  clearIRQStatus(TX_RFOFF_IRQ_STAT);
+  if (!clearIRQStatus(TX_RFOFF_IRQ_STAT)) return false;
 
   bool rfOffOk = transceiveCommand(cmd, 2);
   if (!rfOffOk) return false;
