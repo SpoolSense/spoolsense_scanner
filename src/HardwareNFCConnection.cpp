@@ -269,14 +269,14 @@ bool HardwareNFCConnection::setupRF() {
 
     // RF reconfiguration sequence: turn off field to clear stale state from previous protocol
     // (matters when switching between ISO15693 and ISO14443A detection loops)
-    nfc_->setRF_off();
+    if (!nfc_->setRF_off()) return false;
     const uint32_t rfOffAt = micros();
 
     // SYSTEM_CONFIG bits [2:0] control state machine: mask to 000 = Idle/StopCom (safe state)
-    nfc_->writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8);
+    if (!nfc_->writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8)) return false;
 
     // Clear all pending IRQs before loading new RF config to avoid false triggers
-    nfc_->clearIRQStatus(0xffffffff);
+    if (!nfc_->clearIRQStatus(0xffffffff)) return false;
 
     // Config 0x0d/0x8d = ISO15693 (15.4kHz tuning); returns false on comms failure only
     if (!nfc_->loadRFConfig(0x0d, 0x8d)) return false;
@@ -568,8 +568,10 @@ bool HardwareNFCConnection::writeISO14443Pages(uint8_t startPage, uint8_t pageCo
     }
 
     unsigned long elapsed = millis() - writeStart;
-    iso14443a_->mifareHalt();
-    tagSessionActive_ = false;  // halted — readers/writers must reactivate (readback verify relies on this)
+    if (!iso14443a_->mifareHalt()) {
+        Serial.println("HardwareNFC: writeISO14443Pages - halt failed after write, readback verification will decide");
+    }
+    tagSessionActive_ = false;  // readers/writers must reactivate (readback verify relies on this)
     Serial.printf("HardwareNFC: writeISO14443Pages - wrote %d pages starting at page %d (%lums, %d retries)\n",
                   pageCount, startPage, elapsed, retryCount);
     return true;

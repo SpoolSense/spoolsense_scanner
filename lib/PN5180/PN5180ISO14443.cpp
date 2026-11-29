@@ -62,12 +62,14 @@ uint16_t PN5180ISO14443::rxBytesReceived() {
 }
 
 bool PN5180ISO14443::switchToTypeA() {
-	setRF_off();
+	if (!setRF_off())
+	  return false;
 	const uint32_t offAt = micros();
 	// Idle state and clean IRQs while the field is down, as setupRF() does for ISO15693.
 	if (!writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8))
 	  return false;
-	clearIRQStatus(0xffffffff);
+	if (!clearIRQStatus(0xffffffff))
+	  return false;
 	if (!loadRFConfig(0x00, 0x80))  // ISO14443A 106 kbit/s
 	  return false;
 	while ((uint32_t)(micros() - offAt) < 5100)
@@ -427,14 +429,27 @@ bool PN5180ISO14443::mifareHalt() {
 	//mifare Halt
 	cmd[0] = 0x50;
 	cmd[1] = 0x00;
-	sendData(cmd, 2, 0x00);
+	if (!sendData(cmd, 2, 0x00))
+	  return false;
+	// BUSY low only completes the host command; wait for HLTA to finish on air before Idle.
+	const uint32_t txDeadline = millis() + 10;
+	for (;;) {
+		const uint32_t irq = getIRQStatus();
+		if (irq & GENERAL_ERROR_IRQ_STAT)
+		  return false;
+		if (irq & TX_IRQ_STAT)
+		  break;
+		if ((int32_t)(millis() - txDeadline) >= 0)
+		  return false;
+		delay(1);
+	}
 	// HLTA never gets a response, so the transceiver parks in WaitReceive.
 	// Abort back to Idle and clear IRQs — loadRFConfig during an active
 	// transceive is illegal and wedges the state machine (sendData then fails
 	// with state=3, and re-activation fails until the RF field is cycled).
-	writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8);
-	clearIRQStatus(0xffffffff);
-	return true;
+	if (!writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8))
+	  return false;
+	return clearIRQStatus(0xffffffff);
 }
 
 bool PN5180ISO14443::mifareAuthenticate(uint8_t blockNo, uint8_t keyType, const uint8_t *key,
