@@ -429,27 +429,24 @@ bool PN5180ISO14443::mifareHalt() {
 	//mifare Halt
 	cmd[0] = 0x50;
 	cmd[1] = 0x00;
-	if (!sendData(cmd, 2, 0x00))
-	  return false;
+	bool ok = sendData(cmd, 2, 0x00);
 	// BUSY low only completes the host command; wait for HLTA to finish on air before Idle.
 	const uint32_t txDeadline = millis() + 10;
-	for (;;) {
+	while (ok) {
 		const uint32_t irq = getIRQStatus();
-		if (irq & GENERAL_ERROR_IRQ_STAT)
-		  return false;
-		if (irq & TX_IRQ_STAT)
-		  break;
-		if ((int32_t)(millis() - txDeadline) >= 0)
-		  return false;
+		if (irq & GENERAL_ERROR_IRQ_STAT) { ok = false; break; }
+		if (irq & TX_IRQ_STAT) break;
+		if ((int32_t)(millis() - txDeadline) >= 0) { ok = false; break; }
 		delay(1);
 	}
 	// HLTA never gets a response, so the transceiver parks in WaitReceive.
 	// Abort back to Idle and clear IRQs — loadRFConfig during an active
 	// transceive is illegal and wedges the state machine (sendData then fails
 	// with state=3, and re-activation fails until the RF field is cycled).
-	if (!writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8))
-	  return false;
-	return clearIRQStatus(0xffffffff);
+	// Always run the cleanup, even when the halt itself failed.
+	const bool idle = writeRegisterWithAndMask(SYSTEM_CONFIG, 0xfffffff8);
+	const bool cleared = clearIRQStatus(0xffffffff);
+	return ok && idle && cleared;
 }
 
 bool PN5180ISO14443::mifareAuthenticate(uint8_t blockNo, uint8_t keyType, const uint8_t *key,
