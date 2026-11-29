@@ -230,6 +230,24 @@ int main() {
               "worst-case records are never skipped at production size");
     }
 
+    // 15. The batch size is the pinned TCP MSS, not an incidental number.
+    CHECK(kSpoolCacheBatchBytes == 1460, "batch buffer is exactly 1460 bytes");
+
+    // 16-17. Minimum legal buffer (bufSize == 2): no record can fit an empty
+    // buffer, so every record is skipped and only the brackets are emitted.
+    {
+        BatchRun r = runBatch(nullptr, 0, 2);
+        CHECK(r.payload == "[]" && r.chunks.size() == 1 && r.chunks[0] == "[]" &&
+              r.chunksInBounds && r.canaryIntact,
+              "empty cache at minimum buffer size emits [] in one chunk");
+    }
+    {
+        BatchRun r = runBatch(five, 1, 2);
+        bool shape = r.chunks.size() == 2 && r.chunks[0] == "[" && r.chunks[1] == "]";
+        CHECK(shape && r.payload == "[]" && r.chunksInBounds && r.canaryIntact,
+              "minimum buffer flushes brackets separately and skips the record");
+    }
+
     if (failures == 0) printf("All spool cache tests passed\n");
     else printf("%d test(s) FAILED\n", failures);
     return failures == 0 ? 0 : 1;
