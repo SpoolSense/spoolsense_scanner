@@ -16,7 +16,7 @@ FWB_VARIANTS = test_firmware_build test_firmware_build_xiao test_firmware_build_
 
 .PHONY: all clean test test_deduction_manager_compile
 
-all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
+all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
 
 openprinttag_lib.o: ../../lib/openprinttag/openprinttag_lib.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -66,6 +66,9 @@ test_spool_cache: test_spool_cache.cpp ../../src/SpoolCacheJson.h
 test_opentag3d_runner: test_opentag3d_runner.c $(OT3D_OBJS)
 	$(CC) $(CFLAGS) -I../../lib/opentag3d -o $@ test_opentag3d_runner.c $(OT3D_OBJS)
 
+test_opentag3d_mfi_load: test_opentag3d_mfi_load.c $(OT3D_OBJS)
+	$(CC) $(CFLAGS) -I../../lib/opentag3d -o $@ test_opentag3d_mfi_load.c $(OT3D_OBJS)
+
 test_raw_write_slot: test_raw_write_slot.cpp ../../src/RawWriteSlot.h ../../src/RequestId.h
 	$(CXX) $(CXXFLAGS) -pthread -o $@ test_raw_write_slot.cpp
 
@@ -93,7 +96,7 @@ test_firmware_build_s3devkitc: $(FWB_DEPS)
 test_firmware_build_s3zero: $(FWB_DEPS)
 	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_ZERO=1 -DEXPECT_BOARD=\"esp32s3zero\" -o $@ $(FWB_SRCS)
 
-test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
+test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
 	@echo ""
 	@echo "=== Running PrinterManager tests ==="
 	@./test_printer_manager
@@ -131,6 +134,9 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@echo "=== Running OpenTag3D parser tests ==="
 	@./test_opentag3d_runner
 	@echo ""
+	@echo "=== Running OpenTag3D MFI load boundary tests ==="
+	@./test_opentag3d_mfi_load
+	@echo ""
 	@echo "=== Running NDEF MIME builder tests ==="
 	@./test_ndef_mime_builder
 	@echo ""
@@ -153,4 +159,4 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 clean:
 	rm -f test_printer_manager test_opt_ndef_bounds test_diagnostics \
 	      test_tft_landscape_layout test_tigertag_parser test_bambutag_parser \
-	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS) *.o
+	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS) *.o
