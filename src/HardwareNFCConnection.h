@@ -15,6 +15,9 @@ public:
 
     bool begin() override;
     void reset() override;
+    // setupRF() runs the full RF_OFF -> Idle -> RF_ON state-machine reset, so a
+    // chip reset on every empty poll (~20 ms) is only needed to recover from failure.
+    bool resetEveryIdlePoll() const override { return false; }
     bool hardwareReset() override;
     bool setupRF() override;
     bool detectTag(uint8_t* uid, uint8_t* uidLength) override;
@@ -46,6 +49,7 @@ private:
     PN5180ISO14443* iso14443a_ = nullptr;
     opt_nfc_hal_t hal_;
     uint8_t currentUid_[8];
+    uint8_t currentUidLen_ = 0;
 
     // Read cache: filled by a single readMultipleBlocks call on first halReadPage
     // access, then served page-by-page. Invalidated when a new tag is presented.
@@ -60,6 +64,11 @@ private:
     // NTAG version (populated by detectTag while tag is active)
     uint8_t lastVersion_[8] = {0};
     bool lastVersionValid_ = false;
+
+    // True while readISO14443Pages may use NTAG FAST_READ for the current tag: set by detectTag
+    // when GET_VERSION answered (NTAG21x / Ultralight EV1), cleared after one failed attempt so
+    // that tag falls back to block reads.
+    bool fastReadOk_ = false;
 
     // Tag session: true after activateTypeA succeeds in detectTag, cleared after halt
     // Allows readISO14443Pages to skip redundant setupRF + re-activation

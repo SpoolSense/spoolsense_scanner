@@ -591,8 +591,25 @@ ISO15693ErrorCode PN5180ISO15693::issueISO15693Command(uint8_t *cmd, uint8_t cmd
   clearIRQStatus(0xffffffff);
 
   sendData(cmd, cmdLen);
-  vTaskDelay(pdMS_TO_TICKS(10));  // yield to scheduler instead of blocking
-  uint32_t status = getIRQStatus();
+
+  // Wait for the start of the reply (RX_SOF) instead of looking once after a fixed 10 ms. That
+  // single look only worked while every SPI transaction around it took ~4 ms (it really happened
+  // ~15 ms after the send); with fast transactions it is ~10 ms and a reply that starts later,
+  // e.g. the answer to a write that comes after the tag has programmed the block, was reported
+  // as "no card". Inventory is the one command sent without knowing a tag is there, so it keeps
+  // the short window and an empty idle poll stays cheap. Every other command is addressed to a
+  // tag we already detected, so it may wait longer, and it returns as soon as the reply starts.
+  const unsigned long sofBudgetMs = (cmdLen >= 2 && cmd[1] == 0x01) ? 10 : 40;
+  const unsigned long sofStart = millis();
+  uint32_t status;
+  for (;;) {
+    status = getIRQStatus();
+    if (status & (GENERAL_ERROR_IRQ_STAT | RX_SOF_DET_IRQ_STAT))
+      break;
+    if (millis() - sofStart >= sofBudgetMs)
+      break;
+    vTaskDelay(1);  // yield to scheduler instead of blocking
+  }
 
   // Check for general protocol errors before proceeding
   if (status & GENERAL_ERROR_IRQ_STAT) {
