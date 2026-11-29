@@ -1,5 +1,6 @@
 """Tests for scripts/bake_git_commit.py, loaded by path without PlatformIO."""
 
+import hashlib
 import importlib.util
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -23,6 +25,18 @@ COMMIT_RE = bake_git_commit.COMMIT_RE
 
 def git_available():
     return shutil.which("git") is not None
+
+
+def clean_git_env(**overrides):
+    """Environment for fixture git commands, ignoring any inherited GIT_* var."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(overrides)
+    return env
+
+
+def file_digest(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
 
 
 class SanitizeCommitTests(unittest.TestCase):
@@ -63,6 +77,19 @@ class ReadCommitTests(unittest.TestCase):
             bake_git_commit.read_commit(HERE, git="spoolsense-no-such-git"),
             "unknown")
 
+    def test_git_env_drops_only_the_redirect_overrides(self):
+        overrides = {name: os.sep + "elsewhere" for name in
+                     ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                      "GIT_OBJECT_DIRECTORY")}
+        overrides["GIT_MARKER_KEPT"] = "kept"
+        with mock.patch.dict(os.environ, overrides):
+            env = bake_git_commit.git_env()
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                     "GIT_OBJECT_DIRECTORY"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env.get("GIT_MARKER_KEPT"), "kept")
+        self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
+
     def test_temp_dir_outside_repo_returns_unknown(self):
         if not git_available():
             self.skipTest("git is not installed")
@@ -82,14 +109,20 @@ class ReadCommitTests(unittest.TestCase):
         commit = bake_git_commit.read_commit(REPO_ROOT)
         self.assertRegex(commit, COMMIT_RE)
 
-    def _make_temp_repo(self, parent):
-        repo = os.path.join(parent, "outer-repo")
+    def _git(self, repo, *args):
+        return subprocess.run(
+            ["git", "-C", repo] + list(args), capture_output=True, text=True,
+            check=True, env=clean_git_env()).stdout.strip()
+
+    def _make_temp_repo(self, parent, name="outer-repo", message="seed"):
+        repo = os.path.join(parent, name)
         os.makedirs(repo)
-        subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+        subprocess.run(["git", "-C", repo, "init", "-q"], check=True,
+                       env=clean_git_env())
         subprocess.run(
             ["git", "-C", repo, "-c", "user.email=test@example.invalid",
              "-c", "user.name=Test", "commit", "-q", "--allow-empty",
-             "-m", "seed"], check=True)
+             "-m", message], check=True, env=clean_git_env())
         return repo
 
     def test_standalone_repo_yields_valid_commit(self):
@@ -98,6 +131,53 @@ class ReadCommitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._make_temp_repo(tmp)
             self.assertRegex(bake_git_commit.read_commit(repo), COMMIT_RE)
+
+    def test_read_commit_ignores_inherited_git_dir(self):
+        if not git_available():
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            other = self._make_temp_repo(tmp, name="other-repo", message="alpha")
+            repo = self._make_temp_repo(tmp, name="own-repo", message="beta")
+            other_head = self._git(other, "rev-parse", "HEAD")
+            own_commit = bake_git_commit.read_commit(repo)
+            self.assertRegex(own_commit, COMMIT_RE)
+            self.assertNotIn(own_commit, other_head)
+            with mock.patch.dict(os.environ,
+                                 {"GIT_DIR": os.path.join(other, ".git")}):
+                probe = subprocess.run(
+                    ["git", "-C", repo, "rev-parse", "--short=7", "HEAD"],
+                    capture_output=True, text=True, check=False)
+                if probe.stdout.strip() == own_commit:
+                    self.skipTest("git does not honour an inherited GIT_DIR here")
+                baked = bake_git_commit.read_commit(repo)
+            self.assertEqual(baked, own_commit)
+
+    def test_fixture_ignores_inherited_git_dir(self):
+        # A fixture command must never touch a repository named by GIT_DIR.
+        if not git_available():
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self._make_temp_repo(tmp, name="existing-repo",
+                                          message="alpha")
+            with open(os.path.join(target, "staged.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("staged\n")
+            self._git(target, "add", "staged.txt")
+            head_before = self._git(target, "rev-parse", "HEAD")
+            staged_before = self._git(target, "ls-files", "--stage")
+            index_before = file_digest(os.path.join(target, ".git", "index"))
+            with mock.patch.dict(os.environ,
+                                 {"GIT_DIR": os.path.join(target, ".git")}):
+                fresh = self._make_temp_repo(tmp, name="fresh-repo",
+                                             message="beta")
+            self.assertEqual(self._git(target, "rev-parse", "HEAD"), head_before)
+            self.assertEqual(self._git(target, "ls-files", "--stage"),
+                             staged_before)
+            self.assertEqual(
+                file_digest(os.path.join(target, ".git", "index")),
+                index_before)
+            self.assertRegex(self._git(fresh, "rev-parse", "HEAD"), r"^[0-9a-f]{40}$")
+            self.assertRegex(bake_git_commit.read_commit(fresh), COMMIT_RE)
 
     def test_nested_archive_inside_repo_returns_unknown(self):
         # A source archive extracted inside another checkout: git searches

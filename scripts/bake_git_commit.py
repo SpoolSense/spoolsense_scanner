@@ -13,6 +13,17 @@ import subprocess
 UNKNOWN = "unknown"
 COMMIT_RE = re.compile(r"^[0-9a-f]{4,40}$")
 HEADER_REL = os.path.join("src", "gen", "FirmwareBuildCommit.h")
+GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+
+
+def git_env():
+    """The caller's environment without the overrides that redirect HEAD.
+
+    An exported GIT_DIR makes git read another checkout's HEAD while
+    --show-toplevel still reports project_dir, which would defeat the
+    nested-archive guard.
+    """
+    return {k: v for k, v in os.environ.items() if k not in GIT_ENV_DROP}
 
 
 def sanitize_commit(raw):
@@ -29,7 +40,8 @@ def toplevel_matches(project_dir, git="git", timeout=5):
     try:
         result = subprocess.run(
             [git, "-C", project_dir, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=timeout, check=False)
+            capture_output=True, text=True, timeout=timeout, check=False,
+            env=git_env())
     except (OSError, subprocess.SubprocessError):
         return False
     top = (result.stdout or "").strip()
@@ -42,7 +54,8 @@ def read_commit(project_dir, git="git", timeout=5):
     try:
         result = subprocess.run(
             [git, "-C", project_dir, "rev-parse", "--short=7", "HEAD"],
-            capture_output=True, text=True, timeout=timeout, check=False)
+            capture_output=True, text=True, timeout=timeout, check=False,
+            env=git_env())
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN
     if result.returncode != 0:
