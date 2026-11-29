@@ -82,6 +82,40 @@ class ReadCommitTests(unittest.TestCase):
         commit = bake_git_commit.read_commit(REPO_ROOT)
         self.assertRegex(commit, COMMIT_RE)
 
+    def _make_temp_repo(self, parent):
+        repo = os.path.join(parent, "outer-repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+        subprocess.run(
+            ["git", "-C", repo, "-c", "user.email=test@example.invalid",
+             "-c", "user.name=Test", "commit", "-q", "--allow-empty",
+             "-m", "seed"], check=True)
+        return repo
+
+    def test_standalone_repo_yields_valid_commit(self):
+        if not git_available():
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_temp_repo(tmp)
+            self.assertRegex(bake_git_commit.read_commit(repo), COMMIT_RE)
+
+    def test_nested_archive_inside_repo_returns_unknown(self):
+        # A source archive extracted inside another checkout: git searches
+        # parent directories, so the outer commit must be rejected.
+        if not git_available():
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_temp_repo(tmp)
+            archive = os.path.join(repo, "extracted-source")
+            os.makedirs(archive)
+            probe = subprocess.run(
+                ["git", "-C", archive, "rev-parse", "--short=7", "HEAD"],
+                capture_output=True, text=True, check=False)
+            if probe.returncode != 0:
+                self.skipTest("git does not search parent directories here")
+            self.assertRegex(probe.stdout.strip(), COMMIT_RE)
+            self.assertEqual(bake_git_commit.read_commit(archive), "unknown")
+
 
 class RenderHeaderTests(unittest.TestCase):
     def test_exact_header_text(self):

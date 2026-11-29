@@ -24,7 +24,6 @@
 #include "HardwareNFCConnectionRC522.h"
 #include "BoardPins.h"
 #include "FirmwareBuildInfo.h"
-#include "LogBuffer.h"
 #include <Wire.h>
 
 // main.cpp — ESP32 firmware entry point and hardware init. Manages WiFi, AP mode, NTP, display/LED/
@@ -273,7 +272,8 @@ void setup() {
     char line[96];
     formatFirmwareLine(line, sizeof(line), FIRMWARE_VERSION, firmwareBuildCommit(),
                        firmwareBoardName());
-    LogBuffer::getInstance().logPrintf("%s\n", line);
+    // /logs prepends this line itself; keep it on serial only.
+    Serial.println(line);
   }
 
   // ConfigurationManager MUST init before any hardware — it reads NVS to gate feature initialization

@@ -20,6 +20,24 @@ def sanitize_commit(raw):
     return text if COMMIT_RE.match(text) else UNKNOWN
 
 
+def toplevel_matches(project_dir, git="git", timeout=5):
+    """True only when project_dir is itself the git work-tree root.
+
+    git searches parent directories, so an archive extracted inside another
+    checkout would otherwise bake that checkout's commit.
+    """
+    try:
+        result = subprocess.run(
+            [git, "-C", project_dir, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    top = (result.stdout or "").strip()
+    if result.returncode != 0 or not top:
+        return False
+    return os.path.realpath(top) == os.path.realpath(project_dir)
+
+
 def read_commit(project_dir, git="git", timeout=5):
     try:
         result = subprocess.run(
@@ -29,7 +47,12 @@ def read_commit(project_dir, git="git", timeout=5):
         return UNKNOWN
     if result.returncode != 0:
         return UNKNOWN
-    return sanitize_commit(result.stdout)
+    commit = sanitize_commit(result.stdout)
+    if commit == UNKNOWN:
+        return UNKNOWN
+    if not toplevel_matches(project_dir, git, timeout):
+        return UNKNOWN
+    return commit
 
 
 def render_header(commit):

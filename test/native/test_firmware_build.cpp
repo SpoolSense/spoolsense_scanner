@@ -87,6 +87,85 @@ int main() {
     CHECK(n == 79 && n < 96 && std::strlen(boot) == 79,
           "boundary: worst-case boot line fits in 96");
 
+    // formatLogsWithIdentity: /logs must always start with the identity line.
+    {
+        char out[128];
+        int n = formatLogsWithIdentity(out, sizeof(out), "1.11.4", "6a4252f",
+                                       "esp32c6", "hello\nworld");
+        CHECK(n == 47 &&
+                  std::strcmp(out,
+                              "SpoolSense 1.11.4 (6a4252f) esp32c6\n"
+                              "hello\nworld") == 0,
+              "prepend: identity line, newline, then log");
+
+        n = formatLogsWithIdentity(out, sizeof(out), "1.11.4", "6a4252f",
+                                   "esp32c6", "");
+        CHECK(n == 36 &&
+                  std::strcmp(out, "SpoolSense 1.11.4 (6a4252f) esp32c6\n") == 0,
+              "prepend: empty log still yields identity line plus newline");
+
+        n = formatLogsWithIdentity(out, sizeof(out), "1.11.4", "6a4252f",
+                                   "esp32c6", nullptr);
+        CHECK(n == 36 &&
+                  std::strcmp(out, "SpoolSense 1.11.4 (6a4252f) esp32c6\n") == 0,
+              "prepend: null log still yields identity line plus newline");
+
+        char tight2[40];
+        n = formatLogsWithIdentity(tight2, sizeof(tight2), "1.11.4", "6a4252f",
+                                   "esp32c6", "hello");
+        CHECK(n == 39 &&
+                  std::strcmp(tight2,
+                              "SpoolSense 1.11.4 (6a4252f) esp32c6\nhel") == 0,
+              "prepend: log truncated to fit, NUL-terminated");
+
+        char exact36[36];
+        n = formatLogsWithIdentity(exact36, sizeof(exact36), "1.11.4",
+                                   "6a4252f", "esp32c6", "hello");
+        CHECK(n == 35 &&
+                  std::strcmp(exact36, "SpoolSense 1.11.4 (6a4252f) esp32c6") == 0,
+              "boundary: size 36 keeps identity only, no room for newline");
+
+        char exact37[37];
+        n = formatLogsWithIdentity(exact37, sizeof(exact37), "1.11.4",
+                                   "6a4252f", "esp32c6", "hello");
+        CHECK(n == 36 &&
+                  std::strcmp(exact37,
+                              "SpoolSense 1.11.4 (6a4252f) esp32c6\n") == 0,
+              "boundary: size 37 fits identity plus newline, no log");
+
+        // handleApiLogs passes log text living inside out at offset 97.
+        char combined[4194];
+        char* logs = combined + 97;
+        std::strcpy(logs, "log text");
+        n = formatLogsWithIdentity(combined, sizeof(combined), "1.11.4",
+                                   "6a4252f", "esp32c6", logs);
+        CHECK(n == 44 &&
+                  std::strcmp(combined,
+                              "SpoolSense 1.11.4 (6a4252f) esp32c6\n"
+                              "log text") == 0,
+              "prepend: overlapping in-buffer log is moved safely");
+
+        char worst[4194];
+        char biglog[4097];
+        std::memset(biglog, 'x', sizeof(biglog) - 1);
+        biglog[sizeof(biglog) - 1] = '\0';
+        n = formatLogsWithIdentity(worst, sizeof(worst), "1.11.4",
+                                   "0123456789abcdef0123456789abcdef01234567",
+                                   "seeed_xiao_esp32c6", biglog);
+        CHECK(n == 79 + 1 + 4096 && std::strlen(worst) == 79 + 1 + 4096,
+              "boundary: worst-case identity plus full 4096 log fits in 4194");
+
+        char guard[4];
+        guard[0] = 'Z';
+        CHECK(formatLogsWithIdentity(nullptr, 64, "1.11.4", "6a4252f",
+                                     "esp32c6", "x") == 0,
+              "prepend: null out returns 0");
+        CHECK(formatLogsWithIdentity(guard, 0, "1.11.4", "6a4252f", "esp32c6",
+                                     "x") == 0 &&
+                  guard[0] == 'Z',
+              "prepend: size 0 returns 0 and leaves the buffer untouched");
+    }
+
     const char* commit = firmwareBuildCommit();
     CHECK(commit != nullptr, "case 8: build commit is non-null");
     CHECK(commitIsUnknownOrHex(commit),
