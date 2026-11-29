@@ -30,7 +30,8 @@ class DeductionManager {
 public:
     static DeductionManager& getInstance();
 
-    // One-time init: statically allocates the tracker mutex (no new heap).
+    // One-time init: statically allocates the tracker mutex (no new heap) and
+    // creates the "deductions" NVS namespace so read-only lookups find it.
     // Must be called during setup() before NFC and HA tasks start. Returns
     // false if the mutex could not be created — deduction is then disabled
     // (every apply fails closed, NVS pending survives).
