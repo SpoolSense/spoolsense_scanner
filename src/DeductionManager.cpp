@@ -31,6 +31,15 @@ bool DeductionManager::begin() {
         // Static allocation — honors the no-new-heap rule.
         mutex_ = xSemaphoreCreateMutexStatic(&mutexBuffer_);
     }
+    if (mutex_ != nullptr) {
+        // Create the namespace so read-only opens don't log NOT_FOUND (#358).
+        Preferences prefs;
+        if (prefs.begin("deductions", false)) {
+            prefs.end();
+        } else {
+            Serial.println("DeductionManager: could not create deductions NVS namespace");
+        }
+    }
 #endif
     return mutex_ != nullptr;
 }
