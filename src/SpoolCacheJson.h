@@ -72,3 +72,36 @@ inline size_t spoolCacheEmitJson(const CachedSpool& s, char* out, size_t outSize
     }
     return (size_t)w;
 }
+
+// One TCP segment; holds the worst-case record (~709 B) plus its comma.
+constexpr size_t kSpoolCacheBatchBytes = 1460;
+
+// Writes "[" rec ("," rec)* "]" through sink(const char*, size_t), packing whole
+// records into chunks of at most bufSize bytes (bufSize >= 2). A record that
+// does not fit an empty buffer is skipped. sink is never called with length 0.
+template <typename Sink>
+inline void spoolCacheEmitArray(const CachedSpool* recs, size_t count,
+                                char* buf, size_t bufSize, Sink&& sink) {
+    size_t len = 0;
+    bool first = true;
+    buf[len++] = '[';
+    for (size_t i = 0; i < count;) {
+        size_t sep = first ? 0 : 1;
+        size_t n = (len + sep < bufSize)
+            ? spoolCacheEmitJson(recs[i], buf + len + sep, bufSize - len - sep)
+            : 0;
+        if (n > 0) {
+            if (sep) buf[len] = ',';
+            len += sep + n;
+            first = false;
+            i++;
+        } else if (len > 0) {
+            sink(buf, len);
+            len = 0;  // retry the same record into the empty buffer
+        } else {
+            i++;  // too big even for an empty buffer
+        }
+    }
+    buf[len++] = ']';
+    sink(buf, len);
+}
