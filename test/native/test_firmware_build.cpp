@@ -1,0 +1,83 @@
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "FirmwareBuildInfo.h"
+
+#ifndef EXPECT_BOARD
+#error "EXPECT_BOARD must be defined by the build (see test/native/Makefile)"
+#endif
+
+static int failures = 0;
+#define CHECK(c, name) do { if (c) std::printf("  PASS  %s\n", name); else { std::printf("  FAIL  %s\n", name); failures++; } } while (0)
+
+static bool commitIsUnknownOrHex(const char* s) {
+    if (!s) return false;
+    if (std::strcmp(s, "unknown") == 0) return true;
+    size_t n = std::strlen(s);
+    if (n < 4 || n > 40) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+int main() {
+    char buf[64];
+
+    int n = formatFirmwareLine(buf, sizeof(buf), "1.11.4", "6a4252f", "esp32c6");
+    CHECK(n == 35, "case 1: returns 35");
+    CHECK(std::strcmp(buf, "SpoolSense 1.11.4 (6a4252f) esp32c6") == 0,
+          "case 1: full identity line");
+
+    formatFirmwareLine(buf, sizeof(buf), "1.11.4", "", "esp32c6");
+    CHECK(std::strcmp(buf, "SpoolSense 1.11.4 (unknown) esp32c6") == 0,
+          "case 2: empty commit becomes unknown");
+
+    formatFirmwareLine(buf, sizeof(buf), "1.11.4", nullptr, "esp32c6");
+    CHECK(std::strcmp(buf, "SpoolSense 1.11.4 (unknown) esp32c6") == 0,
+          "case 3: null commit becomes unknown");
+
+    formatFirmwareLine(buf, sizeof(buf), nullptr, "6a4252f", nullptr);
+    CHECK(std::strcmp(buf, "SpoolSense unknown (6a4252f) unknown") == 0,
+          "case 4: null version and board become unknown");
+
+    char small[12];
+    std::memset(small, 'X', sizeof(small));
+    n = formatFirmwareLine(small, sizeof(small), "1.11.4", "6a4252f", "esp32c6");
+    CHECK(n == 35, "case 5: truncation still reports full length");
+    CHECK(std::strcmp(small, "SpoolSense ") == 0,
+          "case 5: truncated to 11 chars plus NUL");
+
+    buf[0] = 'Z';
+    CHECK(formatFirmwareLine(buf, 0, "1.11.4", "6a4252f", "esp32c6") == 0,
+          "case 6: size 0 returns 0");
+    CHECK(buf[0] == 'Z', "case 6: size 0 leaves the buffer untouched");
+
+    CHECK(formatFirmwareLine(nullptr, 64, "1.11.4", "6a4252f", "esp32c6") == 0,
+          "case 7: null out returns 0");
+
+    const char* commit = firmwareBuildCommit();
+    CHECK(commit != nullptr, "case 8: build commit is non-null");
+    CHECK(commitIsUnknownOrHex(commit),
+          "case 8: build commit is unknown or 4-40 lowercase hex");
+
+    CHECK(std::strcmp(firmwareBoardName(), EXPECT_BOARD) == 0,
+          "board name matches EXPECT_BOARD");
+
+    char line[96];
+    formatFirmwareLine(line, sizeof(line), "1.11.4", firmwareBuildCommit(),
+                       firmwareBoardName());
+    std::string s(line);
+    CHECK(s.rfind("SpoolSense 1.11.4 (", 0) == 0,
+          "case 9: line starts with the version prefix");
+    std::string suffix = std::string(") ") + EXPECT_BOARD;
+    CHECK(s.size() >= suffix.size() &&
+              s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0,
+          "case 9: line ends with ) EXPECT_BOARD");
+
+    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);
+    return failures ? 1 : 0;
+}

@@ -22,6 +22,7 @@
 #include "OpenTag3DLogo.h"
 #include "OpenSpoolLogo.h"
 #include "LogBuffer.h"
+#include "FirmwareBuildInfo.h"
 #include "ConfigurationManager.h"
 #include "NFCManager.h"
 #include "U1Manager.h"
@@ -1220,24 +1221,8 @@ void WebServerManager::handleApiPostConfig() {
 void WebServerManager::handleApiVersion() {
     JsonDocument doc;
     doc["version"] = FIRMWARE_VERSION;
-    // Matches the PlatformIO env / release-asset naming for each target.
-    // XIAO must precede BOARD_ESP32_C6 — its env defines both flags, and the
-    // OTA page downloads spoolsense_scanner_<board>.bin by this string.
-#if defined(BOARD_SEEED_XIAO_ESP32_C6)
-    doc["board"] = "seeed_xiao_esp32c6";
-#elif defined(BOARD_ESP32_C6)
-    doc["board"] = "esp32c6";
-#elif defined(BOARD_ESP32_C5)
-    doc["board"] = "esp32c5";
-#elif defined(BOARD_ESP32_C3)
-    doc["board"] = "esp32c3";
-#elif defined(BOARD_S3_DEVKITC)
-    doc["board"] = "esp32s3devkitc";
-#elif defined(BOARD_ESP32_S3)
-    doc["board"] = "esp32s3zero";
-#else
-    doc["board"] = "esp32dev";
-#endif
+    doc["board"] = firmwareBoardName();
+    doc["build"] = firmwareBuildCommit();
     String body;
     serializeJson(doc, body);
     _server.send(200, "application/json", body);

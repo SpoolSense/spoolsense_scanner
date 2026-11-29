@@ -7,9 +7,16 @@ CFLAGS = -std=c11 -DNATIVE_TEST -I../../lib/openprinttag -I../../lib/opentag3d
 OPT_OBJS = openprinttag_lib.o cbor_native.o
 OT3D_OBJS = opentag3d_lib.o
 
+PYTHON ?= python3
+FWB_SRCS = test_firmware_build.cpp ../../src/FirmwareBuildInfo.cpp
+FWB_DEPS = $(FWB_SRCS) ../../src/FirmwareBuildInfo.h
+FWB_VARIANTS = test_firmware_build test_firmware_build_xiao test_firmware_build_c6 \
+               test_firmware_build_c5 test_firmware_build_c3 \
+               test_firmware_build_s3devkitc test_firmware_build_s3zero
+
 .PHONY: all clean test test_deduction_manager_compile
 
-all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot
+all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
 
 openprinttag_lib.o: ../../lib/openprinttag/openprinttag_lib.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -65,7 +72,28 @@ test_raw_write_slot: test_raw_write_slot.cpp ../../src/RawWriteSlot.h ../../src/
 test_ndef_mime_builder: test_ndef_mime_builder.cpp ../../src/NdefMimeBuilder.h
 	$(CXX) $(CXXFLAGS) -o $@ test_ndef_mime_builder.cpp
 
-test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot
+test_firmware_build: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DEXPECT_BOARD=\"esp32dev\" -o $@ $(FWB_SRCS)
+
+test_firmware_build_xiao: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_C6=1 -DBOARD_SEEED_XIAO_ESP32_C6=1 -DEXPECT_BOARD=\"seeed_xiao_esp32c6\" -o $@ $(FWB_SRCS)
+
+test_firmware_build_c6: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_C6=1 -DEXPECT_BOARD=\"esp32c6\" -o $@ $(FWB_SRCS)
+
+test_firmware_build_c5: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_C5=1 -DEXPECT_BOARD=\"esp32c5\" -o $@ $(FWB_SRCS)
+
+test_firmware_build_c3: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_C3=1 -DEXPECT_BOARD=\"esp32c3\" -o $@ $(FWB_SRCS)
+
+test_firmware_build_s3devkitc: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_DEVKITC=1 -DEXPECT_BOARD=\"esp32s3devkitc\" -o $@ $(FWB_SRCS)
+
+test_firmware_build_s3zero: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_ZERO=1 -DEXPECT_BOARD=\"esp32s3zero\" -o $@ $(FWB_SRCS)
+
+test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
 	@echo ""
 	@echo "=== Running PrinterManager tests ==="
 	@./test_printer_manager
@@ -109,8 +137,20 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@echo "=== Running raw write slot tests ==="
 	@./test_raw_write_slot
 	@echo ""
+	@echo "=== Running firmware build info tests ==="
+	@./test_firmware_build
+	@./test_firmware_build_xiao
+	@./test_firmware_build_c6
+	@./test_firmware_build_c5
+	@./test_firmware_build_c3
+	@./test_firmware_build_s3devkitc
+	@./test_firmware_build_s3zero
+	@echo ""
+	@echo "=== Running git commit bake tests ==="
+	@$(PYTHON) -B test_bake_git_commit.py
+	@echo ""
 
 clean:
 	rm -f test_printer_manager test_opt_ndef_bounds test_diagnostics \
 	      test_tft_landscape_layout test_tigertag_parser test_bambutag_parser \
-	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot *.o
+	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS) *.o
