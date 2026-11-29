@@ -422,17 +422,19 @@ uint16_t HardwareNFCConnection::readISO14443Pages(uint8_t startPage, uint8_t pag
 
     extern volatile uint32_t g_nfcScanPhasePage;
 
-    // NTAG21x FAST_READ: one exchange per up-to-96 pages instead of one per 4 pages. Each PN5180
+    // NTAG21x FAST_READ: one exchange per up-to-64 pages instead of one per 4 pages. Each PN5180
     // exchange costs ~8 SPI transactions, so this is the bulk of the read time. On any failure,
     // fall back to block reads for this tag (after re-activating it, as the failed command may
     // have dropped it out of the active state).
+    // Keep chunks at 64 pages: on the bench (ESP32-S3, PN5180 FW 3.5, NTAG215/216) replies were
+    // complete up to 71 pages, and every request for 72 or more stopped at 284 bytes.
     if (PN5180_FAST_READ && fastReadOk_ && pageCount > 4) {
         bool fastOk = true;
         for (int page = startPage; page < startPage + pageCount && fastOk; ) {
             feedTaskWatchdog();
             g_nfcScanPhasePage = page;
             int n = startPage + pageCount - page;
-            if (n > 96) n = 96;
+            if (n > 64) n = 64;
             fastOk = iso14443a_->ntagFastRead((uint8_t)page, (uint8_t)(page + n - 1),
                                               buffer + (page - startPage) * 4);
             if (fastOk) page += n;

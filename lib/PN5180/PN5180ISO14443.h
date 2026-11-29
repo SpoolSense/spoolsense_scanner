@@ -55,7 +55,8 @@ public:
   uint8_t activateTypeA(uint8_t *buffer, uint8_t kind);
   bool mifareBlockRead(uint8_t blockno,uint8_t *buffer);
   // NTAG21x / Ultralight EV1 FAST_READ (0x3A): reads startPage..endPage (inclusive) in one
-  // exchange into buffer ((endPage-startPage+1)*4 bytes, at most 100 pages). Returns false on
+  // exchange into buffer ((endPage-startPage+1)*4 bytes, at most 100 pages; replies longer than
+  // 71 pages came back cut off on the bench, so callers should ask for 64). Returns false on
   // NAK, timeout or short/garbled reply; the tag may need re-activation afterwards.
   bool ntagFastRead(uint8_t startPage, uint8_t endPage, uint8_t *buffer);
   // Why the last ntagFastRead() failed, for diagnostics: stage 1 = send failed, 2 = reply length
