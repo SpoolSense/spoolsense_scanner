@@ -92,6 +92,15 @@ static void read_u8_as_u16_field(const uint8_t *payload, size_t payload_len,
     }
 }
 
+/* Decode a one-byte field stored in 10 g steps into grams, provided the byte
+ * lies inside the declared NDEF payload. Example: 216 becomes 2160 g. */
+static void read_u8_x10_field(const uint8_t *payload, size_t payload_len,
+                              size_t offset, uint16_t *dst) {
+    if (available_field_bytes(payload_len, offset, sizeof(uint8_t)) == sizeof(uint8_t)) {
+        *dst = (uint16_t)(payload[offset] * 10);
+    }
+}
+
 /* Decode a six-byte, big-endian numeric field only when the complete field is
  * inside the declared NDEF payload. Example: the v2 six-byte barcode field
  * can hold GTIN value 12345543210; a truncated barcode remains zero. */
@@ -155,7 +164,10 @@ static void opentag3d_decode_v2_fields(const uint8_t *payload, size_t payload_le
     read_u8_field(payload, payload_len, OT3D_V2_OFF_SPOOL_CORE_DIAMETER, &out->spool_core_diameter_mm);
     read_u8_as_u16_field(payload, payload_len, OT3D_V2_OFF_TD, &out->transmission_distance);
     read_u8_field(payload, payload_len, OT3D_V2_OFF_MFI_TEMP, &out->mfi_temp_encoded);
-    read_u8_field(payload, payload_len, OT3D_V2_OFF_MFI_LOAD, &out->mfi_load);
+    read_u16_field(payload, payload_len, OT3D_V2_OFF_MFI_LOAD, &out->mfi_load_g);
+    if (out->mfi_load_g == 0) {
+        read_u8_x10_field(payload, payload_len, OT3D_V2_OFF_DEPRECATED_MFI_LOAD, &out->mfi_load_g);
+    }
     read_u8_field(payload, payload_len, OT3D_V2_OFF_MFI_VALUE, &out->mfi_value);
     read_str_field(payload, payload_len, OT3D_V2_OFF_DATA_URL, OT3D_V2_LEN_DATA_URL, out->online_url, sizeof(out->online_url));
 }
@@ -243,7 +255,7 @@ opentag3d_result_t opentag3d_decode(const uint8_t *payload, size_t len, opentag3
 
     read_u8_field(payload, len, OT3D_V1_OFF_SPOOL_CORE_DIAMETER, &out->spool_core_diameter_mm);
     read_u8_field(payload, len, OT3D_V1_OFF_MFI_TEMP, &out->mfi_temp_encoded);
-    read_u8_field(payload, len, OT3D_V1_OFF_MFI_LOAD, &out->mfi_load);
+    read_u8_x10_field(payload, len, OT3D_V1_OFF_MFI_LOAD, &out->mfi_load_g);
     read_u8_field(payload, len, OT3D_V1_OFF_MFI_VALUE, &out->mfi_value);
     read_u8_field(payload, len, OT3D_V1_OFF_TOLERANCE, &out->measured_tolerance_um);
     read_u16_field(payload, len, OT3D_V1_OFF_EMPTY_SPOOL_WEIGHT, &out->empty_spool_weight_g);
@@ -266,6 +278,11 @@ opentag3d_result_t opentag3d_decode(const uint8_t *payload, size_t len, opentag3
 static void write_u16(uint8_t *p, uint16_t val) {
     p[0] = (uint8_t)(val >> 8);
     p[1] = (uint8_t)(val & 0xFF);
+}
+
+/* Grams to the one-byte 10 g-step encoding, clamped to 255 (2550 g). */
+static uint8_t ot3d_mfi_load_ticks(uint16_t grams) {
+    return grams / 10 > 255 ? 255 : (uint8_t)(grams / 10);
 }
 
 /* Write fixed-length field, pad with spaces */
@@ -337,7 +354,7 @@ static int opentag3d_encode_v2(const opentag3d_t *tag, uint8_t *buf, size_t bufl
      * spec caps TD at 25.0mm (250), so clamp to avoid silent byte truncation. */
     buf[OT3D_V2_OFF_TD] = (uint8_t)(tag->transmission_distance > 250 ? 250 : tag->transmission_distance);
     buf[OT3D_V2_OFF_MFI_TEMP] = tag->mfi_temp_encoded;
-    buf[OT3D_V2_OFF_MFI_LOAD] = tag->mfi_load;
+    write_u16(buf + OT3D_V2_OFF_MFI_LOAD, tag->mfi_load_g);  /* deprecated 0xA9 stays 0 from the memset */
     buf[OT3D_V2_OFF_MFI_VALUE] = tag->mfi_value;
     write_str(tag->online_url, buf + OT3D_V2_OFF_DATA_URL, OT3D_V2_LEN_DATA_URL);
 
@@ -389,7 +406,7 @@ static int opentag3d_encode_v1(const opentag3d_t *tag, uint8_t *buf, size_t bufl
 
         buf[OT3D_V1_OFF_SPOOL_CORE_DIAMETER] = tag->spool_core_diameter_mm;
         buf[OT3D_V1_OFF_MFI_TEMP] = tag->mfi_temp_encoded;
-        buf[OT3D_V1_OFF_MFI_LOAD] = tag->mfi_load;
+        buf[OT3D_V1_OFF_MFI_LOAD] = ot3d_mfi_load_ticks(tag->mfi_load_g);
         buf[OT3D_V1_OFF_MFI_VALUE] = tag->mfi_value;
         buf[OT3D_V1_OFF_TOLERANCE] = tag->measured_tolerance_um;
         write_u16(buf + OT3D_V1_OFF_EMPTY_SPOOL_WEIGHT, tag->empty_spool_weight_g);
@@ -442,7 +459,7 @@ static void ot3d_norm_str(const char *s, size_t field_len, char *dst) {
     dst[n] = '\0';
 }
 
-typedef enum { OT3D_F_STR, OT3D_F_U8, OT3D_F_U16, OT3D_F_U48, OT3D_F_RGBA } ot3d_field_kind_t;
+typedef enum { OT3D_F_STR, OT3D_F_U8, OT3D_F_U16, OT3D_F_U48, OT3D_F_RGBA, OT3D_F_MFI_LOAD } ot3d_field_kind_t;
 
 typedef struct {
     uint64_t bit;
@@ -499,7 +516,7 @@ static const ot3d_field_t ot3d_fields[] = {
     OT3D_U8 (OT3D_PATCH_MFG_SECOND,         manufacture_second,       OT3D_V2_OFF_MFG_TIME + 2,        OT3D_V1_OFF_MFG_TIME + 2),
     OT3D_U8 (OT3D_PATCH_SPOOL_CORE,         spool_core_diameter_mm,   OT3D_V2_OFF_SPOOL_CORE_DIAMETER, OT3D_V1_OFF_SPOOL_CORE_DIAMETER),
     OT3D_U8 (OT3D_PATCH_MFI_TEMP,           mfi_temp_encoded,         OT3D_V2_OFF_MFI_TEMP,            OT3D_V1_OFF_MFI_TEMP),
-    OT3D_U8 (OT3D_PATCH_MFI_LOAD,           mfi_load,                 OT3D_V2_OFF_MFI_LOAD,            OT3D_V1_OFF_MFI_LOAD),
+    { OT3D_PATCH_MFI_LOAD,           OT3D_V2_OFF_MFI_LOAD, 2, OT3D_V1_OFF_MFI_LOAD, 1, OT3D_F_MFI_LOAD, OT3D_MEMOFF(mfi_load_g) },
     OT3D_U8 (OT3D_PATCH_MFI_VALUE,          mfi_value,                OT3D_V2_OFF_MFI_VALUE,           OT3D_V1_OFF_MFI_VALUE),
     OT3D_U8 (OT3D_PATCH_TOLERANCE,          measured_tolerance_um,    OT3D_V2_OFF_TOLERANCE,           OT3D_V1_OFF_TOLERANCE),
     OT3D_U16(OT3D_PATCH_EMPTY_SPOOL_WEIGHT, empty_spool_weight_g,     OT3D_V2_OFF_EMPTY_SPOOL_WEIGHT,  OT3D_V1_OFF_EMPTY_SPOOL_WEIGHT),
@@ -592,6 +609,20 @@ static int ot3d_field_differs(const ot3d_span_t *want, const ot3d_span_t *cur, u
             return 1;
         }
         return 0;
+    case OT3D_F_MFI_LOAD: {
+        uint16_t w, c;
+        memcpy(&w, want->val, sizeof(w));
+        memcpy(&c, cur->val, sizeof(c));
+        if (want->len == 1) {   /* v1: one byte in 10 g steps */
+            uint8_t wt = ot3d_mfi_load_ticks(w);
+            if (wt == ot3d_mfi_load_ticks(c)) return 0;
+            if (out_bytes) out_bytes[0] = wt;
+            return 1;
+        }
+        if (w == c) return 0;
+        if (out_bytes) write_u16(out_bytes, w);
+        return 1;
+    }
     }
     return -1;
 }
@@ -670,6 +701,13 @@ opentag3d_result_t opentag3d_patch_payload(uint8_t *raw, size_t *len, size_t cap
         uint8_t bytes[33];
         if (ot3d_field_differs(&want, &cur, bytes) != 1) continue;
         memcpy(raw + want.off, bytes, want.len);
+    }
+    /* A v2 clear must also zero the deprecated byte or decode falls back to
+     * it. A nonzero baseline means the field differed, so required_end
+     * already covers 0xA9. */
+    if (is_v2 && (patch->present & OT3D_PATCH_MFI_LOAD) &&
+        patch->values.mfi_load_g == 0 && baseline.mfi_load_g != 0) {
+        raw[OT3D_V2_OFF_DEPRECATED_MFI_LOAD] = 0;
     }
     *len = required_end;
     return OT3D_OK;
