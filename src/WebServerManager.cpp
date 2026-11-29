@@ -623,22 +623,9 @@ void WebServerManager::handleApiSpoolmanSpools() {
         const CachedSpool* recs = sm.spoolCacheRecords(count);
         _server.setContentLength(CONTENT_LENGTH_UNKNOWN);
         _server.send(200, "application/json", "");
-        _server.sendContent("[", 1);
-        // Pointer+length sendContent avoids a String temp per record; the
-        // separating comma rides in the same buffer to halve the chunk count.
-        char rec[513];
-        rec[0] = ',';
-        size_t emitted = 0;
-        for (size_t i = 0; i < count; i++) {
-            size_t len = spoolCacheEmitJson(recs[i], rec + 1, sizeof(rec) - 1);
-            if (len == 0) continue;
-            if (emitted++ > 0) {
-                _server.sendContent(rec, len + 1);
-            } else {
-                _server.sendContent(rec + 1, len);
-            }
-        }
-        _server.sendContent("]", 1);
+        char batch[kSpoolCacheBatchBytes];
+        spoolCacheEmitArray(recs, count, batch, sizeof(batch),
+                            [this](const char* p, size_t n) { _server.sendContent(p, n); });
         _server.sendContent("", 0);  // zero-length chunk ends chunked mode
         sm.spoolCacheUnlockRead();
         return;
