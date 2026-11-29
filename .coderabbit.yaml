@@ -1,68 +1,143 @@
-# CodeRabbit configuration for spoolsense_scanner
-# ESP32 Arduino firmware for NFC filament scanning
-
-language: "en-US"
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+language: en-US
 
 reviews:
-  profile: "assertive"
+  profile: assertive
   request_changes_workflow: true
   high_level_summary: true
   poem: false
   review_status: true
   auto_review:
     enabled: true
-    drafts: false
+    drafts: true
     base_branches:
-      - "main"
-      - "dev"
+      - main
+      - dev
+    auto_pause_after_reviewed_commits: 15
 
-  instructions: |
-    This is an ESP32 Arduino firmware project (C++17) using PlatformIO.
-    Target hardware: ESP32-S3-Zero and ESP32 DevKit/WROOM with PN5180 NFC reader.
-
-    ## Project-specific rules
-
-    **Memory — critical:**
-    - Flag any use of `new` or `malloc` — heap is limited (~200KB free at runtime)
-    - Flag `DynamicJsonDocument` — project uses `StaticJsonDocument` only
-    - Flag `String` concatenation in hot paths — prefer `snprintf` into fixed buffers
-
-    **Thread safety:**
-    - All code runs under FreeRTOS with multiple tasks (NFC scan, web server, MQTT, Spoolman)
-    - Flag any shared state access without mutex or `portENTER_CRITICAL`
-    - Flag direct member variable writes from web server handlers that are read by scan task
-
-    **NFC / hardware:**
-    - Tag format parsers belong in `lib/` (e.g. `lib/opentag3d/`, `lib/tigertag/`)
-    - New tag formats must add a `TagKind` enum value and handle it in NFCManager
-    - `StaticJsonDocument` size must be large enough for the actual payload — flag sizes under 512 bytes for complex nested responses
-
-    **Web UI:**
-    - HTML pages are PROGMEM strings in `src/*HTML.h` files — one file per page
-    - File naming: `<PageName>HTML.h` (e.g. `TroubleshootingHTML.h`, `TigerTagWriterHTML.h`)
-    - Nav links must be added to ALL pages when a new page is added
-
-    **Config:**
-    - All user-facing config must be in `include/UserConfig.h`
-    - No hardcoded WiFi credentials, MQTT passwords, or API keys anywhere
-    - Optional features (LCD, LED, TFT) must be gated with `#if defined(ENABLE_X) && ENABLE_X`
-
-    **Compile targets:**
-    - Changes must compile on both `esp32dev` and `esp32s3zero`
-    - PRs should note if only one target was tested
-
-    **Workflow:**
-    - PRs must target `dev` branch, not `main`
-    - `main` is production-only — merged from dev with version bumps
+  # V2 has no reviews.instructions; use a repository-wide path instruction.
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Follow .coderabbit/review-guidelines.md and CONTRIBUTING.md, checking claims
+        against the current code. This is ESP32 firmware using PlatformIO,
+        pioarduino / Arduino 3.x, FreeRTOS, and seven build environments.
+        Prioritize correctness, bounded memory, task ownership, tag integrity,
+        and OTA compatibility. ArduinoJson is v7: JsonDocument is correct;
+        StaticJsonDocument and DynamicJsonDocument are deprecated.
+        Feature PRs target dev. Require precise validation results and distinguish
+        native tests, firmware builds, and physical hardware tests.
+    - path: "src/NFC*"
+      instructions: |
+        Keep normal reader I/O and queued writes on NFCScanTask. Check tagMutex
+        snapshots, completedMutex, queue failures, raw-write slot ownership,
+        request IDs, and selected-UID validation before writes. Check length,
+        page, capability-container, and NDEF bounds. Preserve unknown record
+        bytes, tag-removal behavior, and post-write readback. Diagnostics must
+        pause scanning before accessing the reader. New formats need TagKind
+        handling and parser tests; do not assume all readers support all protocols.
+    - path: "src/Hardware*"
+      instructions: |
+        Preserve NFCConnectionI contracts across PN5180, PN532, and RC522.
+        Check UID destination capacity, protocol-specific page/block sizes,
+        timeout and recovery behavior, and session cleanup. Use BoardPins,
+        NfcSpiBus, and SharedSPIBus ownership as applicable; check guards before
+        bus access and preserve board-specific SPI clock settings.
+    - path: "lib/**"
+      instructions: |
+        Review first-party tag parser changes for truncated input, integer
+        overflow, endianness, NDEF/CBOR bounds, and round-trip preservation.
+        Keep format parsing separate from task orchestration. Cover boundary
+        cases in test/native. PN5180 driver changes require SPI/session review
+        and hardware evidence. Leave vendored htcw libraries alone unless the
+        change explicitly updates them with compatibility evidence.
+    - path: "src/*HTML.h"
+      instructions: |
+        Keep pages in PROGMEM and edit readable sources, not src/gen output.
+        Reuse SharedCSS.h and SharedJS.h. Keep navigation consistent across
+        page headers. Escape untrusted data before inserting it into HTML,
+        validate fetch failures, and preserve writer request IDs and readback
+        behavior. Avoid changes that grow flash without checking the C3 budget.
+    - path: "src/WebServerManager*"
+      instructions: |
+        Handlers run on the main loop, not an independent web task. Keep work
+        bounded; enqueue NFC operations and use snapshots for shared state.
+        Check body-size limits, JSON errors, numeric ranges, and response escaping.
+        Serialize outbound HTTP with g_httpMutex and release it on every exit.
+        Preserve OTA exclusivity checks after mutex acquisition and the OTA
+        drain/handshake barrier. Preserve spool-cache-before-HTTP lock order.
+        Avoid full-response buffering and unbounded JsonDocument growth.
+    - path: "test/native/**"
+      instructions: |
+        Use the Makefile suite and existing native stubs. Test observable behavior
+        and malformed-input boundaries. Do not weaken assertions to accommodate
+        a regression. Explain corrections to existing tests. Native tests do not
+        prove RF timing, real FreeRTOS scheduling, wiring, or OTA behavior.
+    - path: "scripts/**"
+      instructions: |
+        Preserve deterministic gzip generation from readable web headers and
+        FIRMWARE_VERSION. Check flash budgets against each environment's app0
+        partition, with the default 97 percent gate. Do not relax the gate to
+        hide growth. Keep the C5 library patch fail-closed on unexpected input.
+    - path: ".github/**"
+      instructions: |
+        Keep the CI matrix aligned with all seven platformio.ini environments,
+        native tests, and per-environment flash-budget checks. Build with
+        UserConfig.example.h and preserve dependency pins. Review workflow
+        permissions, secret handling, and release triggers carefully; feature
+        work must not introduce version bumps or rewrite released changelogs.
 
   path_filters:
+    - "!lib/htcw_*/**"
+    - "!src/gen/**"
     - "!.pio/**"
     - "!.vscode/**"
+    - "!build/**"
+    - "!test/build/**"
+    - "!test/native/*.o"
+    - "!test/native/*.dSYM/**"
+    - "!docs/*-preview.html"
+    - "!serial.log"
+
+  pre_merge_checks:
+    issue_assessment:
+      mode: warning
+    custom_checks:
+      - name: Public attribution
+        mode: error
+        instructions: |
+          Fail if added code, comments, documentation, commit messages, or PR
+          title/body contain authorship credit to automated assistants, models,
+          or generation tools, including attribution trailers. Ordinary
+          dependency names and policy text prohibiting attribution are allowed.
+          Pass when no such attribution is introduced. Report unavailable commit
+          or PR metadata as unverified instead of claiming it was inspected.
+      - name: Release-only version metadata
+        mode: error
+        instructions: |
+          Fail a feature or fix PR that edits CHANGELOG.md or changes a
+          FIRMWARE_VERSION definition. Allow those edits only in release PRs: a PR
+          whose title starts with "chore: bump version" or "Release v". Fail any new [Unreleased] changelog section or
+          edits to already released entries. References to FIRMWARE_VERSION
+          that do not change its value are allowed.
+      - name: Task memory review
+        mode: warning
+        instructions: |
+          Flag each new heap allocation or growing container in task code or
+          its callees, including new/malloc/realloc and new JsonDocument use,
+          and each new or enlarged local buffer of at least 1024 bytes.
+          Pass only if there are none, or the PR documents bounded size,
+          allocation-failure handling, lifetime, and measured heap/stack impact
+          on affected constrained boards. JsonDocument is the supported v7 API;
+          do not recommend deprecated document classes or large stack buffers
+          as a substitute. Treat unmeasured memory impact as unverified.
 
 knowledge_base:
   opt_out: false
-
-code_generation:
-  docstrings:
-    enabled: false
-
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - .coderabbit/review-guidelines.md
+      - CONTRIBUTING.md
+  learnings:
+    scope: local
