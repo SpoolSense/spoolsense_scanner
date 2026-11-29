@@ -22,6 +22,7 @@
 #include "OpenTag3DLogo.h"
 #include "OpenSpoolLogo.h"
 #include "LogBuffer.h"
+#include "FirmwareBuildInfo.h"
 #include "ConfigurationManager.h"
 #include "NFCManager.h"
 #include "U1Manager.h"
@@ -408,12 +409,20 @@ void WebServerManager::handleLogViewer() {
 }
 
 void WebServerManager::handleApiLogs() {
-    char* buf = (char*)malloc(4097);
+    // Identity line (fits in 96, same bound as the boot line) + '\n' +
+    // log (<= 4096) + NUL, so /logs always starts with the identity.
+    const size_t kIdentityMax = 96;
+    const size_t kLogMax = 4096;
+    const size_t total = kIdentityMax + 1 + kLogMax + 1;
+    char* buf = (char*)malloc(total);
     if (!buf) {
         _server.send(500, "text/plain", "out of memory");
         return;
     }
-    LogBuffer::getInstance().getLog(buf, 4097);
+    char* logs = buf + kIdentityMax + 1;
+    LogBuffer::getInstance().getLog(logs, kLogMax + 1);
+    formatLogsWithIdentity(buf, total, FIRMWARE_VERSION, firmwareBuildCommit(),
+                           firmwareBoardName(), logs);
     _server.send(200, "text/plain", buf);
     free(buf);
 }
@@ -1220,24 +1229,8 @@ void WebServerManager::handleApiPostConfig() {
 void WebServerManager::handleApiVersion() {
     JsonDocument doc;
     doc["version"] = FIRMWARE_VERSION;
-    // Matches the PlatformIO env / release-asset naming for each target.
-    // XIAO must precede BOARD_ESP32_C6 — its env defines both flags, and the
-    // OTA page downloads spoolsense_scanner_<board>.bin by this string.
-#if defined(BOARD_SEEED_XIAO_ESP32_C6)
-    doc["board"] = "seeed_xiao_esp32c6";
-#elif defined(BOARD_ESP32_C6)
-    doc["board"] = "esp32c6";
-#elif defined(BOARD_ESP32_C5)
-    doc["board"] = "esp32c5";
-#elif defined(BOARD_ESP32_C3)
-    doc["board"] = "esp32c3";
-#elif defined(BOARD_S3_DEVKITC)
-    doc["board"] = "esp32s3devkitc";
-#elif defined(BOARD_ESP32_S3)
-    doc["board"] = "esp32s3zero";
-#else
-    doc["board"] = "esp32dev";
-#endif
+    doc["board"] = firmwareBoardName();
+    doc["build"] = firmwareBuildCommit();
     String body;
     serializeJson(doc, body);
     _server.send(200, "application/json", body);
