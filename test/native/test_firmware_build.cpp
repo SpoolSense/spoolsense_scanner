@@ -59,6 +59,34 @@ int main() {
     CHECK(formatFirmwareLine(nullptr, 64, "1.11.4", "6a4252f", "esp32c6") == 0,
           "case 7: null out returns 0");
 
+    formatFirmwareLine(buf, sizeof(buf), "", "6a4252f", "");
+    CHECK(std::strcmp(buf, "SpoolSense unknown (6a4252f) unknown") == 0,
+          "case 4b: empty version and board become unknown");
+
+    char fit[36];
+    std::memset(fit, 'Y', sizeof(fit));
+    n = formatFirmwareLine(fit, sizeof(fit), "1.11.4", "6a4252f", "esp32c6");
+    CHECK(n == 35 && std::strcmp(fit, "SpoolSense 1.11.4 (6a4252f) esp32c6") == 0,
+          "boundary: exact-size buffer holds the whole line");
+    CHECK(fit[35] == '\0', "boundary: exact-size buffer is NUL-terminated");
+
+    char tight[35];
+    std::memset(tight, 'Y', sizeof(tight));
+    n = formatFirmwareLine(tight, sizeof(tight), "1.11.4", "6a4252f", "esp32c6");
+    CHECK(n == 35, "boundary: one-short buffer still reports full length");
+    CHECK(std::strlen(tight) == 34 &&
+              std::memcmp(tight, "SpoolSense 1.11.4 (6a4252f) esp32c", 34) == 0,
+          "boundary: one-short buffer truncates to 34 chars plus NUL");
+
+    // The boot line buffer in main.cpp is char line[96]; the longest real case
+    // (40-char commit, longest board name) must fit without truncation.
+    char boot[96];
+    n = formatFirmwareLine(boot, sizeof(boot), "1.11.4",
+                           "0123456789abcdef0123456789abcdef01234567",
+                           "seeed_xiao_esp32c6");
+    CHECK(n == 79 && n < 96 && std::strlen(boot) == 79,
+          "boundary: worst-case boot line fits in 96");
+
     const char* commit = firmwareBuildCommit();
     CHECK(commit != nullptr, "case 8: build commit is non-null");
     CHECK(commitIsUnknownOrHex(commit),

@@ -53,6 +53,9 @@ class SanitizeCommitTests(unittest.TestCase):
     def test_too_short_rejected(self):
         self.assertEqual(bake_git_commit.sanitize_commit("abc"), "unknown")
 
+    def test_four_char_hex_kept(self):
+        self.assertEqual(bake_git_commit.sanitize_commit("abcd"), "abcd")
+
 
 class ReadCommitTests(unittest.TestCase):
     def test_missing_git_binary_returns_unknown(self):
@@ -118,6 +121,19 @@ class BakeTests(unittest.TestCase):
             header = os.path.join(tmp, "src", "gen", "FirmwareBuildCommit.h")
             with open(header, "r", encoding="utf-8") as fh:
                 self.assertIn('#define FW_GIT_COMMIT "unknown"', fh.read())
+
+    def test_bake_twice_leaves_header_untouched(self):
+        # The no-recompile contract end to end: a second bake with the same
+        # commit must not rewrite the generated header.
+        with tempfile.TemporaryDirectory() as tmp:
+            bake_git_commit.bake(tmp, git="spoolsense-no-such-git")
+            header = os.path.join(tmp, "src", "gen", "FirmwareBuildCommit.h")
+            mtime_before = os.stat(header).st_mtime_ns
+            self.assertEqual(
+                bake_git_commit.bake(tmp, git="spoolsense-no-such-git"),
+                "unknown")
+            self.assertEqual(os.stat(header).st_mtime_ns, mtime_before)
+            self.assertFalse(os.path.exists(header + ".tmp"))
 
 
 class SingleIncluderTests(unittest.TestCase):
