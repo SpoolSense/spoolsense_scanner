@@ -2,6 +2,7 @@
 #define HARDWARE_NFC_CONNECTION_H
 
 #include "NFCConnectionI.h"
+#include "NfcReaderPins.h"
 #include "BoardPins.h"
 #include <PN5180.h>
 #include <PN5180ISO15693.h>
@@ -11,6 +12,8 @@
 class HardwareNFCConnection : public NFCConnectionI {
 public:
     HardwareNFCConnection();
+    // For use after prepareNfcReaders() with the complete set of readers.
+    explicit HardwareNFCConnection(const NfcReaderPins& pins);
     ~HardwareNFCConnection() override;
 
     bool begin() override;
@@ -41,10 +44,8 @@ public:
     bool isPN5180Ready() const { return pn5180Ready_; }
 
 private:
-    // Effective NFC pins, captured once from ConfigurationManager at begin()
-    // — runtime overrides (#201) apply on the post-save reboot
-    uint8_t pinRst_ = 0, pinNss_ = 0, pinBusy_ = 0;
-    uint8_t pinSck_ = 0, pinMosi_ = 0, pinMiso_ = 0;
+    NfcReaderPins pins_{};
+    bool explicitPins_ = false;
     PN5180ISO15693* nfc_ = nullptr;
     PN5180ISO14443* iso14443a_ = nullptr;
     opt_nfc_hal_t hal_;

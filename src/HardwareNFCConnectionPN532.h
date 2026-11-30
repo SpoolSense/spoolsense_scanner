@@ -2,6 +2,7 @@
 #define HARDWARE_NFC_CONNECTION_PN532_H
 
 #include "NFCConnectionI.h"
+#include "NfcReaderPins.h"
 #include "BoardPins.h"
 #include <Adafruit_PN532.h>
 
@@ -9,6 +10,8 @@
 class HardwareNFCConnectionPN532 : public NFCConnectionI {
 public:
     HardwareNFCConnectionPN532();
+    // For use after prepareNfcReaders() with the complete set of readers.
+    explicit HardwareNFCConnectionPN532(const NfcReaderPins& pins);
     ~HardwareNFCConnectionPN532() override;
 
     bool begin() override;
@@ -33,8 +36,8 @@ public:
     bool getDiagnosticSnapshot(ReaderDiagnostics& out) override;
 
 private:
-    // Effective NFC pins from ConfigurationManager (#201); BUSY slot unused on PN532
-    uint8_t pinRst_ = 0, pinSs_ = 0, pinSck_ = 0, pinMosi_ = 0, pinMiso_ = 0;
+    NfcReaderPins pins_{};
+    bool explicitPins_ = false;
     Adafruit_PN532* pn532_ = nullptr;
     opt_nfc_hal_t hal_;
     uint8_t currentUid_[10];

@@ -2,6 +2,7 @@
 #define HARDWARE_NFC_CONNECTION_RC522_H
 
 #include "NFCConnectionI.h"
+#include "NfcReaderPins.h"
 
 #include <MFRC522DriverPinSimple.h>
 #include <MFRC522DriverSPI.h>
@@ -16,6 +17,8 @@
 class HardwareNFCConnectionRC522 : public NFCConnectionI {
 public:
     HardwareNFCConnectionRC522();
+    // For use after prepareNfcReaders() with the complete set of readers.
+    explicit HardwareNFCConnectionRC522(const NfcReaderPins& pins);
     ~HardwareNFCConnectionRC522() override;
 
     bool begin() override;
@@ -41,15 +44,13 @@ public:
     bool getDiagnosticSnapshot(ReaderDiagnostics& out) override;
 
 private:
+    NfcReaderPins pins_{};
+    bool explicitPins_ = false;
+
     // These objects are unique to the RC522 backend. The MFRC522v2 library
     // separates chip-select control, SPI transport, and the reader protocol
     // into three objects, while the PN5180 and PN532 backends use their own
     // libraries' reader objects directly.
-    uint8_t pinRst_ = 0;
-    uint8_t pinSs_ = 0;
-    uint8_t pinSck_ = 0;
-    uint8_t pinMosi_ = 0;
-    uint8_t pinMiso_ = 0;
 
     MFRC522DriverPinSimple* chipSelect_ = nullptr;
     MFRC522DriverSPI* driver_ = nullptr;
