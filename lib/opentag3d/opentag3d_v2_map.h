@@ -1,7 +1,7 @@
 #ifndef OPENTAG3D_V2_MAP_H
 #define OPENTAG3D_V2_MAP_H
 
-/* OpenTag3D spec v2.000 core memory map, addresses 0x00..0xDF.
+/* OpenTag3D spec v2.004 core memory map, addresses 0x00..0xDF.
  * Offsets and lengths derived from opentag3d-spec-v2.json.
  * Trailing comments: type, unit, scaling, required (as per spec).
  */
@@ -86,10 +86,12 @@
 #define OT3D_V2_LEN_TD                  1
 #define OT3D_V2_OFF_MFI_TEMP            0xA8  /* int, unit=C, scaling=5 */
 #define OT3D_V2_LEN_MFI_TEMP            1
-#define OT3D_V2_OFF_MFI_LOAD            0xA9  /* int, unit=g, scaling=10 */
-#define OT3D_V2_LEN_MFI_LOAD            1
+#define OT3D_V2_OFF_DEPRECATED_MFI_LOAD 0xA9  /* int, unit=kg, scaling=0.01; deprecated in 2.004, fallback only */
+#define OT3D_V2_LEN_DEPRECATED_MFI_LOAD 1
 #define OT3D_V2_OFF_MFI_VALUE           0xAA  /* int, unit=g/min */
 #define OT3D_V2_LEN_MFI_VALUE           1
+#define OT3D_V2_OFF_MFI_LOAD            0xAB  /* int, unit=kg, scaling=0.001 (raw == grams), added 2.004 */
+#define OT3D_V2_LEN_MFI_LOAD            2
 #define OT3D_V2_OFF_DATA_URL            0xB8  /* ascii */
 #define OT3D_V2_LEN_DATA_URL            32
 
