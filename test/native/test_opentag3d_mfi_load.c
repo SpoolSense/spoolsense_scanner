@@ -307,6 +307,25 @@ int main(void) {
         CHECK(r == OT3D_OK && len == 0xAD && raw[0xA9] == 0 && raw[0xAB] == 0 &&
               raw[0xAC] == 0 && chk.mfi_load_g == 0,
               "H4: short clear with capacity grows to 0xAD, zeroes 0xA9..0xAC");
+
+        /* H5: len = capacity = 0xAC with a stale nonzero 0xAB. The two-byte
+         * field is incomplete, so the baseline comes from 0xA9; the clear must
+         * also zero the 0xAB byte already inside the record, or a later growth
+         * through 0xAC decodes it as a bogus load. */
+        memset(raw, 0, sizeof(raw));
+        build_v2_mfi(raw, 2000);
+        raw[0xA9] = 216;                        /* baseline decodes 2160 g */
+        raw[0xAB] = 0x08;                       /* stale half of the field */
+        len = 0xAC;
+        r = opentag3d_patch_payload(raw, &len, 0xAC, &p);
+        CHECK(r == OT3D_OK && len == 0xAC && raw[0xA9] == 0 && raw[0xAB] == 0,
+              "H5: clear at capacity 0xAC zeroes 0xA9 and the in-record 0xAB byte");
+        r = opentag3d_decode(raw, len, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 0, "H5: short record decodes 0 after the clear");
+        len = 0xAD;                             /* a later patch grows the record */
+        r = opentag3d_decode(raw, len, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 0,
+              "H5: growth through 0xAC still decodes 0 (no stale 0x08 00)");
     }
 
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);

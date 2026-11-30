@@ -713,12 +713,14 @@ opentag3d_result_t opentag3d_patch_payload(uint8_t *raw, size_t *len, size_t cap
         if (mfi_clear_in_place && f->bit == OT3D_PATCH_MFI_LOAD) continue;
         memcpy(raw + want.off, bytes, want.len);
     }
-    /* A v2 clear must also zero the deprecated byte or decode falls back to
-     * it. A nonzero baseline means 0xA9 lies inside the record, whether the
-     * patch grew to 0xAD or cleared in place below capacity. */
+    /* A v2 clear must also zero the deprecated byte, or decode falls back to
+     * it, and any half of the two-byte field that already lies inside the
+     * record, or a later growth would decode it as a bogus load. A nonzero
+     * baseline means 0xA9 lies inside the record. */
     if (is_v2 && (patch->present & OT3D_PATCH_MFI_LOAD) &&
         patch->values.mfi_load_g == 0 && baseline.mfi_load_g != 0) {
         raw[OT3D_V2_OFF_DEPRECATED_MFI_LOAD] = 0;
+        if (*len > OT3D_V2_OFF_MFI_LOAD) raw[OT3D_V2_OFF_MFI_LOAD] = 0;
     }
     *len = required_end;
     return OT3D_OK;
