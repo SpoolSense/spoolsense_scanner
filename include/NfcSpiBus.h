@@ -20,3 +20,7 @@
     #define PN5180_SPI_BUS HSPI  // SPI2 on classic ESP32
   #endif
 #endif
+
+class SPIClass;
+// Dedicated NFC bus, or the TFT's Arduino SPI handle on shared-bus boards.
+SPIClass& nfcSpiBus();
