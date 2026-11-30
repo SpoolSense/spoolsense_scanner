@@ -251,6 +251,64 @@ int main(void) {
               "G5: v1 patch 2550 g writes byte 255, decodes 2550");
     }
 
+    /* H: v2 clear on a record too short to hold 0xAB..0xAC. The baseline
+     * load lives only in the deprecated 0xA9 byte, so the clear zeroes that
+     * byte in place instead of growing the record past capacity; a nonzero
+     * write past capacity is still rejected. */
+    printf("[H] v2 mfi clear below capacity (short record)\n");
+    {
+        opentag3d_patch_t p;
+
+        memset(&p, 0, sizeof(p));
+        p.present = OT3D_PATCH_MFI_LOAD;
+        p.values.mfi_load_g = 0;
+
+        memset(raw, 0, sizeof(raw));
+        build_v2_mfi(raw, 2000);
+        raw[0xA9] = 216;                        /* baseline decodes 2160 g */
+        len = 0xAA;
+        memset(raw + 0xAA, 0x77, 4);            /* past capacity: must stay */
+        memcpy(snapshot, raw, sizeof(raw));
+        r = opentag3d_patch_payload(raw, &len, 0xAA, &p);
+        r = r == OT3D_OK ? opentag3d_decode(raw, len, &chk) : r;
+        CHECK(r == OT3D_OK && len == 0xAA && raw[0xA9] == 0 &&
+              chk.mfi_load_g == 0 && memcmp(raw + 0xAA, snapshot + 0xAA, 4) == 0,
+              "H1: clear at capacity 0xAA zeroes 0xA9 in place, no growth");
+
+        memset(raw, 0, sizeof(raw));
+        build_v2_mfi(raw, 2000);
+        raw[0xA9] = 216;
+        len = 0xAA;
+        r = opentag3d_patch_payload(raw, &len, 0xAC, &p);
+        r = r == OT3D_OK ? opentag3d_decode(raw, len, &chk) : r;
+        CHECK(r == OT3D_OK && len == 0xAA && raw[0xA9] == 0 && chk.mfi_load_g == 0,
+              "H2: clear at capacity 0xAC stays in place, len unchanged");
+
+        /* Nonzero writes keep the capacity check: growth to 0xAD refused. */
+        memset(raw, 0, sizeof(raw));
+        build_v2_mfi(raw, 2000);
+        raw[0xA9] = 216;
+        len = 0xA9;
+        memcpy(snapshot, raw, sizeof(raw));
+        p.values.mfi_load_g = 2160;
+        r = opentag3d_patch_payload(raw, &len, 0xAC, &p);
+        CHECK(r == OT3D_PARSE_ERROR && len == 0xA9 && memcmp(raw, snapshot, 0xAD) == 0,
+              "H3: nonzero write past capacity 0xAC still rejected atomically");
+        p.values.mfi_load_g = 0;
+
+        /* A short clear with room to grow still extends to 0xAD and zeroes
+         * both the fallback byte and the new field. */
+        memset(raw, 0, sizeof(raw));
+        build_v2_mfi(raw, 2000);
+        raw[0xA9] = 216;
+        len = 0xAA;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        r = r == OT3D_OK ? opentag3d_decode(raw, len, &chk) : r;
+        CHECK(r == OT3D_OK && len == 0xAD && raw[0xA9] == 0 && raw[0xAB] == 0 &&
+              raw[0xAC] == 0 && chk.mfi_load_g == 0,
+              "H4: short clear with capacity grows to 0xAD, zeroes 0xA9..0xAC");
+    }
+
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

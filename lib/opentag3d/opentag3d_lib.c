@@ -674,6 +674,15 @@ opentag3d_result_t opentag3d_patch_payload(uint8_t *raw, size_t *len, size_t cap
         }
     }
 
+    /* A v2 clear on a record too short to hold 0xAB..0xAC cannot grow: the
+     * nonzero baseline load then lives only in the deprecated 0xA9 byte
+     * (inside *len), so zeroing that byte in place clears the field.
+     * Nonzero writes keep the normal growth and capacity check. */
+    const int mfi_clear_in_place = is_v2 &&
+        (patch->present & OT3D_PATCH_MFI_LOAD) &&
+        patch->values.mfi_load_g == 0 && baseline.mfi_load_g != 0 &&
+        OT3D_V2_OFF_MFI_LOAD + OT3D_V2_LEN_MFI_LOAD > capacity;
+
     /* Pass 1 — preflight: classify every present field, find the highest
      * changed-field end. No mutation happens until this loop succeeds. */
     size_t required_end = *len;
@@ -684,6 +693,7 @@ opentag3d_result_t opentag3d_patch_payload(uint8_t *raw, size_t *len, size_t cap
         ot3d_span_for(f, is_v2, &patch->values, &want);
         ot3d_span_for(f, is_v2, &baseline, &cur);
         if (ot3d_field_differs(&want, &cur, NULL) != 1) continue;  /* 0 = no-op */
+        if (mfi_clear_in_place && f->bit == OT3D_PATCH_MFI_LOAD) continue;
         if (want.off + want.len > required_end) required_end = want.off + want.len;
     }
     if (required_end > capacity) return OT3D_PARSE_ERROR;
@@ -700,11 +710,12 @@ opentag3d_result_t opentag3d_patch_payload(uint8_t *raw, size_t *len, size_t cap
         ot3d_span_for(f, is_v2, &baseline, &cur);
         uint8_t bytes[33];
         if (ot3d_field_differs(&want, &cur, bytes) != 1) continue;
+        if (mfi_clear_in_place && f->bit == OT3D_PATCH_MFI_LOAD) continue;
         memcpy(raw + want.off, bytes, want.len);
     }
     /* A v2 clear must also zero the deprecated byte or decode falls back to
-     * it. A nonzero baseline means the field differed, so required_end
-     * already covers 0xA9. */
+     * it. A nonzero baseline means 0xA9 lies inside the record, whether the
+     * patch grew to 0xAD or cleared in place below capacity. */
     if (is_v2 && (patch->present & OT3D_PATCH_MFI_LOAD) &&
         patch->values.mfi_load_g == 0 && baseline.mfi_load_g != 0) {
         raw[OT3D_V2_OFF_DEPRECATED_MFI_LOAD] = 0;
