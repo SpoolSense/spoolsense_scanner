@@ -57,7 +57,7 @@ test_raw_write_sidecar: test_raw_write_sidecar.cpp ../../include/platform/Native
 test_write_uid_guard: test_write_uid_guard.cpp ../../src/WriteUidGuard.h
 	$(CXX) $(CXXFLAGS) -o $@ test_write_uid_guard.cpp
 
-test_ota_chunk_guard: test_ota_chunk_guard.cpp test_helpers.h ../../src/OtaChunkGuard.h ../../include/platform/NativePlatform.h ../../src/WebServerManager.cpp
+test_ota_chunk_guard: test_ota_chunk_guard.cpp test_helpers.h ../../src/OtaChunkGuard.h ../../include/platform/NativePlatform.h ../../src/WebServerManager.cpp ../../src/WebServerManager.h
 	$(CXX) $(CXXFLAGS) -o $@ test_ota_chunk_guard.cpp
 
 test_cc_sizing: test_cc_sizing.cpp ../../src/NFCTypes.h

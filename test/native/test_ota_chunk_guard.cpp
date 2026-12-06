@@ -11,6 +11,7 @@
 #include <string>
 
 static const char* g_sourcePath = "../../src/WebServerManager.cpp";
+static const char* g_headerPath = "../../src/WebServerManager.h";
 
 static std::string readFile(const char* path) {
     std::ifstream input(path);
@@ -58,6 +59,13 @@ static bool test_write_accepted_requires_exact_count() {
     TEST_ASSERT(!otaWriteAccepted(512, 1024));
     TEST_ASSERT(!otaWriteAccepted(1023, 1024));
     TEST_ASSERT(!otaWriteAccepted(1025, 1024));
+    return true;
+}
+
+// "Anything other than n" means a zero-length chunk that wrote zero bytes is
+// accepted; this also pins exact equality at the zero boundary.
+static bool test_write_accepted_zero_chunk() {
+    TEST_ASSERT(otaWriteAccepted(0, 0));
     return true;
 }
 
@@ -170,6 +178,40 @@ static bool test_run_ota_download_wiring() {
     return true;
 }
 
+// Spec failure exit order: serial log line, then printError only when the
+// updater still has an error, then abort. Anchored at the completeness check
+// so the earlier Update.begin failure exit cannot satisfy it.
+static bool test_failure_exit_logs_and_prints_before_abort() {
+    std::string body = functionBody(readFile(g_sourcePath), "bool WebServerManager::runOtaDownload");
+    TEST_ASSERT(!body.empty());
+    TEST_ASSERT(appearInOrder(body, {
+        "otaDownloadIsComplete(written, contentLength)",
+        "Serial.printf(\"OTA: Download aborted at %u of %d bytes\\n\"",
+        "if (Update.hasError())",
+        "Update.printError(Serial);",
+        "Update.abort();",
+    }));
+    return true;
+}
+
+// The helper calls compile only through the include added by this change;
+// the function-body wiring test cannot see it.
+static bool test_guard_header_is_included() {
+    std::string source = readFile(g_sourcePath);
+    TEST_ASSERT(!source.empty());
+    TEST_ASSERT(source.find("#include \"OtaChunkGuard.h\"") != std::string::npos);
+    return true;
+}
+
+// test_fault_text_fits_error_buffer sizes its buffer from this contract;
+// verify the declaration it claims.
+static bool test_error_buffer_is_64_bytes() {
+    std::string header = readFile(g_headerPath);
+    TEST_ASSERT(!header.empty());
+    TEST_ASSERT(header.find("char _otaError[64]") != std::string::npos);
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) g_sourcePath = argv[1];
 
@@ -177,6 +219,7 @@ int main(int argc, char** argv) {
     printf("=====================\n\n");
 
     RUN_TEST(test_write_accepted_requires_exact_count);
+    RUN_TEST(test_write_accepted_zero_chunk);
     RUN_TEST(test_complete_when_length_matches);
     RUN_TEST(test_incomplete_when_length_differs);
     RUN_TEST(test_undeclared_length_is_exempt);
@@ -187,6 +230,9 @@ int main(int argc, char** argv) {
     RUN_TEST(test_fault_text);
     RUN_TEST(test_fault_text_fits_error_buffer);
     RUN_TEST(test_run_ota_download_wiring);
+    RUN_TEST(test_failure_exit_logs_and_prints_before_abort);
+    RUN_TEST(test_guard_header_is_included);
+    RUN_TEST(test_error_buffer_is_64_bytes);
 
     print_test_summary();
     return _tests_failed > 0 ? 1 : 0;
