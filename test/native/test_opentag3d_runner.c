@@ -83,7 +83,7 @@ static void build_v2_nominal(uint8_t *buf) {
     buf[OT3D_V2_OFF_SPOOL_CORE_DIAMETER] = 100;
     buf[OT3D_V2_OFF_TD] = 118;
     buf[OT3D_V2_OFF_MFI_TEMP] = 210;
-    buf[OT3D_V2_OFF_MFI_LOAD] = 216;
+    put_u16(buf + OT3D_V2_OFF_MFI_LOAD, 2160);
     buf[OT3D_V2_OFF_MFI_VALUE] = 63;
     put_str(buf + OT3D_V2_OFF_DATA_URL, "pfil.us?i=8078-RQSR", OT3D_V2_LEN_DATA_URL);
 }
@@ -154,7 +154,7 @@ static void check_v2_fields(const opentag3d_t *o) {
     CHECK(o->measured_filament_weight_g == 1002, "v2: measured weight");
     CHECK(o->spool_core_diameter_mm == 100, "v2: spool core diameter");
     CHECK(o->transmission_distance == 118, "v2: transmission distance (1 byte)");
-    CHECK(o->mfi_temp_encoded == 210 && o->mfi_load == 216 && o->mfi_value == 63, "v2: mfi triple");
+    CHECK(o->mfi_temp_encoded == 210 && o->mfi_load_g == 2160 && o->mfi_value == 63, "v2: mfi triple");
     CHECK(strcmp(o->online_url, "pfil.us?i=8078-RQSR") == 0, "v2: online_url");
 }
 
@@ -230,6 +230,8 @@ int main(void) {
     CHECK(out.print_temp_encoded == 42 && out.bed_temp_encoded == 16, "E: temps");
     CHECK(out.density_ugcm3 == 1240, "E: density");
     CHECK(out.transmission_distance == 118, "E: transmission distance (u16)");
+    CHECK(out.mfi_load_g == 2160 && out.measured_tolerance_um == 10,
+          "E: v1 mfi load byte 216 decodes as 2160 g, tolerance at 0xAB intact");
     CHECK(out.manufacture_year == 2024 && out.manufacture_month == 1 && out.manufacture_day == 23, "E: date");
     CHECK(strcmp(out.serial_number, "SN-V1") == 0, "E: serial (16B field)");
     CHECK(strcmp(out.online_url, "pfil.us?i=8078-RQSR") == 0, "E: online_url");
@@ -353,7 +355,7 @@ int main(void) {
     src.measured_filament_length_m = 400; src.measured_filament_weight_g = 810;
     src.spool_core_diameter_mm = 55;
     src.transmission_distance = 118;
-    src.mfi_temp_encoded = 200; src.mfi_load = 210; src.mfi_value = 60;
+    src.mfi_temp_encoded = 200; src.mfi_load_g = 2165; src.mfi_value = 60;
     strcpy(src.online_url, "pfil.us/roundtrip");
 
     n = opentag3d_encode(&src, buf, OT3D_V2_MAP_SIZE);
@@ -393,7 +395,7 @@ int main(void) {
     CHECK(out.measured_filament_weight_g == 810, "K: measured weight");
     CHECK(out.spool_core_diameter_mm == 55, "K: spool core diameter");
     CHECK(out.transmission_distance == 118, "K: transmission distance");
-    CHECK(out.mfi_temp_encoded == 200 && out.mfi_load == 210 && out.mfi_value == 60, "K: mfi triple");
+    CHECK(out.mfi_temp_encoded == 200 && out.mfi_load_g == 2165 && out.mfi_value == 60, "K: mfi triple (gram precision)");
     CHECK(strcmp(out.online_url, "pfil.us/roundtrip") == 0, "K: online_url");
 
     /* L: raw byte spot-checks on the K-encoded buffer — guards against a
@@ -411,6 +413,8 @@ int main(void) {
         static const uint8_t want_bc[6] = {0x00, 0x02, 0xDF, 0xDA, 0x0A, 0x2A};
         CHECK(memcmp(buf + OT3D_V2_OFF_BARCODE, want_bc, 6) == 0, "L: barcode bytes == BE(12345543210)");
     }
+    CHECK(buf[0xAB] == 0x08 && buf[0xAC] == 0x75, "L: mfi load bytes {08 75} (2165 g) at 0xAB");
+    CHECK(buf[0xA9] == 0x00, "L: deprecated mfi load byte 0xA9 left at 0");
 
     /* M: version preservation (deduction write-back keeps a tag's layout). */
     printf("[M] version preservation\n");
@@ -426,6 +430,8 @@ int main(void) {
           out2.transmission_distance == 118 && out2.density_ugcm3 == 1240, "M: v1 numerics survive");
     CHECK(strcmp(out2.serial_number, "SN-V1") == 0 && strcmp(out2.online_url, "pfil.us?i=8078-RQSR") == 0, "M: v1 strings survive");
     CHECK(out2.measured_filament_length_m == 336 && out2.measured_filament_weight_g == 1002, "M: v1 extended numerics survive");
+    CHECK(out2.mfi_load_g == 2160 && buf[0xA9] == 216 && buf[0xAB] == 10,
+          "M: v1 mfi load re-encodes as byte 216, tolerance byte kept");
 
     build_v2_nominal(buf);
     r = opentag3d_decode(buf, OT3D_V2_MAP_SIZE, &out);
@@ -462,9 +468,13 @@ int main(void) {
      * 2000 must still encode (regression guard). */
     printf("[P] minor-ahead encode refusal\n");
     memset(&src, 0, sizeof(src));
+    src.tag_version = 2005;
+    n = opentag3d_encode(&src, buf, OT3D_V2_MAP_SIZE);
+    CHECK(n == -1, "P: encode refuses v2 minor ahead (2005)");
+    memset(&src, 0, sizeof(src));
     src.tag_version = 2004;
     n = opentag3d_encode(&src, buf, OT3D_V2_MAP_SIZE);
-    CHECK(n == -1, "P: encode refuses v2 minor ahead (2004)");
+    CHECK(n == OT3D_V2_MAP_SIZE, "P: v2 2004 encodes (current ceiling)");
     memset(&src, 0, sizeof(src));
     src.tag_version = 1004;
     n = opentag3d_encode(&src, buf, OT3D_V2_MAP_SIZE);
@@ -478,12 +488,12 @@ int main(void) {
     printf("[Q] version predicate helpers\n");
     CHECK(opentag3d_major(2000) == 2 && opentag3d_major(1999) == 1 &&
           opentag3d_major(999) == 0, "Q: opentag3d_major splits correctly");
-    CHECK(OT3D_SUPPORTED_V1 == 1003 && OT3D_SUPPORTED_V2 == 2003,
+    CHECK(OT3D_SUPPORTED_V1 == 1003 && OT3D_SUPPORTED_V2 == 2004,
           "Q: supported ceilings pinned — bumping them must update these tests");
     CHECK(opentag3d_can_encode(1000) && opentag3d_can_encode(1003) &&
-          opentag3d_can_encode(2000) && opentag3d_can_encode(2003),
+          opentag3d_can_encode(2000) && opentag3d_can_encode(2004),
           "Q: can_encode accepts supported versions");
-    CHECK(!opentag3d_can_encode(1004) && !opentag3d_can_encode(2004) &&
+    CHECK(!opentag3d_can_encode(1004) && !opentag3d_can_encode(2005) &&
           !opentag3d_can_encode(3000), "Q: can_encode refuses minor-ahead and future majors");
     CHECK(opentag3d_can_encode(0), "Q: can_encode accepts legacy version 0 (v1 path)");
 
@@ -529,8 +539,9 @@ int main(void) {
     CHECK(OT3D_V2_OFF_SPOOL_CORE_DIAMETER == 0xA6 && OT3D_V2_LEN_SPOOL_CORE_DIAMETER == 1, "R: spool_core_diameter @0xA6/1");
     CHECK(OT3D_V2_OFF_TD == 0xA7 && OT3D_V2_LEN_TD == 1, "R: td @0xA7/1");
     CHECK(OT3D_V2_OFF_MFI_TEMP == 0xA8 && OT3D_V2_LEN_MFI_TEMP == 1, "R: mfi_temp @0xA8/1");
-    CHECK(OT3D_V2_OFF_MFI_LOAD == 0xA9 && OT3D_V2_LEN_MFI_LOAD == 1, "R: mfi_load @0xA9/1");
+    CHECK(OT3D_V2_OFF_DEPRECATED_MFI_LOAD == 0xA9 && OT3D_V2_LEN_DEPRECATED_MFI_LOAD == 1, "R: deprecated_mfi_load @0xA9/1");
     CHECK(OT3D_V2_OFF_MFI_VALUE == 0xAA && OT3D_V2_LEN_MFI_VALUE == 1, "R: mfi_value @0xAA/1");
+    CHECK(OT3D_V2_OFF_MFI_LOAD == 0xAB && OT3D_V2_LEN_MFI_LOAD == 2, "R: mfi_load @0xAB/2 (2.004)");
     CHECK(OT3D_V2_OFF_DATA_URL == 0xB8 && OT3D_V2_LEN_DATA_URL == 32, "R: data_url @0xB8/32");
     CHECK(OT3D_V2_MAP_SIZE == 0xE0 && OT3D_V2_VERSION == 2000, "R: map size + version constants");
 
@@ -551,9 +562,11 @@ int main(void) {
         put_u16(raw + OT3D_V2_OFF_TAG_VERSION, 2000);
         put_u16(raw + OT3D_V2_OFF_MEASURED_WEIGHT, 1002);
         put_u16(raw + OT3D_V2_OFF_WEIGHT, 1000);
+        put_u16(raw + OT3D_V2_OFF_MFI_LOAD, 2160);
         /* Sentinel bytes where the encoder would memset: reserved gaps and
          * the whole tail past the canonical 224-byte map. */
-        memset(raw + OT3D_V2_OFF_MFI_VALUE + 1, 0xEE, OT3D_V2_OFF_DATA_URL - (OT3D_V2_OFF_MFI_VALUE + 1)); /* 0xAB..0xB7 reserved run */
+        memset(raw + OT3D_V2_OFF_MFI_LOAD + OT3D_V2_LEN_MFI_LOAD, 0xEE,
+               OT3D_V2_OFF_DATA_URL - (OT3D_V2_OFF_MFI_LOAD + OT3D_V2_LEN_MFI_LOAD)); /* 0xAD..0xB7 reserved run */
         memset(raw + OT3D_V2_MIN_SIZE, 0xEE, OT3D_MAX_PAYLOAD_SIZE - OT3D_V2_MIN_SIZE);
 
         memset(&p, 0, sizeof(p));
@@ -565,13 +578,13 @@ int main(void) {
         CHECK(read_be16(raw + OT3D_V2_OFF_MEASURED_WEIGHT) == 834, "S: measured weight patched to 834");
         opentag3d_t chk;
         r = opentag3d_decode(raw, len, &chk);
-        CHECK(r == OT3D_OK && chk.measured_filament_weight_g == 834 && chk.target_weight_g == 1000,
-              "S: decode sees new weight, target weight untouched");
+        CHECK(r == OT3D_OK && chk.measured_filament_weight_g == 834 && chk.target_weight_g == 1000 &&
+              chk.mfi_load_g == 2160, "S: decode sees new weight, target weight and mfi load untouched");
         int tail_ok = 1, res_ok = 1;
         for (size_t i = OT3D_V2_MIN_SIZE; i < OT3D_MAX_PAYLOAD_SIZE; i++) if (raw[i] != 0xEE) tail_ok = 0;
-        for (size_t i = 0xAB; i < OT3D_V2_OFF_DATA_URL; i++) if (raw[i] != 0xEE) res_ok = 0;
+        for (size_t i = 0xAD; i < OT3D_V2_OFF_DATA_URL; i++) if (raw[i] != 0xEE) res_ok = 0;
         CHECK(tail_ok, "S: all 284 sentinel bytes past 224 survive verbatim");
-        CHECK(res_ok, "S: reserved 0xAB..0xB7 sentinel run survives verbatim");
+        CHECK(res_ok, "S: reserved 0xAD..0xB7 sentinel run survives verbatim");
     }
 
     /* T: v1 187-byte record with reserved-gap and trailing sentinels — a
@@ -852,6 +865,161 @@ int main(void) {
         }
         CHECK(r == OT3D_OK && memcmp(raw + OT3D_V2_OFF_COLOR_1, "\x0A\x14\x1E\x28", 4) == 0 && isolated,
               "AB: only the selected 4-byte RGBA range changed");
+    }
+
+    /* AC: MFI load decode — the 2.004 field at 0xAB wins; a zero new field
+     * falls back to the deprecated 10 g-step byte at 0xA9. v1 never reads 0xAB. */
+    printf("[AC] mfi load decode + deprecated fallback\n");
+    {
+        uint8_t raw[OT3D_V2_MAP_SIZE];
+        opentag3d_t chk;
+
+        build_v2_nominal(raw);
+        raw[0xA9] = 216; raw[0xAB] = 0x0B; raw[0xAC] = 0xB8;
+        r = opentag3d_decode(raw, OT3D_V2_MAP_SIZE, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 3000, "AC: both set -> new field wins (3000 g)");
+
+        raw[0xAB] = 0; raw[0xAC] = 0;
+        r = opentag3d_decode(raw, OT3D_V2_MAP_SIZE, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 2160, "AC: new zero -> deprecated 216 read as 2160 g");
+
+        raw[0xA9] = 255;
+        r = opentag3d_decode(raw, OT3D_V2_MAP_SIZE, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 2550, "AC: deprecated 255 -> 2550 g");
+
+        raw[0xA9] = 0;
+        r = opentag3d_decode(raw, OT3D_V2_MAP_SIZE, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 0, "AC: both zero -> 0");
+
+        raw[0xAB] = 0x00; raw[0xAC] = 0x01;
+        r = opentag3d_decode(raw, OT3D_V2_MAP_SIZE, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 1, "AC: new field 1 g, big-endian, unscaled");
+
+        raw[0xA9] = 200; raw[0xAB] = 0x08; raw[0xAC] = 0x70;
+        r = opentag3d_decode(raw, 0xAC, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 2000, "AC: record cut inside 0xAB..0xAC falls back to 0xA9");
+        r = opentag3d_decode(raw, 0xAA, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 2000, "AC: record ending after 0xA9 reads the deprecated byte");
+        r = opentag3d_decode(raw, 0xA9, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 0, "AC: record ending before 0xA9 has no mfi load");
+
+        uint8_t v1raw[OT3D_EXTENDED_MIN];
+        build_v1_nominal(v1raw, 1000);
+        v1raw[0xA9] = 0;
+        r = opentag3d_decode(v1raw, OT3D_EXTENDED_MIN, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 0 && chk.measured_tolerance_um == 10,
+              "AC: v1 never reads tolerance at 0xAB as mfi load");
+    }
+
+    /* AD: MFI load encode — v2 two bytes at 0xAB with 0xA9 zero; v1 one byte
+     * in 10 g steps, clamped. */
+    printf("[AD] mfi load encode\n");
+    {
+        opentag3d_t enc;
+        uint8_t ebuf[OT3D_V2_MAP_SIZE];
+
+        memset(&enc, 0, sizeof(enc));
+        enc.tag_version = 2004;
+        enc.mfi_load_g = 65535;
+        n = opentag3d_encode(&enc, ebuf, sizeof(ebuf));
+        CHECK(n == OT3D_V2_MAP_SIZE && ebuf[0xAB] == 0xFF && ebuf[0xAC] == 0xFF && ebuf[0xA9] == 0,
+              "AD: v2 65535 g -> {FF FF} at 0xAB, 0xA9 zero");
+
+        memset(&enc, 0, sizeof(enc));
+        enc.tag_version = 1000;
+        enc.mfi_load_g = 2169;
+        n = opentag3d_encode(&enc, ebuf, OT3D_EXTENDED_MIN);
+        CHECK(n == OT3D_EXTENDED_MIN && ebuf[0xA9] == 216 && ebuf[0xAA] == 0 && ebuf[0xAB] == 0,
+              "AD: v1 2169 g -> byte 216, neighbours untouched");
+        enc.mfi_load_g = 9999;
+        n = opentag3d_encode(&enc, ebuf, OT3D_EXTENDED_MIN);
+        CHECK(n == OT3D_EXTENDED_MIN && ebuf[0xA9] == 255, "AD: v1 9999 g clamps to byte 255");
+    }
+
+    /* AE: MFI load patch — v2 writes only 0xAB..0xAC (0xA9 verbatim) except a
+     * clear, which also zeroes 0xA9; v1 writes one 10 g-step byte at 0xA9. */
+    printf("[AE] mfi load patch\n");
+    {
+        uint8_t raw[OT3D_MAX_PAYLOAD_SIZE];
+        uint8_t snapshot[OT3D_MAX_PAYLOAD_SIZE];
+        size_t len;
+        opentag3d_patch_t p;
+        opentag3d_t chk;
+        int isolated;
+
+        memset(raw, 0, sizeof(raw));
+        build_v2_nominal(raw);
+        raw[0xA9] = 216;
+        len = OT3D_V2_MAP_SIZE;
+        memcpy(snapshot, raw, sizeof(raw));
+        memset(&p, 0, sizeof(p));
+        p.present = OT3D_PATCH_MFI_LOAD;
+        p.values.mfi_load_g = 3000;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        isolated = 1;
+        for (size_t i = 0; i < OT3D_V2_MAP_SIZE; i++) {
+            if (i == 0xAB || i == 0xAC) continue;
+            if (raw[i] != snapshot[i]) isolated = 0;
+        }
+        CHECK(r == OT3D_OK && len == OT3D_V2_MAP_SIZE && raw[0xAB] == 0x0B && raw[0xAC] == 0xB8 && isolated,
+              "AE: v2 patch rewrites only 0xAB..0xAC, deprecated 0xA9 kept verbatim");
+        r = opentag3d_decode(raw, len, &chk);
+        CHECK(r == OT3D_OK && chk.mfi_load_g == 3000, "AE: patched v2 decodes 3000 g");
+
+        memset(raw, 0, sizeof(raw));
+        build_v2_nominal(raw);
+        raw[0xAB] = 0; raw[0xAC] = 0; raw[0xA9] = 216;
+        len = OT3D_V2_MAP_SIZE;
+        memcpy(snapshot, raw, sizeof(raw));
+        p.values.mfi_load_g = 2160;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        CHECK(r == OT3D_OK && len == OT3D_V2_MAP_SIZE && memcmp(raw, snapshot, len) == 0,
+              "AE: legacy 216 == desired 2160 g is a no-op");
+
+        p.values.mfi_load_g = 0;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        opentag3d_decode(raw, len, &chk);
+        CHECK(r == OT3D_OK && raw[0xA9] == 0 && raw[0xAB] == 0 && raw[0xAC] == 0 &&
+              raw[0xAA] == snapshot[0xAA] && chk.mfi_load_g == 0,
+              "AE: clearing mfi load zeroes 0xA9 and 0xAB..0xAC");
+
+        memset(raw, 0, sizeof(raw));
+        build_v2_nominal(raw);
+        len = 0xA9;
+        memset(raw + len, 0x77, sizeof(raw) - len);
+        p.values.mfi_load_g = 2160;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        CHECK(r == OT3D_OK && len == 0xAD && raw[0xA9] == 0 && raw[0xAA] == 0 &&
+              raw[0xAB] == 0x08 && raw[0xAC] == 0x70, "AE: short v2 grows to 0xAD with zero-filled gap");
+
+        memset(raw, 0, sizeof(raw));
+        build_v2_nominal(raw);
+        len = 0xA9;
+        memcpy(snapshot, raw, sizeof(raw));
+        r = opentag3d_patch_payload(raw, &len, 0xAC, &p);
+        CHECK(r == OT3D_PARSE_ERROR && len == 0xA9 && memcmp(raw, snapshot, 0xAD) == 0,
+              "AE: growth past capacity rejected atomically");
+
+        memset(raw, 0, sizeof(raw));
+        build_v1_nominal(raw, 1000);
+        len = OT3D_EXTENDED_MIN;
+        memcpy(snapshot, raw, sizeof(raw));
+        p.values.mfi_load_g = 2165;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        CHECK(r == OT3D_OK && len == OT3D_EXTENDED_MIN && memcmp(raw, snapshot, len) == 0,
+              "AE: v1 2165 g == stored 216 ticks, no-op");
+        p.values.mfi_load_g = 2170;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        isolated = 1;
+        for (size_t i = 0; i < OT3D_EXTENDED_MIN; i++) {
+            if (i == 0xA9) continue;
+            if (raw[i] != snapshot[i]) isolated = 0;
+        }
+        CHECK(r == OT3D_OK && len == OT3D_EXTENDED_MIN && raw[0xA9] == 217 &&
+              raw[0xAA] == 63 && raw[0xAB] == 10 && isolated, "AE: v1 2170 g writes only byte 217 at 0xA9");
+        p.values.mfi_load_g = 9999;
+        r = opentag3d_patch_payload(raw, &len, OT3D_MAX_PAYLOAD_SIZE, &p);
+        CHECK(r == OT3D_OK && raw[0xA9] == 255, "AE: v1 9999 g clamps to 255");
     }
 
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);

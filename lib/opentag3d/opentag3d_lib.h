@@ -12,7 +12,7 @@ extern "C" {
 #define OT3D_SUPPORTED_MAJOR  2
 #define OT3D_SUPPORTED_MINOR  0
 #define OT3D_SUPPORTED_V1     1003  /* newest v1.x we can fully parse */
-#define OT3D_SUPPORTED_V2     2003  /* newest v2.x we can fully parse */
+#define OT3D_SUPPORTED_V2     2004  /* newest v2.x we can fully parse */
 #define OT3D_SUPPORTED_VERSION OT3D_SUPPORTED_V2
 
 /* NDEF MIME type for detection */
@@ -67,7 +67,7 @@ typedef struct {
     uint8_t  manufacture_second;
     uint8_t  spool_core_diameter_mm;
     uint8_t  mfi_temp_encoded;       /* °C ÷ 5 */
-    uint8_t  mfi_load;               /* g ÷ 10 */
+    uint16_t mfi_load_g;             /* grams; v1 and the deprecated v2 byte store g ÷ 10 */
     uint8_t  mfi_value;              /* g/10min ÷ 10 */
     uint8_t  measured_tolerance_um;
     uint16_t empty_spool_weight_g;
