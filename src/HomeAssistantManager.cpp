@@ -13,7 +13,7 @@
 #include "LogBuffer.h"
 #include "MemoryDiagnostics.h"
 #include "SpoolmanManager.h"
-#include "TrayDashboardTypes.h"
+#include "TrayDashboardOps.h"
 
 #ifndef NATIVE_TEST
   #include <Arduino.h>
@@ -932,10 +932,14 @@ void HomeAssistantManager::handleCommand(const char* topic, const char* payload)
         }
         state.tray_count = count;
 
-        ApplicationManager::getInstance().updateTrayDashboard(state);
         AppMessage msg = {};
         msg.type = AppMessageType::TRAY_UPDATE;
-        ApplicationManager::getInstance().sendMessage(msg);
+        msg.payload.trayUpdate.ticket = ApplicationManager::getInstance().stageTrayDashboard(state);
+        if (!ApplicationManager::getInstance().sendMessage(msg, 50)) {
+            Serial.println("HomeAssistantManager: Failed to queue tray_update message");
+            publishCommandResponse(command, false, "app_queue_full");
+            return;
+        }
 
         publishCommandResponse(command, true, nullptr);
         return;
@@ -953,15 +957,14 @@ void HomeAssistantManager::handleCommand(const char* topic, const char* payload)
         const char* uid = assignDoc["uid"] | "";
         int32_t spoolmanId = assignDoc["spoolman_id"] | -1;
 
-        ApplicationManager& app = ApplicationManager::getInstance();
-        app.pendingAssignTrayIndex_ = trayIndex;
-        strncpy(app.pendingAssignUid_, uid, sizeof(app.pendingAssignUid_) - 1);
-        app.pendingAssignUid_[sizeof(app.pendingAssignUid_) - 1] = '\0';
-        app.pendingAssignSpoolmanId_ = spoolmanId;
-
         AppMessage msg = {};
         msg.type = AppMessageType::TRAY_ASSIGN;
-        app.sendMessage(msg);
+        msg.payload.trayAssign = TrayOps::makeAssign(trayIndex, uid, spoolmanId);
+        if (!ApplicationManager::getInstance().sendMessage(msg, 50)) {
+            Serial.println("HomeAssistantManager: Failed to queue tray_assign message");
+            publishCommandResponse(command, false, "app_queue_full");
+            return;
+        }
 
         publishCommandResponse(command, true, nullptr);
         return;
@@ -982,17 +985,8 @@ void HomeAssistantManager::handleCommand(const char* topic, const char* payload)
             return;
         }
 
-        // Resolve tray_index → UID from dashboard state
-        const TrayDashboardState& dash = ApplicationManager::getInstance().getTrayDashboardState();
-        const char* resolvedUid = nullptr;
-        for (uint8_t i = 0; i < dash.tray_count; i++) {
-            if (dash.trays[i].tray_index == trayIndex && strlen(dash.trays[i].uid) > 0) {
-                resolvedUid = dash.trays[i].uid;
-                break;
-            }
-        }
-
-        if (resolvedUid == nullptr) {
+        char resolvedUid[17];
+        if (!ApplicationManager::getInstance().getTrayUid(trayIndex, resolvedUid, sizeof(resolvedUid))) {
             Serial.printf("HomeAssistantManager: deduct_tray — no UID for tray %d\n", trayIndex);
             publishCommandResponse(command, false, "no_uid_for_tray");
             return;
@@ -1008,20 +1002,13 @@ void HomeAssistantManager::handleCommand(const char* topic, const char* payload)
         // survives if Spoolman is unconfigured or the call fails.
         DeductionManager::getInstance().applyViaSpoolmanIfPending(resolvedUid);
 
-        // Update dashboard tray weight
-        ApplicationManager& app = ApplicationManager::getInstance();
-        for (uint8_t i = 0; i < app.getTrayDashboardState().tray_count; i++) {
-            if (app.trayDashboardState_.trays[i].tray_index == trayIndex) {
-                uint16_t currentWeight = app.trayDashboardState_.trays[i].weight_g;
-                uint16_t deductWeight = static_cast<uint16_t>(deductG);
-                app.trayDashboardState_.trays[i].weight_g =
-                    (currentWeight > deductWeight) ? (currentWeight - deductWeight) : 0;
-                // Trigger dashboard re-render
-                AppMessage dashMsg = {};
-                dashMsg.type = AppMessageType::TRAY_UPDATE;
-                app.sendMessage(dashMsg);
-                break;
-            }
+        // The deduction itself is already stored; only the dashboard echo is queued
+        AppMessage dashMsg = {};
+        dashMsg.type = AppMessageType::TRAY_DEDUCT;
+        dashMsg.payload.trayDeduct.tray_index = trayIndex;
+        dashMsg.payload.trayDeduct.grams = deductG;
+        if (!ApplicationManager::getInstance().sendMessage(dashMsg, 50)) {
+            Serial.println("HomeAssistantManager: deduct_tray — dashboard weight update dropped (queue full)");
         }
 
         publishCommandResponse(command, true, nullptr);
