@@ -37,6 +37,7 @@
 #include "SpoolmanManager.h"
 #include "SpoolCacheJson.h"
 #include "DisplayI.h"
+#include "OtaChunkGuard.h"
 
 // Shared HTTP mutex — serializes all outbound HTTP requests across tasks
 extern SemaphoreHandle_t g_httpMutex;
@@ -1420,27 +1421,58 @@ bool WebServerManager::runOtaDownload(WebServerManager* self) {
     WiFiClient* stream = http.getStreamPtr();
     uint8_t buf[1024];
     size_t written = 0;
+    OtaDownloadFault fault = OtaDownloadFault::NONE;
+    uint32_t lastDataMs = millis();
 
     while (http.connected() && (contentLength <= 0 || written < (size_t)contentLength)) {
+        size_t bytesRead = 0;
         size_t available = stream->available();
         if (available) {
             size_t toRead = (available > sizeof(buf)) ? sizeof(buf) : available;
-            size_t bytesRead = stream->readBytes(buf, toRead);
-            if (bytesRead > 0) {
-                Update.write(buf, bytesRead);
-                written += bytesRead;
-                if (contentLength > 0) {
-                    uint8_t newPct = (uint8_t)((written * 100) / contentLength);
-                    if (newPct != self->_otaProgress) {
-                        self->_otaProgress = newPct;
-                        if (self->_display) {
-                            self->_display->updateOTAProgress(newPct);
-                        }
+            bytesRead = stream->readBytes(buf, toRead);
+        }
+        if (bytesRead > 0) {
+            if (!otaWriteAccepted(Update.write(buf, bytesRead), bytesRead)) {
+                fault = OtaDownloadFault::WRITE_FAILED;
+                break;
+            }
+            written += bytesRead;
+            lastDataMs = millis();
+            if (contentLength > 0) {
+                uint8_t newPct = (uint8_t)((written * 100) / contentLength);
+                if (newPct != self->_otaProgress) {
+                    self->_otaProgress = newPct;
+                    if (self->_display) {
+                        self->_display->updateOTAProgress(newPct);
                     }
                 }
             }
+        } else if (otaDownloadStalled(lastDataMs, millis())) {
+            fault = OtaDownloadFault::STALLED;
+            break;
         }
         vTaskDelay(1);
+    }
+
+    if (fault == OtaDownloadFault::NONE && !otaDownloadIsComplete(written, contentLength)) {
+        fault = OtaDownloadFault::INCOMPLETE;
+    }
+
+    if (fault != OtaDownloadFault::NONE) {
+        Serial.printf("OTA: Download aborted at %u of %d bytes\n", (unsigned)written, contentLength);
+        // abort() replaces the updater's error code, so log the real cause first.
+        if (Update.hasError()) {
+            Update.printError(Serial);
+        }
+        Update.abort();
+        http.end();
+        NFCManager::getInstance().resumeScanTask();
+        otaDownloadFaultText(fault, written, self->_otaError, sizeof(self->_otaError));
+        self->_otaState = OtaState::FAILED;
+        if (self->_display) {
+            self->_display->showOTAError(self->_otaError);
+        }
+        return false;
     }
 
     http.end();
