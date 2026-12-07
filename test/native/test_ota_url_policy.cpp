@@ -127,14 +127,16 @@ int main() {
         {"Sectigo Public Server Authentication Root E46", 574},
         {"Sectigo Public Server Authentication Root R46", 1422},
         {"DigiCert Global Root G2", 914},
+        {"ISRG Root X1", 1391},
+        {"ISRG Root X2", 543},
     };
     const size_t expectedCount = sizeof(EXPECTED) / sizeof(EXPECTED[0]);
 
     CHECK(strlen(OTA_ROOT_CA_PEM) + 1 == sizeof(OTA_ROOT_CA_PEM), "the pinned PEM has no embedded NUL");
-    CHECK(strlen(OTA_ROOT_CA_PEM) == 7150, "the pinned PEM text is 7150 chars");
+    CHECK(strlen(OTA_ROOT_CA_PEM) == 9879, "the pinned PEM text is 9879 chars");
     std::vector<std::string> ders;
     CHECK(decodePem(OTA_ROOT_CA_PEM, ders), "the pinned roots are back-to-back PEM blocks");
-    CHECK(ders.size() == expectedCount, "exactly five roots are pinned");
+    CHECK(ders.size() == expectedCount, "exactly seven roots are pinned");
     for (size_t i = 0; i < ders.size() && i < expectedCount; i++) {
         const std::string name = EXPECTED[i].name;
         CHECK(ders[i].size() == EXPECTED[i].derSize, (name + ": DER size").c_str());
