@@ -37,6 +37,8 @@
 #include "SpoolmanManager.h"
 #include "SpoolCacheJson.h"
 #include "DisplayI.h"
+#include "OtaUrlPolicy.h"
+#include "OtaRootCerts.h"
 
 // Shared HTTP mutex — serializes all outbound HTTP requests across tasks
 extern SemaphoreHandle_t g_httpMutex;
@@ -1316,8 +1318,7 @@ void WebServerManager::handleApiUpdateFromUrl() {
     // HTTPS redirect target (objects.githubusercontent.com) is chosen by
     // GitHub, not the caller. Anything else gets rejected — without this,
     // anyone on the LAN could flash arbitrary firmware by URL.
-    static const char OTA_ALLOWED_PREFIX[] = "https://github.com/SpoolSense/";
-    if (strncmp(url, OTA_ALLOWED_PREFIX, sizeof(OTA_ALLOWED_PREFIX) - 1) != 0) {
+    if (!otaUrlAllowed(url)) {
         sendError(403, "OTA URL must be a SpoolSense GitHub release");
         return;
     }
@@ -1374,7 +1375,9 @@ bool WebServerManager::runOtaDownload(WebServerManager* self) {
     }
 
     WiFiClientSecure secureClient;
-    secureClient.setInsecure();
+    // Each connection, including the redirect to GitHub's download host, must
+    // chain to a pinned root and match the host name it dialed.
+    secureClient.setCACert(OTA_ROOT_CA_PEM);
 
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -1382,13 +1385,23 @@ bool WebServerManager::runOtaDownload(WebServerManager* self) {
     http.begin(secureClient, self->_otaUrl);
     http.addHeader("Accept", "application/octet-stream");
     int httpCode = http.GET();
+    Serial.printf("OTA: Lowest free heap since boot: %u\n", (unsigned)ESP.getMinFreeHeap());
 
     if (httpCode != 200) {
         if (g_httpMutex) xSemaphoreGive(g_httpMutex);
-        Serial.printf("OTA: Download failed, HTTP %d\n", httpCode);
+        char tlsDetail[96] = {0};
+        const int tlsErr = secureClient.lastError(tlsDetail, sizeof(tlsDetail));
+        if (otaDownloadFailedCertCheck(httpCode, tlsErr)) {
+            Serial.printf("OTA: Certificate check failed (TLS %d: %s)\n", tlsErr, tlsDetail);
+        } else {
+            Serial.printf("OTA: Download failed, HTTP %d\n", httpCode);
+            if (httpCode < 0 && tlsErr < 0) {
+                Serial.printf("OTA: TLS error %d: %s\n", tlsErr, tlsDetail);
+            }
+        }
         http.end();
         NFCManager::getInstance().resumeScanTask();
-        snprintf(self->_otaError, sizeof(self->_otaError), "Download failed: HTTP %d", httpCode);
+        otaFormatDownloadError(self->_otaError, sizeof(self->_otaError), httpCode, tlsErr);
         self->_otaState = OtaState::FAILED;
         if (self->_display) {
             self->_display->showOTAError(self->_otaError);
