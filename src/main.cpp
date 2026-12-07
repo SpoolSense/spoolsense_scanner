@@ -24,7 +24,12 @@
 #include "HardwareNFCConnectionRC522.h"
 #include "BoardPins.h"
 #include "FirmwareBuildInfo.h"
+#include "LogBuffer.h"
+#include "OtaRollback.h"
 #include <Wire.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <bootloader_common.h>
 
 // main.cpp — ESP32 firmware entry point and hardware init. Manages WiFi, AP mode, NTP, display/LED/
 // keypad peripherals, NFC reader selection, and the main loop that dispatches to task managers
@@ -251,6 +256,71 @@ void checkWiFi() {
 
     g_wifiReconnectDelay = WIFI_RECONNECT_INITIAL_MS;
     g_wifiWasConnected = true;
+  }
+}
+
+// Arduino confirms a freshly updated image before setup() unless this returns
+// true, so a build that crashed later would never roll back. C linkage is
+// required: the weak default lives in esp32-hal-misc.c.
+extern "C" bool verifyRollbackLater() { return true; }
+
+static_assert(OTA_STATE_PENDING_VERIFY == static_cast<uint32_t>(ESP_OTA_IMG_PENDING_VERIFY) &&
+              OTA_STATE_INVALID == static_cast<uint32_t>(ESP_OTA_IMG_INVALID) &&
+              OTA_STATE_ABORTED == static_cast<uint32_t>(ESP_OTA_IMG_ABORTED),
+              "OtaRollback.h state values must match esp_ota_img_states_t");
+
+static OtaBootRecord readOtaBootRecord(const esp_partition_t* otadata, size_t offset) {
+  OtaBootRecord record = {false, 0, 0};
+  esp_ota_select_entry_t entry;
+  if (esp_partition_read(otadata, offset, &entry, sizeof(entry)) != ESP_OK) {
+    return record;
+  }
+  record.valid = entry.ota_seq != UINT32_MAX &&
+                 entry.crc == bootloader_common_ota_select_crc(&entry);
+  record.seq = entry.ota_seq;
+  record.state = entry.ota_state;
+  return record;
+}
+
+// Reports a rollback and confirms a new image only after a healthy boot.
+// Rules are in OtaRollback.h.
+static void checkOtaBoot(bool healthy) {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const char* slot = running ? running->label : "unknown";
+
+  const esp_partition_t* otadata = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+  if (otadata != nullptr &&
+      otaLastUpdateRolledBack(readOtaBootRecord(otadata, 0),
+                              readOtaBootRecord(otadata, otadata->erase_size))) {
+    LogBuffer::getInstance().logPrintf(
+        "OTA: the last update did not complete a healthy boot and was rolled back; running %s\n",
+        slot);
+  }
+
+  esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+  const bool stateKnown = running != nullptr &&
+                          esp_ota_get_state_partition(running, &state) == ESP_OK;
+  switch (otaVerifyAction(stateKnown, static_cast<uint32_t>(state), healthy)) {
+    case OtaVerifyAction::Confirm: {
+      const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+      if (err == ESP_OK) {
+        LogBuffer::getInstance().logPrintf(
+            "OTA: new firmware in %s confirmed after a healthy boot\n", slot);
+      } else {
+        LogBuffer::getInstance().logPrintf(
+            "OTA: could not confirm new firmware in %s (error 0x%x); the next reboot rolls back\n",
+            slot, static_cast<unsigned>(err));
+      }
+      break;
+    }
+    case OtaVerifyAction::Withhold:
+      LogBuffer::getInstance().logPrintf(
+          "OTA: new firmware in %s not confirmed (NFC scan task or web server not running); "
+          "the next reboot rolls back\n", slot);
+      break;
+    case OtaVerifyAction::None:
+      break;
   }
 }
 
@@ -481,10 +551,16 @@ void setup() {
   }
 
   // HTTP server: available in both STA and AP modes (tag reader/writer web UI)
-  if (WiFi.status() == WL_CONNECTED || g_apModeActive) {
-    WebServerManager::getInstance().begin(g_apModeActive);
+  const bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+  bool webServerStarted = false;
+  if (wifiConnected || g_apModeActive) {
+    webServerStarted = WebServerManager::getInstance().begin(g_apModeActive);
     WebServerManager::getInstance().setDisplay(activeDisplay);
   }
+
+  // Last step on purpose: every start-up stage has been attempted, and loop()
+  // has not served a request yet, so no web-triggered reboot can come first.
+  checkOtaBoot(otaBootHealthy(nfcReady, webServerStarted, wifiConnected, g_apModeActive));
 
   Serial.println("=== Setup complete ===");
 }
