@@ -2,14 +2,17 @@
 #define APPLICATION_MANAGER_H
 
 #include <cstdint>
+#include <cstddef>
 #include "IPrinterStrategy.h"  // for MAX_TOOLS constant
 #include "TrayDashboardTypes.h"
+#include "TrayDashboardOps.h"
 
 #ifdef NATIVE_TEST
   #include "platform/NativePlatform.h"
 #else
   #include <freertos/FreeRTOS.h>
   #include <freertos/queue.h>
+  #include <freertos/semphr.h>
 #endif
 
 class DisplayI;
@@ -33,6 +36,7 @@ enum class AppMessageType {
     KEYPAD_CANCEL,
     TRAY_UPDATE,
     TRAY_ASSIGN,
+    TRAY_DEDUCT,
 };
 
 enum class AutomationMode : uint8_t {
@@ -168,8 +172,14 @@ struct AppMessage {
         struct {
             char digit; // '0'–'9'
         } keypadDigit;
+        TrayUpdatePayload trayUpdate;
+        TrayAssignPayload trayAssign;
+        TrayDeductPayload trayDeduct;
     } payload;
 };
+
+static_assert(sizeof(TrayAssignPayload) <= sizeof(SpoolDetectedPayload),
+              "tray payloads must not grow the app queue");
 
 class ApplicationManager {
 public:
@@ -189,16 +199,11 @@ public:
     AutomationMode getAutomationMode() const { return automationMode; }
     void setAutomationMode(AutomationMode mode) { automationMode = mode; }
     SmartTagEnrichment getSmartTagEnrichment() const { return smartTagEnrichment_; }
-    void updateTrayDashboard(const TrayDashboardState& state);
-    const TrayDashboardState& getTrayDashboardState() const;
-
-    // Tray dashboard state (written by HomeAssistantManager commands, read by display)
-    TrayDashboardState trayDashboardState_ = {};
-
-    // Tray assign staging (written by HomeAssistantManager, consumed by handleTrayAssign)
-    uint8_t pendingAssignTrayIndex_ = 0;
-    char pendingAssignUid_[17] = {0};
-    int32_t pendingAssignSpoolmanId_ = -1;
+    // Tray dashboard. Only the main loop changes the live state; other tasks
+    // hand changes over through these calls and the app queue.
+    uint32_t stageTrayDashboard(const TrayDashboardState& state);
+    bool getTrayUid(uint8_t trayIndex, char* out, size_t outLen) const;
+    TrayDashboardState getTrayDashboardState() const;
 #ifdef NATIVE_TEST
     void resetForTest() {
         if (messageQueue) { vQueueDelete(messageQueue); messageQueue = nullptr; }
@@ -220,6 +225,8 @@ public:
         keypadBufferLen_ = 0;
         lastHAStateJson_[0] = '\0';
         smartTagEnrichment_ = SmartTagEnrichment{};
+        trayDashboardState_ = {};
+        traySnapshot_ = TrayOps::SnapshotSlot{};
     }
 #endif
 
@@ -269,6 +276,13 @@ private:
     uint32_t dashboardRevertAt_ = 0;
     static constexpr uint32_t DASHBOARD_REVERT_DELAY_MS = 5000;
 
+    TrayDashboardState trayDashboardState_ = {};
+    TrayOps::SnapshotSlot traySnapshot_;
+#ifndef NATIVE_TEST
+    StaticSemaphore_t trayMutexBuffer_;
+#endif
+    SemaphoreHandle_t trayMutex_ = nullptr;
+
     // Handlers
     void handlePrintStarted(const AppMessage& msg);
     void handlePrintEnded(const AppMessage& msg);
@@ -284,8 +298,11 @@ private:
     void handleKeypadDigit(const AppMessage& msg);
     void handleKeypadConfirm();
     void handleKeypadCancel();
-    void handleTrayUpdate();
-    void handleTrayAssign();
+    void handleTrayUpdate(const AppMessage& msg);
+    void handleTrayAssign(const AppMessage& msg);
+    void handleTrayDeduct(const AppMessage& msg);
+    void saveTrayDashboard();
+    void renderTrayDashboard();
     bool sendAssignSpool(const char* toolNumber);
     void finishPrint(float gramsUsed, bool canceled);
     void enqueueSpoolmanSync(const SpoolDetectedPayload& spool);
