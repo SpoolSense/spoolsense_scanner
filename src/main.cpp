@@ -43,6 +43,9 @@ SemaphoreHandle_t g_httpMutex = nullptr;
 
 // AP mode state
 bool g_apModeActive = false;
+// WiFi.softAP() result, consumed only by the OTA health check: a failed AP
+// start must not count as the setup UI being reachable.
+static bool g_apStartedOk = false;
 static DNSServer dnsServer;
 char g_apSSID[24] = {0};
 
@@ -78,14 +81,15 @@ void startAPMode() {
 
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0));
-  WiFi.softAP(g_apSSID);
+  g_apStartedOk = WiFi.softAP(g_apSSID);
 
   // Captive portal: intercept DNS queries and redirect to config page
   dnsServer.start(53, "*", IPAddress(192,168,4,1));
 
   g_apModeActive = true;
 
-  Serial.printf("AP started: %s @ 192.168.4.1\n", g_apSSID);
+  Serial.printf("AP %s: %s @ 192.168.4.1\n", g_apStartedOk ? "started" : "START FAILED",
+                g_apSSID);
 
   auto& config = ConfigurationManager::getInstance();
   if (config.isTftEnabled() && tftManagerPtr) {
@@ -560,7 +564,7 @@ void setup() {
 
   // Last step on purpose: every start-up stage has been attempted, and loop()
   // has not served a request yet, so no web-triggered reboot can come first.
-  checkOtaBoot(otaBootHealthy(nfcReady, webServerStarted, wifiConnected, g_apModeActive));
+  checkOtaBoot(otaBootHealthy(nfcReady, webServerStarted, wifiConnected, g_apStartedOk));
 
   Serial.println("=== Setup complete ===");
 }

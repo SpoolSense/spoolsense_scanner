@@ -36,6 +36,14 @@ inline OtaVerifyAction otaVerifyAction(bool stateKnown, uint32_t runningState, b
     return healthy ? OtaVerifyAction::Confirm : OtaVerifyAction::Withhold;
 }
 
+// A new OTA write targets the alternate slot, which is the rollback firmware
+// while the running image is still pending verification; an interrupted
+// upload would corrupt it. Refuse updates then. An unknown state cannot
+// prove the hazard, so it allows the update.
+inline bool otaUpdateAllowed(bool stateKnown, uint32_t runningState) {
+    return !stateKnown || runningState != OTA_STATE_PENDING_VERIFY;
+}
+
 // True when the newest boot record is marked failed: the last update was
 // rejected and the bootloader fell back. An older failed record under a newer
 // good one is a superseded image, not a rollback.

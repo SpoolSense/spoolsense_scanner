@@ -81,6 +81,17 @@ int main() {
     CHECK(otaVerifyAction(true, ST_INVALID, false) == OtaVerifyAction::None,
           "invalid state is not withheld");
 
+    // otaUpdateAllowed(stateKnown, runningState)
+    CHECK(!otaUpdateAllowed(true, ST_PENDING),
+          "update refused while the running image is pending verification");
+    CHECK(otaUpdateAllowed(true, ST_NEW), "update allowed for a NEW image");
+    CHECK(otaUpdateAllowed(true, ST_VALID), "update allowed after confirmation");
+    CHECK(otaUpdateAllowed(true, ST_INVALID), "update allowed for an INVALID image");
+    CHECK(otaUpdateAllowed(true, ST_ABORTED), "update allowed for an ABORTED image");
+    CHECK(otaUpdateAllowed(true, ST_UNDEFINED), "update allowed for a USB-flashed image");
+    CHECK(otaUpdateAllowed(false, ST_PENDING), "unknown state allows the update");
+    CHECK(otaUpdateAllowed(false, ST_UNDEFINED), "unknown state with undefined value allows it");
+
     // otaLastUpdateRolledBack(a, b)
     const OtaBootRecord blank = rec(false, 0xFFFFFFFFu, ST_UNDEFINED);
     CHECK(!otaLastUpdateRolledBack(blank, blank), "empty otadata is not a rollback");
@@ -119,11 +130,19 @@ int main() {
     const size_t webStart = mainCpp.find(
         "webServerStarted = WebServerManager::getInstance().begin(g_apModeActive);");
     const size_t bootCheck = mainCpp.find(
-        "checkOtaBoot(otaBootHealthy(nfcReady, webServerStarted, wifiConnected, g_apModeActive));");
+        "checkOtaBoot(otaBootHealthy(nfcReady, webServerStarted, wifiConnected, g_apStartedOk));");
     const size_t setupDone = mainCpp.find("=== Setup complete ===");
     CHECK(webStart != std::string::npos && bootCheck != std::string::npos &&
           setupDone != std::string::npos && webStart < bootCheck && bootCheck < setupDone,
           "the boot check runs after the web server start and before setup ends");
+    CHECK(countOf(mainCpp, "g_apStartedOk = WiFi.softAP(g_apSSID);") == 1,
+          "startAPMode captures the softAP result for the health check");
+
+    // Both OTA entrypoints in WebServerManager refuse while pending.
+    const std::string wsmCpp = readFile("../../src/WebServerManager.cpp");
+    CHECK(!wsmCpp.empty(), "src/WebServerManager.cpp is readable");
+    CHECK(countOf(wsmCpp, "if (otaRunningImagePending())") == 2,
+          "chunk upload and URL entrypoints both guard the pending state");
 
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
