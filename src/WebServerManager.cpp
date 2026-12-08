@@ -9,10 +9,12 @@
 #include <ESPmDNS.h>
 #include <ArduinoJson.h>
 #include <Update.h>
+#include <esp_ota_ops.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 
 #include "MemoryDiagnostics.h"
+#include "OtaRollback.h"
 // Text UI assets (HTML/CSS/JS) are served pre-gzipped from generated PROGMEM
 // byte arrays; the readable source lives in src/*HTML.h / src/Shared*.h and is
 // compiled into WebAssetsGz.h by scripts/gen_gzip_assets.py at build time.
@@ -1240,27 +1242,51 @@ void WebServerManager::handleApiVersion() {
 // API: Firmware Upload (OTA)
 // ---------------------------------------------------------------------------
 
+// True while the running image is pending verification: its alternate slot
+// holds the rollback firmware and a new upload would overwrite it.
+static bool otaRunningImagePending() {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    const bool stateKnown = running != nullptr &&
+                            esp_ota_get_state_partition(running, &state) == ESP_OK;
+    return !otaUpdateAllowed(stateKnown, static_cast<uint32_t>(state));
+}
+
+// Set when a chunk upload was refused; the write, end and complete stages of
+// that upload do nothing until the next upload starts.
+static bool s_otaUploadRefused = false;
+
 void WebServerManager::handleApiUploadFirmwareChunk() {
     HTTPUpload& upload = _server.upload();
 
     if (upload.status == UPLOAD_FILE_START) {
         Serial.printf("OTA: Upload start: %s\n", upload.filename.c_str());
+        if (otaRunningImagePending()) {
+            Serial.println("OTA: upload refused: previous update not yet confirmed, "
+                           "its rollback slot would be overwritten");
+            s_otaUploadRefused = true;
+            return;
+        }
+        s_otaUploadRefused = false;
         // Pause NFC scan task during upload to prevent interference
         NFCManager::getInstance().pauseScanTask();
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
             Update.printError(Serial);
         }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (s_otaUploadRefused) return;
         if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             Update.printError(Serial);
         }
     } else if (upload.status == UPLOAD_FILE_END) {
+        if (s_otaUploadRefused) return;
         if (Update.end(true)) {
             Serial.printf("OTA: Success, %u bytes written\n", upload.totalSize);
         } else {
             Update.printError(Serial);
         }
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        s_otaUploadRefused = false;
         Serial.println("OTA: Upload aborted");
         Update.end();
         NFCManager::getInstance().resumeScanTask();
@@ -1268,6 +1294,12 @@ void WebServerManager::handleApiUploadFirmwareChunk() {
 }
 
 void WebServerManager::handleApiUploadFirmwareComplete() {
+    if (s_otaUploadRefused) {
+        s_otaUploadRefused = false;
+        _server.send(500, "application/json",
+                     "{\"success\":false,\"error\":\"Previous update not yet confirmed\"}");
+        return;
+    }
     if (Update.hasError()) {
         NFCManager::getInstance().resumeScanTask();
         _server.send(500, "application/json", "{\"success\":false,\"error\":\"Update failed\"}");
@@ -1319,6 +1351,13 @@ void WebServerManager::handleApiUpdateFromUrl() {
     static const char OTA_ALLOWED_PREFIX[] = "https://github.com/SpoolSense/";
     if (strncmp(url, OTA_ALLOWED_PREFIX, sizeof(OTA_ALLOWED_PREFIX) - 1) != 0) {
         sendError(403, "OTA URL must be a SpoolSense GitHub release");
+        return;
+    }
+
+    // Refuse before downloading: the alternate slot is the rollback firmware
+    // while the running image is still pending verification.
+    if (otaRunningImagePending()) {
+        sendError(409, "Previous update not yet confirmed");
         return;
     }
 
