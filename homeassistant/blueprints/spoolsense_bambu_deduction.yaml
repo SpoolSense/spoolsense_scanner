@@ -63,6 +63,39 @@ actions:
       weight_sensor: !input print_weight_sensor
       tray_entities: !input ams_tray_entities
       scanner_id: !input scanner_device_id
+      rack_ams_models: ["AMS 3P", "AMS 3H"]
+      # The print weight sensor names its attributes the way ha-bambulab names
+      # slots: "AMS 1 Tray 2" on 4-slot units, "AMS 3P Tray 7" on rack units,
+      # "AMS HT 1" on an AMS HT. The unit number comes from the AMS device name
+      # (..._AMS_1, and ..._AMS_128 for the first AMS HT). A tray that can't be
+      # identified falls back to its position in the list, 4 trays per AMS,
+      # unless another tray already owns that name. One name, one tray.
+      tray_attr_keys: >-
+        {%- set found = namespace(names=[]) -%}
+        {%- for e in tray_entities -%}
+          {%- set model = device_attr(e, 'model') | default('', true) -%}
+          {%- set unit = device_attr(e, 'name') | default('', true)
+                         | regex_findall('_AMS_(\d+)$') | first | default(0) | int(0) -%}
+          {%- set slot = state_attr(e, 'slot') | int(0)
+                         or (e | regex_findall('_tray_(\d+)$') | first | default(0) | int(0)) -%}
+          {%- if model in rack_ams_models -%}
+            {%- set key = model ~ ' Tray ' ~ slot -%}
+          {%- elif unit >= 128 -%}
+            {%- set key = 'AMS HT ' ~ (unit - 127) -%}
+          {%- elif unit > 0 and slot > 0 -%}
+            {%- set key = 'AMS ' ~ unit ~ ' Tray ' ~ slot -%}
+          {%- else -%}
+            {%- set key = '' -%}
+          {%- endif -%}
+          {%- set found.names = found.names + [key] -%}
+        {%- endfor -%}
+        {%- set out = namespace(names=[]) -%}
+        {%- for key in found.names -%}
+          {%- set by_position = 'AMS ' ~ ((loop.index0 // 4) + 1) ~ ' Tray ' ~ ((loop.index0 % 4) + 1) -%}
+          {%- set key = key if key else ('' if by_position in found.names else by_position) -%}
+          {%- set out.names = out.names + ['' if key in out.names else key] -%}
+        {%- endfor -%}
+        {{ out.names }}
 
   - repeat:
       for_each: "{{ tray_entities }}"
@@ -70,9 +103,7 @@ actions:
         - variables:
             tray_entity: "{{ repeat.item }}"
             tray_index: "{{ repeat.index - 1 }}"
-            ams_num: "{{ (tray_index | int // 4) + 1 }}"
-            tray_in_ams: "{{ (tray_index | int % 4) + 1 }}"
-            tray_attr_key: "AMS {{ ams_num }} Tray {{ tray_in_ams }}"
+            tray_attr_key: "{{ tray_attr_keys[tray_index | int] }}"
             tray_weight_used: "{{ state_attr(weight_sensor, tray_attr_key) | float(0) }}"
 
         - condition: template
