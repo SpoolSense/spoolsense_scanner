@@ -19,6 +19,7 @@ static const char* const KEYS[] = {
     "a", "b", "layer", "layer_num", "", "caf\xC3\xA9",
     "k2345678901234567890123456789012",   // exactly KEY_MAX bytes
     "k23456789012345678901234567890123",  // one more: can never match
+    "k\xF0\x9F\x98\x80",
 };
 static const size_t KEY_COUNT = sizeof(KEYS) / sizeof(KEYS[0]);
 
@@ -196,8 +197,28 @@ static void testEscapes() {
     CHECK(gives("\"\\u0800\\u20AC\\uFFFF\"", "=s:\xE0\xA0\x80\xE2\x82\xAC\xEF\xBF\xBF|"), "the rest is three bytes");
     CHECK(gives("\"\\uaBcD\"", "=s:\xEA\xAF\x8D|"), "hex digits in either case");
     CHECK(gives("\"a\\u0000b\"", "=s:a?b|"), "\\u0000 becomes '?' and never a NUL in the text");
-    CHECK(gives("\"\\uD83D\\uDE00\"", "=s:??|"), "a surrogate pair becomes two '?'");
-    CHECK(gives("\"\\uD7FF\\uD800\\uDFFF\\uE000\"", "=s:\xED\x9F\xBF??\xEE\x80\x80|"),
+    CHECK(gives("\"\\uD83D\\uDE00\"", "=s:\xF0\x9F\x98\x80|"), "a surrogate pair becomes one four-byte character");
+    CHECK(gives("\"\\uD800\\uDC00\\uDBFF\\uDFFF\\udbff\\udc00\"", "=s:\xF0\x90\x80\x80\xF4\x8F\xBF\xBF\xF4\x8F\xB0\x80|"),
+          "the first and the last pair: U+10000 and U+10FFFF");
+    CHECK(gives("\"\\uD840\\uDC00\\uD8BF\\uDFFF\\uD83C\\uDF89\"", "=s:\xF0\xA0\x80\x80\xF0\xBF\xBF\xBF\xF0\x9F\x8E\x89|"),
+          "pairs from the other planes: U+20000, U+3FFFF, U+1F389");
+    CHECK(gives("\"a\\uD83D\"", "=s:a?|") && gives("\"\\uD83Dx\"", "=s:?x|") && gives("\"\\uD83D\\n\"", "=s:?\n|") &&
+          gives("\"\\uD83D\\u0041\"", "=s:?A|") && gives("\"\\uD83D\\\\\"", "=s:?\\|"),
+          "a high half followed by anything but a low half becomes '?'");
+    CHECK(gives("\"\\uDE00\"", "=s:?|") && gives("\"\\uDE00\\uD83D\"", "=s:??|") && gives("\"x\\uDC00y\\uDFFFz\"", "=s:x?y?z|"),
+          "a low half on its own becomes '?'");
+    CHECK(gives("\"\\uD83D\\uD83D\\uDE00\"", "=s:?\xF0\x9F\x98\x80|") && gives("\"\\uDE00\\uD83D\\uDE00\"", "=s:?\xF0\x9F\x98\x80|") &&
+          gives("\"\\uD800\\uDBFF\"", "=s:??|") && gives("\"\\uD83D\\uDE00\\uDE00\"", "=s:\xF0\x9F\x98\x80?|"),
+          "only a high half directly before a low half makes a pair");
+    CHECK(gives("\"\\uDBFF\\uE000\"", "=s:?\xEE\x80\x80|") && gives("\"\\uD800\\uD7FF\"", "=s:?\xED\x9F\xBF|") &&
+          gives("\"\\uDBFF\\uDBFF\\uDC00\"", "=s:?\xF4\x8F\xB0\x80|") && gives("\"\\uDC00\\uDC00\"", "=s:??|"),
+          "the halves end exactly at DBFF and DFFF");
+    CHECK(gives("[\"\\uD83D\",\"\\uDE00\",\"a\"]", "[0]=s:?|[1]=s:?|[2]=s:a|"), "a pair does not reach across two strings");
+    CHECK(gives("{\"k\\uD83D\\uDE00\":1,\"k\\uD83D\":2}", ".k\xF0\x9F\x98\x80=n:1|.?=n:2|"), "a pair in a key is the same key");
+    CHECK(fails("\"\\uD83D\\uZZZZ\"", Error::BadEscape) && fails("\"\\uD83D\\q\"", Error::BadEscape) &&
+          fails("\"\\uD83D", Error::Incomplete),
+          "a document that goes wrong after a high half still fails");
+    CHECK(gives("\"\\uD7FF\\uDFFF\\uD800\\uE000\"", "=s:\xED\x9F\xBF??\xEE\x80\x80|"),
           "only D800 to DFFF are surrogates");
     CHECK(gives("\"\\u000a\\u001F\"", "=s:\n\x1F|"), "an escaped control character is allowed");
     CHECK(gives("\"\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\x7F\"", "=s:\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\x7F|"),
@@ -339,6 +360,9 @@ static void testTruncation() {
     CHECK(gives("\"1234\\u20ac\"", "=s:1234\xE2\x82\xAC|", 8), "an escaped three-byte character that just fits");
     CHECK(gives("\"123456\\u00e9x\"", "=s:123456~|", 8), "nothing is stored after the first character that did not fit");
     CHECK(gives("\"1234567\\n\"", "=s:1234567~|", 8), "an escape past the end is dropped");
+    CHECK(gives("\"123\\uD83D\\uDE00\"", "=s:123\xF0\x9F\x98\x80|", 8) && gives("\"1234\\uD83D\\uDE00\"", "=s:1234~|", 8) &&
+          gives("\"1234\\uD83D\\uDE00x\"", "=s:1234~|", 8) && gives("\"1234567\\uD83D\"", "=s:1234567~|", 8),
+          "an escaped pair is stored whole or not at all, and so is the '?' of a lone half");
 
     CHECK(gives("[\"\",\"a\",12,true]", "[0]=s:|[1]=s:~|[2]=n:~|[3]=true|", 1), "a one-byte buffer holds only the empty string");
     CHECK(gives("[\"\",\"a\",12,true]", "[0]=s:|[1]=s:~|[2]=n:~|[3]=true|", 0), "no buffer at all is safe");
@@ -439,11 +463,59 @@ static void testStateAndReuse() {
 
     values.clear();
     scan.reset();
+    scan.feed("[\"\\uD83D", 8);
+    scan.reset();
+    CHECK(scan.feed("[\"a\\uDE00\"]", 11) && scan.finish() && values == "[0]=s:a?|", "reset() between the two halves of a pair");
+
+    values.clear();
+    scan.reset();
     scan.feed("[\"abcdefghijklmnopqrstuvwxyz", 28);
     scan.reset();
     CHECK(scan.feed("[\"ab\"]", 6) && scan.finish() && values == "[0]=s:ab|", "reset() in the middle of a long string");
 
     CHECK(scan.feed(nullptr, 0), "feeding nothing is allowed");
+}
+
+static void recordOpen(void* context, const BambuJsonScan& scan) {
+    std::string& out = *static_cast<std::string*>(context);
+    const size_t inner = scan.depth() - 1;
+    for (size_t level = 0; level < inner; level++) {
+        if (scan.isArray(level)) out += "[" + std::to_string(scan.index(level)) + "]";
+        else out += scan.key(level) == BambuJsonScan::NO_KEY ? std::string(".?") : "." + std::string(KEYS[scan.key(level)]);
+    }
+    out += scan.isArray(inner) ? "[" : "{";
+    if (scan.isArray(inner) ? scan.index(inner) != 0 : scan.key(inner) != BambuJsonScan::NO_KEY) callbackFaults++;
+    out += "|";
+}
+
+static std::string opensOf(const std::string& doc, size_t chunk) {
+    std::string out;
+    char buffer[16];
+    BambuJsonScan scan(KEYS, KEY_COUNT, buffer, sizeof(buffer), &record, &out);
+    scan.setOpenFn(&recordOpen);
+    for (size_t i = 0; i < doc.size(); i += chunk) scan.feed(doc.data() + i, doc.size() - i < chunk ? doc.size() - i : chunk);
+    return scan.finish() ? out : "failed";
+}
+
+static void testOpenCallback() {
+    const std::string doc = "{\"a\":[1,{\"b\":[],\"zz\":{}}],\"b\":{\"a\":2},\"a\":[[]]}";
+    const std::string want = "{|.a[|.a[0]=n:1|.a[1]{|.a[1].b[|.a[1].?{|.b{|.b.a=n:2|.a[|.a[0][|";
+    CHECK(opensOf(doc, doc.size()) == want, "every object and array is announced where it opens, values in between");
+    CHECK(opensOf(doc, 1) == want && opensOf(doc, 5) == want, "the same in any chunking");
+    CHECK(opensOf("[]", 2) == "[|" && opensOf("{}", 2) == "{|" && opensOf("7", 1) == "=n:7|", "empty containers are announced, a bare value has none");
+    const size_t max = BambuJsonScan::MAX_DEPTH;
+    std::string sixteen;
+    for (size_t i = 0; i < max; i++) sixteen += zeroPath(i) + "[|";
+    CHECK(opensOf(nested(max, ""), 100) == sixteen && opensOf(nested(max + 3, "{\"a\":[]}"), 100) == sixteen,
+          "a container that is skipped is not announced");
+    std::string out;
+    BambuJsonScan scan(KEYS, KEY_COUNT, nullptr, 0, nullptr, &out);
+    scan.setOpenFn(&recordOpen);
+    scan.feed("[{}]", 4);
+    scan.setOpenFn(nullptr);
+    scan.reset();
+    scan.feed("[{}]", 4);
+    CHECK(scan.finish() && out == "[|[0]{|", "the open callback works without a value callback and can be taken away");
 }
 
 struct IndexProbe {
@@ -637,6 +709,7 @@ int main() {
     testTruncation();
     testMalformed();
     testStateAndReuse();
+    testOpenCallback();
     testIndexLimit();
     testAgainstChecker();
     testRandomBytes();

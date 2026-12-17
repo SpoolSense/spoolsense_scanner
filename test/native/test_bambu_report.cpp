@@ -59,9 +59,17 @@ static std::string amsMsg(const std::string& units) { return printMsg("\"ams\":{
 
 static bool slotIs(const BambuReportSlot& s, int index, const char* type, uint32_t color, const char* infoIdx,
                    int32_t state, int32_t remain) {
-    return s.index == index && s.loaded && strcmp(s.type, type) == 0 && s.hasColor && s.color == color &&
-           strcmp(s.infoIdx, infoIdx) == 0 && s.hasState && s.state == state && s.hasRemain && s.remain == remain &&
-           !s.typeTruncated;
+    return s.index == index && s.loaded && s.hasType && strcmp(s.type, type) == 0 && s.hasColor && s.color == color &&
+           strcmp(s.infoIdx, infoIdx) == 0 && s.hasInfoIdx == (infoIdx[0] != '\0') && s.hasState && s.state == state &&
+           s.hasRemain && s.remain == remain && !s.typeTruncated && !s.bare();
+}
+
+// spoolPresent() agrees with `bits` for every flat index.
+static bool presentAre(const BambuReport& r, uint64_t bits) {
+    for (int flat = 0; flat < 64; flat++) {
+        if (r.spoolPresent(flat) != (((bits >> flat) & 1) != 0)) return false;
+    }
+    return true;
 }
 
 static bool feeds(BambuSlot got, int ams, int slot) { return got.valid && got.ams == ams && got.slot == slot; }
@@ -119,19 +127,119 @@ static void testStatusFixture(const StatusExpectation& e) {
           (name + "unit 0 slots 0 and 1").c_str());
     CHECK(slotIs(a[2], 2, e.whiteType, 0xFFFFFFFF, e.whiteInfoIdx, e.whiteState, -1), (name + "unit 0 slot 2").c_str());
     CHECK(a[3].index == 3 && !a[3].loaded && a[3].type[0] == '\0' && !a[3].hasColor && !a[3].hasRemain &&
-          a[3].hasState && a[3].state == 160 && a[3].infoIdx[0] == '\0',
+          a[3].hasState && a[3].state == 160 && a[3].infoIdx[0] == '\0' && !a[3].hasType && !a[3].hasInfoIdx && a[3].bare(),
           (name + "unit 0 slot 3 is empty: only an id and a state").c_str());
     const BambuReportSlot* b = r.units[1].slots;
     CHECK(b[0].index == 0 && !b[0].loaded && b[0].type[0] == '\0' && b[0].hasColor && b[0].color == 0 &&
-          b[0].hasState && b[0].state == 27 && b[0].hasRemain && b[0].remain == -1,
-          (name + "unit 33 slot 0 is empty: an empty tray_type").c_str());
+          b[0].hasState && b[0].state == 27 && b[0].hasRemain && b[0].remain == -1 && b[0].hasType && b[0].hasInfoIdx &&
+          !b[0].bare(),
+          (name + "unit 33 slot 0 is not described: an empty tray_type, said outright").c_str());
     CHECK(slotIs(b[1], 1, "PLA", 0xFFF144FF, "GFA00", 27, 0) && slotIs(b[2], 2, "PLA", 0xF330F9FF, "GFA00", 27, -1) &&
           slotIs(b[3], 3, "PLA", 0x000000FF, "GFA00", 27, 0),
           (name + "unit 33 slots 1 to 3").c_str());
     CHECK(slotIs(b[4], 4, "PLA", 0xFFFFFFFF, "GFA00", 27, -1) && slotIs(b[5], 5, "PLA", 0xDE4343FF, "GFA00", 27, 0) &&
           slotIs(b[6], 6, "ABS", 0xDE4343FF, "GFB00", 27, -1),
           (name + "unit 33 slots 4 to 6").c_str());
+    CHECK(r.hasTrayExistBits && r.trayExistBits == 0xfe000000007ull && presentAre(r, 0xfe000000007ull),
+          (name + "tray_exist_bits: unit 0 slots 0 to 2 and all seven slots of unit 33, flat 37 to 43").c_str());
     CHECK(sameInChunks(msg), (name + "the same report whole, byte by byte and in chunks").c_str());
+}
+
+struct SpoolExpectation {
+    const char* file;
+    uint64_t bits;
+    int32_t state;     // of unit 0 slot 1
+    bool described;
+};
+
+static const SpoolExpectation SPOOL[] = {
+    {"spool_out_unit0_slot1.json", 0xfe000000005ull, 0, false},
+    {"spool_back_present_no_type.json", 0xfe000000007ull, 1, false},
+    {"spool_back_reading.json", 0xfe000000007ull, 5, false},
+    {"spool_back_settled.json", 0xfe000000007ull, 11, true},
+};
+
+static void testSpoolFixture(const SpoolExpectation& e) {
+    const std::string msg = readFixture(e.file);
+    const std::string name = std::string(e.file) + ": ";
+    CHECK(msg.size() > 16000 && parse(msg) && report.fieldsRejected == 0 && report.slotsDropped == 0, (name + "parses clean").c_str());
+    const BambuReport& r = report;
+    CHECK(r.command == BambuCommand::PushStatus && r.gcodeState == BambuGcodeState::Finish && r.layerNum == 37 &&
+          r.totalLayers == 37 && r.percent == 100 && r.sourceId == 8452,
+          (name + "an idle printer after a 37-layer print").c_str());
+    CHECK(r.hasTrayExistBits && r.trayExistBits == e.bits && presentAre(r, e.bits) && r.spoolPresent(1) == (e.state != 0) && r.spoolPresent(0) &&
+          r.spoolPresent(2) && !r.spoolPresent(3) && r.spoolPresent(37),
+          (name + "tray_exist_bits").c_str());
+    CHECK(r.unitCount == 2 && r.units[0].id == 0 && r.units[0].slotCount == 4 && r.units[1].id == 33 && r.units[1].slotCount == 7,
+          (name + "both units with all their slots").c_str());
+    const BambuReportSlot& s = r.units[0].slots[1];
+    if (e.described) {
+        CHECK(slotIs(s, 1, "PLA", 0x61C680FF, "GFA00", 11, -1), (name + "unit 0 slot 1 is PLA again, in its colour").c_str());
+    } else {
+        CHECK(s.index == 1 && !s.loaded && s.type[0] == '\0' && !s.hasColor && !s.hasRemain && s.infoIdx[0] == '\0' &&
+              s.hasState && s.state == e.state && !s.hasType && s.bare(),
+              (name + "unit 0 slot 1 is only an id and a state").c_str());
+    }
+    const BambuReportSlot* a = r.units[0].slots;
+    const BambuReportSlot* b = r.units[1].slots;
+    CHECK(slotIs(a[0], 0, "PLA", 0x56B7E6FF, "GFA00", 11, -1) && slotIs(a[2], 2, "PETG", 0xFFFFFFFF, "GFG99", 11, -1) &&
+          a[3].index == 3 && !a[3].loaded && a[3].state == 160 && b[0].index == 0 && !b[0].loaded && b[0].state == 27 &&
+          slotIs(b[1], 1, "PLA", 0xFFF144FF, "GFA00", 27, 0) && slotIs(b[6], 6, "ABS", 0xDE4343FF, "GFB00", 27, -1),
+          (name + "the other slots are as in every capture").c_str());
+    CHECK(sameInChunks(msg), (name + "the same report whole, byte by byte and in chunks").c_str());
+}
+
+static bool bitsAre(const std::string& json, uint64_t expected) {
+    return parse(printMsg("\"ams\":{\"tray_exist_bits\":" + json + "}")) && report.hasTrayExistBits &&
+           report.trayExistBits == expected && presentAre(report, expected) && report.fieldsRejected == 0;
+}
+
+static bool bitsRejected(const std::string& json) {
+    return parse(printMsg("\"ams\":{\"tray_exist_bits\":" + json + "}")) && !report.hasTrayExistBits &&
+           report.trayExistBits == 0 && presentAre(report, 0) && report.fieldsRejected == 1 && report.usable();
+}
+
+static void testTrayExistBits() {
+    CHECK(bitsAre("\"0\"", 0) && bitsAre("\"1\"", 1) && bitsAre("\"fe000000007\"", 0xfe000000007ull) &&
+          bitsAre("\"FE000000005\"", 0xfe000000005ull) && bitsAre("\"aBcDeF\"", 0xabcdef),
+          "hex in either case, of any length");
+    CHECK(bitsAre("\"ffffffffffffffff\"", ~0ull) && bitsAre("\"8000000000000000\"", 1ull << 63) &&
+          bitsAre("\"0000000000000007\"", 7) && bitsAre("\"123456789abcdef0\"", 0x123456789abcdef0ull),
+          "up to sixteen digits, all 64 bits");
+    CHECK(bitsRejected("\"10000000000000000\"") && bitsRejected("\"00000000000000007\"") &&
+          bitsRejected("\"" + std::string(40, 'f') + "\"") && bitsRejected("\"" + std::string(3000, '0') + "\""),
+          "seventeen digits or more are rejected, zeros included");
+    CHECK(bitsRejected("\"\"") && bitsRejected("\"g\"") && bitsRejected("\"7g\"") && bitsRejected("\"g7\"") &&
+          bitsRejected("\"0x7\"") && bitsRejected("\" 7\"") && bitsRejected("\"7 \"") && bitsRejected("\"-7\"") &&
+          bitsRejected("\"fe00000000/\"") && bitsRejected("\"fe00000000:\""),
+          "an empty string or anything that is not hex is rejected");
+    CHECK(bitsRejected("7") && bitsRejected("0") && bitsRejected("true") && bitsRejected("null") && bitsRejected("1e3"),
+          "a value that is not a string is rejected");
+    CHECK(parse(printMsg("\"ams\":{\"tray_exist_bits\":[\"7\"],\"zz\":{\"tray_exist_bits\":\"7\"},\"ams\":[{\"id\":\"0\",\"tray_exist_bits\":\"7\","
+                         "\"tray\":[{\"id\":\"0\",\"tray_exist_bits\":\"7\"}]}]},\"tray_exist_bits\":\"7\",\"zz\":{\"tray_exist_bits\":\"7\"},"
+                         "\"device\":{\"tray_exist_bits\":\"7\"}")) &&
+          !report.hasTrayExistBits && report.trayExistBits == 0 && report.fieldsRejected == 0 && report.unitCount == 1 &&
+          report.units[0].slotCount == 1,
+          "tray_exist_bits is read at print.ams only, and only as a plain value");
+    CHECK(parse(printMsg("\"ams\":{\"tray_is_bbl_bits\":\"1\",\"tray_read_done_bits\":\"2\",\"tray_reading_bits\":\"4\","
+                         "\"tray_hall_out_bits\":\"8\",\"ams_exist_bits\":\"10\",\"tray_exist_bit\":\"20\",\"tray_exist_bitss\":\"40\"}")) &&
+          !report.hasTrayExistBits && report.fieldsRejected == 0,
+          "the other bit fields next to it are not taken for it");
+    CHECK(parse(printMsg("\"ams\":{\"tray_exist_bits\":\"7\",\"tray_exist_bits\":\"zz\"}")) && !report.hasTrayExistBits &&
+          report.trayExistBits == 0 && !report.spoolPresent(0) && report.fieldsRejected == 1 &&
+          parse(printMsg("\"ams\":{\"tray_exist_bits\":\"zz\",\"tray_exist_bits\":\"5\"}")) && report.hasTrayExistBits &&
+          report.trayExistBits == 5,
+          "a repeated field: the last one counts, also when it is the bad one");
+    CHECK(bitsAre("\"ffffffffffffffff\"", ~0ull) && report.spoolPresent(0) && report.spoolPresent(63) && !report.spoolPresent(64) &&
+          !report.spoolPresent(-1) && !report.spoolPresent(65) && !report.spoolPresent(128) && !report.spoolPresent(254) &&
+          !report.spoolPresent(-64) && !report.spoolPresent(INT32_MIN) && !report.spoolPresent(INT32_MAX),
+          "spoolPresent answers for flat indexes 0 to 63 and says no for any other number");
+    CHECK(parse(printMsg("\"layer_num\":3")) && !report.hasTrayExistBits && presentAre(report, 0) &&
+          parse(readFixture("project_file.json")) && !report.hasTrayExistBits && presentAre(report, 0),
+          "a message without the field reports no spool anywhere");
+    CHECK(sameInChunks(printMsg("\"ams\":{\"tray_exist_bits\":\"fe000000007\"}")) &&
+          sameInChunks(printMsg("\"ams\":{\"tray_exist_bits\":\"fe00000000x\"}")),
+          "the same in any chunking");
 }
 
 static void testProjectFile() {
@@ -170,7 +278,7 @@ static void testFilamentSetting() {
     CHECK(r.hasCommand && r.command == BambuCommand::AmsFilamentSetting, "ams_filament_setting: command");
     CHECK(r.hasResult && strcmp(r.result, "success") == 0, "ams_filament_setting: result is lower case here");
     CHECK(r.unitCount == 0 && !r.hasSourceId && !r.hasGcodeState && !r.hasLayerNum && r.project.filamentCount == 0 &&
-          r.fieldsRejected == 0,
+          !r.hasTrayExistBits && r.fieldsRejected == 0,
           "ams_filament_setting: its tray fields are not a slot of a unit");
     CHECK(sameInChunks(msg), "ams_filament_setting: the same report whole, byte by byte and in chunks");
 }
@@ -488,6 +596,32 @@ static void testUnitsAndSlots() {
           "elements of the unit list that are not objects are passed over");
 }
 
+static void testSlotFlags() {
+    const struct { const char* fields; bool hasType; bool loaded; bool bare; } cases[] = {
+        {"\"id\":\"1\"", false, false, true},
+        {"\"id\":\"1\",\"state\":0", false, false, true},
+        {"\"id\":\"1\",\"state\":0,\"print_status\":0,\"zz\":\"x\"", false, false, true},
+        {"\"id\":\"1\",\"remain\":89", false, false, false},
+        {"\"id\":\"1\",\"tray_color\":\"112233FF\"", false, false, false},
+        {"\"id\":\"1\",\"tray_info_idx\":\"GFA00\"", false, false, false},
+        {"\"id\":\"1\",\"tray_info_idx\":\"\"", false, false, false},
+        {"\"id\":\"1\",\"tray_type\":\"\"", true, false, false},
+        {"\"id\":\"1\",\"tray_type\":\"PLA\"", true, true, false},
+        {"\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_type\":\"\"", true, false, false},
+    };
+    for (const auto& c : cases) {
+        CHECK(parse(amsMsg(std::string("{\"id\":\"0\",\"tray\":[{") + c.fields + "}]}")) && report.units[0].slotCount == 1 &&
+              slot(0, 0).hasType == c.hasType && slot(0, 0).loaded == c.loaded && slot(0, 0).bare() == c.bare &&
+              report.fieldsRejected == 0,
+              (std::string("what a slot says about itself: {") + c.fields + "}").c_str());
+    }
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_type\":null,\"tray_info_idx\":\"GFA00\",\"tray_info_idx\":7,"
+                       "\"tray_color\":\"112233FF\",\"tray_color\":7,\"remain\":5,\"remain\":\"x\"}]}")) &&
+          !slot(0, 0).hasType && !slot(0, 0).loaded && !slot(0, 0).hasInfoIdx && !slot(0, 0).hasColor && !slot(0, 0).hasRemain &&
+          slot(0, 0).bare() && report.fieldsRejected == 4,
+          "a field that was rejected the second time counts as not said");
+}
+
 static void testDroppedUnitsAndSlots() {
     CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"tray_type\":\"PLA\",\"state\":1},{\"id\":\"1\",\"tray_type\":\"ABS\"},{\"state\":2}]}")) &&
           report.unitCount == 1 && report.units[0].slotCount == 1 && slot(0, 0).index == 1 &&
@@ -647,6 +781,82 @@ static void testFilamentMap() {
           "nothing of the message before shows through gaps in the next one");
 }
 
+static void testRepeatedLists() {
+    CHECK(parse(printMsg("\"ams_mapping\":[0,1],\"ams_mapping\":[2]")) && mapIs({0, 2}),
+          "a second ams_mapping replaces the first: nothing of [0,1] is left");
+    CHECK(parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":[]")) && mapIs({}) &&
+          parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":[[9],[9],[9],5]")) && mapIs({-1, 0, -1, 0, -1, 0, 1, 1}) &&
+          parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":{\"0\":7}")) && mapIs({0, 0, 0, 1, 0, 2}),
+          "also when the second one is empty or starts with something else; one that is no array changes nothing");
+    CHECK(parse(printMsg("\"ams_mapping\":[0,1,[9],3]")) && mapIs({0, 0, 0, 1, -1, 0, 0, 3}) &&
+          parse(printMsg("\"ams_mapping\":[0,1,[9]]")) && mapIs({0, 0, 0, 1}) &&
+          parse("{\"print\":{\"ams_mapping\":[0,1],\"ams_mapping2\":[" + pair(1, 1) + "],\"zz\":{\"ams_mapping\":[],\"ams_mapping2\":[]}},"
+                "\"system\":{\"ams_mapping\":[],\"ams_mapping2\":[]}}") && mapIs({1, 1}) &&
+          parse("{\"print\":{\"ams_mapping\":[0,1]},\"system\":{\"ams_mapping\":[]}}") && mapIs({0, 0, 0, 1}),
+          "an array inside the list, or a list of the same name somewhere else, replaces nothing");
+    CHECK(parse(printMsg("\"ams_mapping2\":[" + pair(1, 1) + "],\"zz\":[1],\"hms\":[]")) && mapIs({1, 1}) &&
+          parse(printMsg("\"ams_mapping\":[4],\"zz\":[1],\"hms\":[]")) && mapIs({1, 0}),
+          "nor does any other array next to the list");
+    CHECK(parse(printMsg("\"ams_mapping2\":[" + pair(1, 1) + "," + pair(1, 2) + "],\"ams_mapping2\":[{\"ams_id\":0}]")) && mapIs({-1, 0}) &&
+          parse(printMsg("\"ams_mapping2\":[" + pair(1, 1) + "," + pair(1, 2) + "],\"ams_mapping2\":[{\"slot_id\":3}," + pair(0, 2) + "]")) &&
+          mapIs({-1, 0, 0, 2}),
+          "a second ams_mapping2 replaces the first: no half of an old pair joins a new one");
+    CHECK(parse(printMsg("\"ams_mapping\":[4,5],\"ams_mapping2\":[" + pair(1, 1) + "],\"ams_mapping2\":[]")) && mapIs({1, 0, 1, 1}) &&
+          parse(printMsg("\"ams_mapping2\":[" + pair(1, 1) + "],\"ams_mapping\":[4,5],\"ams_mapping2\":[" + pair(0, 3) + "],\"ams_mapping\":[6]")) &&
+          mapIs({0, 3}),
+          "an emptied ams_mapping2 falls back to ams_mapping; each list is replaced on its own");
+
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\"}]},{\"id\":\"2\"}],"
+                         "\"ams\":[{\"id\":\"1\"}]}")) &&
+          report.unitCount == 1 && report.units[0].id == 1 && report.units[0].slotCount == 0 && report.unitsDropped == 0,
+          "a second unit list replaces the first: no tray of unit 0 turns up under unit 1");
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\"},{\"id\":\"1\"}],\"ams\":[]}")) && report.unitCount == 0 &&
+          parse(printMsg("\"ams\":{\"ams\":[{\"tray\":[{\"id\":\"0\"}]}],\"ams\":[{\"id\":\"1\"}]}")) && report.unitCount == 1 &&
+          report.units[0].id == 1 && report.unitsDropped == 1,
+          "also an empty one; a unit without id in the first list is still counted as dropped");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\"},{\"id\":\"1\"}],\"tray\":[{\"id\":\"5\",\"remain\":3}]},"
+                       "{\"id\":\"1\",\"tray\":[{\"id\":\"0\"}]}")) &&
+          report.unitCount == 2 && report.units[0].slotCount == 1 && slot(0, 0).index == 5 && !slot(0, 0).loaded &&
+          slot(0, 0).type[0] == '\0' && slot(0, 0).remain == 3 && report.units[1].slotCount == 1 && report.slotsDropped == 0,
+          "a second tray list in a unit replaces the first");
+    CHECK(parse(amsMsg("{\"tray\":[{\"id\":\"0\"},{\"id\":\"1\"}],\"tray\":[],\"id\":\"0\"}")) && report.unitCount == 1 &&
+          report.units[0].slotCount == 0 &&
+          parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"0\"}]},{\"id\":\"1\",\"tray\":[{\"id\":\"1\"}]}")) &&
+          report.units[0].slotCount == 1 && report.units[1].slotCount == 1,
+          "also an empty one, and the tray list of the next unit leaves the unit before it alone");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"0\"}]},{\"tray\":[{\"id\":\"1\"},{\"id\":\"2\"}],\"id\":\"1\"}")) &&
+          report.unitCount == 2 && report.units[0].slotCount == 1 && report.units[1].slotCount == 2,
+          "also when the next unit names its trays before its id");
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\"}],\"zz\":[1],\"zone_info\":[{\"zone_slots\":[0]}]}],\"zz\":[1]},"
+                         "\"zz\":{\"ams\":[2]},\"device\":{\"ams\":[3]}")) &&
+          report.unitCount == 1 && report.units[0].id == 0 && report.units[0].slotCount == 1,
+          "other arrays around the units and trays replace nothing");
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\"}]}],\"zz\":[{\"tray\":[]}]},\"zz\":{\"ams\":[{\"tray\":[]}]}")) &&
+          report.unitCount == 1 && report.units[0].slotCount == 1 &&
+          parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\"}]}]},\"zz\":{\"ams\":[{\"tray\":[]}]}")) &&
+          report.unitCount == 1 && report.units[0].slotCount == 1,
+          "a tray list that belongs to no unit empties no unit");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\",\"tray_color\":\"112233FF\"}],\"tray\":[{\"id\":\"5\",\"remain\":3}]}")) &&
+          report.unitCount == 1 && report.units[0].id == 0 && report.units[0].slotCount == 1 && slot(0, 0).index == 5 &&
+          !slot(0, 0).hasType && !slot(0, 0).loaded && slot(0, 0).type[0] == '\0' && !slot(0, 0).hasColor && slot(0, 0).remain == 3 &&
+          report.slotsDropped == 0,
+          "a second tray list of one slot starts a new slot, not the one the first list ended on");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"0\"},{\"state\":1}],\"tray\":[{\"id\":\"5\"}]}")) &&
+          report.units[0].slotCount == 1 && slot(0, 0).index == 5 && report.slotsDropped == 1,
+          "a slot without id at the end of the first list is dropped once, there");
+    std::string nine;
+    for (int s = 0; s < 12; s++) nine += std::string(s ? "," : "") + "{\"id\":\"" + std::to_string(s) + "\"}";
+    std::string seven = "{\"id\":\"9\",\"tray\":[{\"id\":\"0\"}]}";
+    for (int u = 0; u < 7; u++) seven += ",{\"id\":\"" + std::to_string(u) + "\",\"tray\":[" + nine + "],\"tray\":[{\"id\":\"3\"}]}";
+    CHECK(parse(amsMsg(seven)) && report.unitCount == BambuReport::MAX_UNITS && report.units[0].id == 9 &&
+          report.units[0].slotCount == 1 && slot(0, 0).index == 0 && report.units[5].id == 4 && report.units[5].slotCount == 1 &&
+          slot(5, 0).index == 3 && report.unitsDropped == 2,
+          "a repeated tray list in a unit past the capacity does not empty the last unit that was kept");
+    CHECK(sameInChunks(printMsg("\"ams_mapping\":[0,1],\"ams_mapping\":[2],\"ams_mapping2\":[" + pair(1, 1) + "],\"ams_mapping2\":[]")) &&
+          sameInChunks(amsMsg(seven)),
+          "the same in any chunking");
+}
+
 static void testProjectFields() {
     CHECK(parse(printMsg("\"result\":\"SUCCESS\"")) && report.hasResult && strcmp(report.result, "SUCCESS") == 0, "result");
     CHECK(parse(printMsg("\"result\":\"SUCCESS_BUT_MUCH_LONGER\"")) && report.hasResult && strcmp(report.result, "SUCCESS_BUT_MUC") == 0,
@@ -677,6 +887,9 @@ static void testProjectFields() {
           report.project.param == path,
           "one byte more: a cut path is no path, the report is not usable");
     CHECK(parse(printMsg("\"param\":7")) && !report.project.hasParam && report.fieldsRejected == 1, "a param that is not a string is rejected");
+    CHECK(parse("{\"print\":{\"command\":\"project_file\",\"result\":\"SUCCESS\",\"param\":\"Metadata/\\uD83D\\uDE00.gcode\"}}") &&
+          strcmp(report.project.param, "Metadata/\xF0\x9F\x98\x80.gcode") == 0 && !report.paramTruncated && report.usable(),
+          "a path with an escaped surrogate pair is the same path as with the character written out");
 
     CHECK(parse(printMsg("\"md5\":\"0123456789abcdefABCDEF0123456789\"")) && report.project.hasMd5 &&
           strcmp(report.project.md5, "0123456789abcdefABCDEF0123456789") == 0,
@@ -754,6 +967,8 @@ static void testReuse() {
 int main() {
     printf("=== Bambu report parser tests ===\n");
     for (const StatusExpectation& e : STATUS) testStatusFixture(e);
+    for (const SpoolExpectation& e : SPOOL) testSpoolFixture(e);
+    testTrayExistBits();
     testProjectFile();
     testFilamentSetting();
     testTruncatedAndCorrupted();
@@ -762,6 +977,8 @@ int main() {
     testIntegers();
     testSource();
     testUnitsAndSlots();
+    testSlotFlags();
+    testRepeatedLists();
     testDroppedUnitsAndSlots();
     testFilamentMap();
     testProjectFields();

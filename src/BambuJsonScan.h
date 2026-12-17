@@ -20,9 +20,11 @@
 //
 // Values:
 //   strings   unescaped into the caller's buffer and NUL-terminated. \uXXXX
-//             becomes UTF-8; \u0000 and the surrogate halves \uD800-\uDFFF
-//             become '?', so the text never holds a NUL before its end. Bytes
-//             above 0x7F pass through unchecked.
+//             becomes UTF-8, and a surrogate pair (\uD83D\uDE00) becomes the
+//             one four-byte character it stands for. \u0000 and a surrogate
+//             half without its other half become '?', so the text never
+//             holds a NUL before its end. Bytes above 0x7F pass through
+//             unchecked.
 //   numbers   checked against the JSON grammar and handed over as text.
 // A value longer than the buffer is cut at the last whole character that fits
 // and flagged truncated; a truncated value is never a complete one.
@@ -39,8 +41,14 @@
 // read outside its buffers. Values seen before the failure have already been
 // handed over, so act on a document only once finish() has returned true.
 //
-// Pure logic: no heap, no Arduino. The callback must not call feed(), finish()
-// or reset().
+// A second, optional callback tells when an object or an array opens. It is
+// called with the new container already counted in depth(), so the levels
+// below the last say where it sits; a caller that collects a list uses it to
+// start the list afresh when a document names the same key twice. It is not
+// called for a container that is skipped.
+//
+// Pure logic: no heap, no Arduino. The callbacks must not call feed(),
+// finish() or reset().
 
 enum class BambuJsonType : uint8_t { String, Number, True, False, Null };
 
@@ -66,6 +74,7 @@ enum class BambuJsonError : uint8_t {
 class BambuJsonScan {
 public:
     using ValueFn = void (*)(void* context, const BambuJsonScan& scan, const BambuJsonValue& value);
+    using OpenFn = void (*)(void* context, const BambuJsonScan& scan);
 
     static constexpr size_t MAX_DEPTH = 16;
     static constexpr size_t KEY_MAX = 32;
@@ -78,6 +87,9 @@ public:
                   ValueFn onValue, void* context)
         : keys_(keys), keyCount_(keyCount), buffer_(buffer), capacity_(buffer ? capacity : 0),
           onValue_(onValue), context_(context) {}
+
+    // Called with the same context as the value callback.
+    void setOpenFn(OpenFn onOpen) { onOpen_ = onOpen; }
 
     // Starts a new document.
     void reset() {
@@ -157,6 +169,7 @@ private:
     size_t capacity_;
     ValueFn onValue_;
     void* context_;
+    OpenFn onOpen_ = nullptr;
 
     State state_ = State::Value;
     BambuJsonError error_ = BambuJsonError::None;
@@ -181,6 +194,7 @@ private:
     BambuJsonType literalType_ = BambuJsonType::Null;
     uint16_t hex_ = 0;
     uint8_t hexCount_ = 0;
+    uint16_t high_ = 0;  // a high surrogate waiting for its low half, 0 when none
 
     static bool isSpace(uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
     static bool isDigit(uint8_t c) { return c >= '0' && c <= '9'; }
@@ -279,6 +293,7 @@ private:
         path_[depth_] = array ? 0 : NO_KEY;
         depth_++;
         state_ = array ? State::ValueOrEnd : State::KeyOrEnd;
+        if (onOpen_) onOpen_(context_, *this);
     }
 
     // Every caller is inside a container, so depth_ is at least 1 here.
@@ -295,6 +310,7 @@ private:
 
     void beginText(bool key) {
         inKey_ = key;
+        high_ = 0;
         if (key) {
             keyLen_ = 0;
             keyLong_ = false;
@@ -335,15 +351,28 @@ private:
         put(&byte, 1);
     }
 
+    // Only a \u escape can bring the low half, so anything else that comes
+    // next leaves a waiting high surrogate without one.
+    void dropHigh() {
+        if (high_ == 0) return;
+        high_ = 0;
+        put('?');
+    }
+
     void stringByte(uint8_t c) {
+        if (c == '\\') {
+            state_ = State::Escape;
+            return;
+        }
+        dropHigh();
         if (c == '"') endString();
-        else if (c == '\\') state_ = State::Escape;
         else if (c < 0x20) fail(BambuJsonError::ControlChar);
         else put(c);
     }
 
     void escapeByte(uint8_t c) {
         state_ = State::String;
+        if (c != 'u') dropHigh();
         switch (c) {
             case '"':
             case '\\':
@@ -375,7 +404,17 @@ private:
     }
 
     void putCodePoint(uint16_t cp) {
-        if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        const uint16_t high = high_;
+        high_ = 0;
+        const bool low = cp >= 0xDC00 && cp <= 0xDFFF;
+        if (high != 0 && low) {
+            putPair(high, cp);
+            return;
+        }
+        if (high != 0) put('?');
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            high_ = cp;
+        } else if (cp == 0 || low) {
             put('?');
         } else if (cp < 0x80) {
             put(static_cast<uint8_t>(cp));
@@ -388,6 +427,13 @@ private:
                                    static_cast<char>(0x80 | (cp & 0x3F))};
             put(bytes, 3);
         }
+    }
+
+    void putPair(uint16_t high, uint16_t low) {
+        const uint32_t cp = 0x10000u + ((uint32_t{high} - 0xD800u) << 10) + (uint32_t{low} - 0xDC00u);
+        const char bytes[4] = {static_cast<char>(0xF0 | (cp >> 18)), static_cast<char>(0x80 | ((cp >> 12) & 0x3F)),
+                               static_cast<char>(0x80 | ((cp >> 6) & 0x3F)), static_cast<char>(0x80 | (cp & 0x3F))};
+        put(bytes, 4);
     }
 
     void endString() {

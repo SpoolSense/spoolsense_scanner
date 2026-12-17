@@ -16,13 +16,30 @@
 //   command, gcode_state, layer_num, total_layer_num, mc_percent, subtask_name
 //   device.extruder.info[0].snow       what feeds the extruder now
 //   ams.ams[].id and .tray[]           the AMS units and their slots
+//   ams.tray_exist_bits                which slots have a spool in them
 //   result, url, param, md5, plate_idx, use_ams, ams_mapping, ams_mapping2
 //                                      the project_file message that starts a print
 //
 // A P3C sends its whole status every second; a P1 or an A1 sends only what
 // changed. So every field has a flag saying whether this message carried it,
-// and only the units and slots that appeared are listed. A slot object without
-// a tray_type, or with an empty one, is an empty slot.
+// and only the units and slots that appeared are listed.
+//
+// A slot has two states that do not move together. tray_exist_bits says a
+// spool is in the slot: a hex string with one bit per slot, numbered like the
+// flat indexes BambuTray::fromFlatIndex() decodes. tray_type says the slot is
+// described. Seen on a P3C: the bit rises the moment a spool goes in, and the
+// type follows about 25 seconds later, once the AMS has read the spool; a
+// slot can also keep its bit with an empty type for good.
+//
+// A slot object lists what the message said about the slot and no more: an
+// older printer may send a slot with only the field that changed. So each
+// slot field has its flag too, and a slot without a tray_type is merely not
+// described by this message. Whether it is empty is for the reader to decide,
+// from the bit or from the slot being bare().
+//
+// A key that comes twice in one object is read like any JSON reader would:
+// the last one counts. That holds for the lists as well: a second ams_mapping,
+// ams_mapping2, unit list or tray list replaces the first one whole.
 //
 // The printer is not consistent about types: plate_idx is "1" in one message
 // and 1 in another, unit and slot ids are strings of digits. Whole numbers are
@@ -49,9 +66,11 @@ struct BambuReportSlot {
     static constexpr size_t INFO_IDX_MAX = 12;
 
     uint8_t index;  // 0-based within the unit
-    bool loaded;    // holds filament: tray_type is there and not empty
+    bool hasType;   // tray_type was there, empty or not
+    bool loaded;    // described: tray_type is there and not empty
     bool typeTruncated;
     bool hasColor;
+    bool hasInfoIdx;
     bool hasState;
     bool hasRemain;
     uint32_t color;  // 0xRRGGBBAA
@@ -59,6 +78,10 @@ struct BambuReportSlot {
     int32_t remain;  // percent left; the printer sends -1 when it cannot tell
     char type[TYPE_MAX];
     char infoIdx[INFO_IDX_MAX];
+
+    // Nothing but an id and perhaps a state: how a P3C shows a slot it has
+    // nothing to say about, an empty one above all.
+    bool bare() const { return !hasType && !hasColor && !hasInfoIdx && !hasRemain; }
 };
 
 struct BambuReportUnit {
@@ -95,6 +118,7 @@ struct BambuReport {
     static constexpr size_t MAX_UNITS = 6;
     static constexpr size_t SUBTASK_NAME_MAX = 96;
     static constexpr size_t RESULT_MAX = 16;
+    static constexpr int TRAY_BITS = 64;
 
     bool scanned;  // the message was one whole JSON document
     BambuJsonError scanError;
@@ -110,6 +134,7 @@ struct BambuReport {
     bool hasSubtaskName;
     bool subtaskNameTruncated;
     bool hasResult;
+    bool hasTrayExistBits;
 
     BambuCommand command;
     BambuGcodeState gcodeState;
@@ -117,6 +142,7 @@ struct BambuReport {
     int32_t totalLayers;
     int32_t percent;
     uint32_t sourceId;  // decode with BambuTray::fromSourceId()
+    uint64_t trayExistBits;  // bit n: a spool is in the slot with flat index n
     char subtaskName[SUBTASK_NAME_MAX];
     char result[RESULT_MAX];
 
@@ -130,13 +156,22 @@ struct BambuReport {
     uint32_t fieldsRejected;
 
     bool usable() const { return scanned && !urlTruncated && !paramTruncated; }
+
+    // False as well when this message did not carry tray_exist_bits: the
+    // bits are all zero then.
+    bool spoolPresent(int flatIndex) const {
+        if (flatIndex < 0 || flatIndex >= TRAY_BITS) return false;
+        return ((trayExistBits >> flatIndex) & 1u) != 0;
+    }
 };
 
 static_assert(std::is_trivial<BambuReport>::value, "BambuReport is cleared with memset");
 
 class BambuReportParser {
 public:
-    BambuReportParser() : scan_(KEYS, KEY_COUNT, value_, sizeof(value_), &BambuReportParser::onValue, this) {}
+    BambuReportParser() : scan_(KEYS, KEY_COUNT, value_, sizeof(value_), &BambuReportParser::onValue, this) {
+        scan_.setOpenFn(&BambuReportParser::onOpen);
+    }
 
     // The scanner keeps a pointer to this object.
     BambuReportParser(const BambuReportParser&) = delete;
@@ -150,9 +185,6 @@ public:
         scan_.reset();
         unitIndex_ = slotIndex_ = BambuJsonScan::NO_INDEX;
         flatSeen_ = pairSeen_ = 0;
-        memset(flatSlots_, 0, sizeof(flatSlots_));
-        memset(pairAms_, -1, sizeof(pairAms_));
-        memset(pairSlot_, -1, sizeof(pairSlot_));
     }
 
     void feed(const char* data, size_t len) {
@@ -185,7 +217,7 @@ private:
         K_SUBTASK_NAME, K_DEVICE, K_EXTRUDER, K_INFO, K_SNOW, K_AMS, K_TRAY, K_ID,
         K_TRAY_TYPE, K_TRAY_COLOR, K_TRAY_INFO_IDX, K_STATE, K_REMAIN, K_RESULT, K_URL,
         K_PARAM, K_MD5, K_PLATE_IDX, K_USE_AMS, K_AMS_MAPPING, K_AMS_MAPPING2, K_AMS_ID,
-        K_SLOT_ID, KEY_COUNT
+        K_SLOT_ID, K_TRAY_EXIST_BITS, KEY_COUNT
     };
 
     // Same order as Key.
@@ -194,7 +226,7 @@ private:
         "subtask_name", "device", "extruder", "info", "snow", "ams", "tray", "id",
         "tray_type", "tray_color", "tray_info_idx", "state", "remain", "result", "url",
         "param", "md5", "plate_idx", "use_ams", "ams_mapping", "ams_mapping2", "ams_id",
-        "slot_id",
+        "slot_id", "tray_exist_bits",
     };
     static_assert(sizeof(KEYS) / sizeof(KEYS[0]) == KEY_COUNT, "KEYS and Key must match");
 
@@ -217,6 +249,39 @@ private:
     BambuSlot flatSlots_[BambuProject::MAX_FILAMENTS] = {};
     int16_t pairAms_[BambuProject::MAX_FILAMENTS] = {};
     int16_t pairSlot_[BambuProject::MAX_FILAMENTS] = {};
+
+    static void onOpen(void* context, const BambuJsonScan& scan) {
+        static_cast<BambuReportParser*>(context)->opened(scan);
+    }
+
+    // Each list starts afresh where its array opens, so a key that comes
+    // twice leaves the last list and nothing of the one before.
+    void opened(const BambuJsonScan& scan) {
+        const size_t depth = scan.depth();
+        if (scan.key(0) != K_PRINT || !scan.isArray(depth - 1)) return;
+        const uint16_t field = scan.key(1);
+        if (depth == 3 && field == K_AMS_MAPPING) {
+            flatSeen_ = 0;
+            memset(flatSlots_, 0, sizeof(flatSlots_));
+        } else if (depth == 3 && field == K_AMS_MAPPING2) {
+            pairSeen_ = 0;
+            memset(pairAms_, -1, sizeof(pairAms_));
+            memset(pairSlot_, -1, sizeof(pairSlot_));
+        } else if (depth == 4 && field == K_AMS && scan.key(2) == K_AMS) {
+            closeUnit();
+            unitIndex_ = BambuJsonScan::NO_INDEX;
+            report_->unitCount = 0;
+        } else if (depth == 6 && field == K_AMS && scan.key(2) == K_AMS && scan.key(4) == K_TRAY) {
+            trayListOpened(scan.index(3));
+        }
+    }
+
+    // Only the unit being filled can have had a tray list before this one.
+    void trayListOpened(uint16_t unitIndex) {
+        if (unitIndex != unitIndex_ || !unitKept_) return;
+        closeSlot();
+        report_->units[report_->unitCount - 1].slotCount = 0;
+    }
 
     static void onValue(void* context, const BambuJsonScan& scan, const BambuJsonValue& value) {
         static_cast<BambuReportParser*>(context)->handle(scan, value);
@@ -363,9 +428,17 @@ private:
         if (report_->hasSourceId) report_->sourceId = static_cast<uint32_t>(id);
     }
 
+    // print.ams.tray_exist_bits: up to 16 hex digits.
+    void existBits(const BambuJsonValue& v) {
+        BambuReport& r = *report_;
+        r.hasTrayExistBits = (v.length > 0 && v.length <= 16 && parseHex(v, v.length)) || reject();
+        r.trayExistBits = r.hasTrayExistBits ? hexNumber(v.text, v.length) : 0;
+    }
+
     // print.ams.ams[u].id and print.ams.ams[u].tray[s].<field>
     void amsValue(const BambuJsonScan& scan, const BambuJsonValue& v) {
         const size_t depth = scan.depth();
+        if (depth == 3 && scan.key(2) == K_TRAY_EXIST_BITS) existBits(v);
         const uint16_t unitIndex = scan.index(3);
         if (scan.key(2) != K_AMS || unitIndex == BambuJsonScan::NO_INDEX) return;
         if (depth == 5 && scan.key(4) == K_ID) unitId(unitIndex, v);
@@ -418,26 +491,26 @@ private:
                 slot->index = static_cast<uint8_t>(id);
                 break;
             case K_TRAY_TYPE:
-                slot->loaded = takeText(v, slot->type, sizeof(slot->type), &slot->typeTruncated) &&
-                               slot->type[0] != '\0';
+                slot->hasType = takeText(v, slot->type, sizeof(slot->type), &slot->typeTruncated);
+                slot->loaded = slot->hasType && slot->type[0] != '\0';
                 break;
             case K_TRAY_COLOR:
                 slot->hasColor = parseHex(v, 8) || reject();
-                if (slot->hasColor) slot->color = colorFrom(v.text);
+                if (slot->hasColor) slot->color = static_cast<uint32_t>(hexNumber(v.text, 8));
                 break;
-            case K_TRAY_INFO_IDX: takeText(v, slot->infoIdx, sizeof(slot->infoIdx)); break;
+            case K_TRAY_INFO_IDX: slot->hasInfoIdx = takeText(v, slot->infoIdx, sizeof(slot->infoIdx)); break;
             case K_STATE:         slot->hasState = takeInt(v, &slot->state); break;
             case K_REMAIN:        slot->hasRemain = takeInt(v, &slot->remain); break;
             default: break;
         }
     }
 
-    static uint32_t colorFrom(const char* hex) {
-        uint32_t color = 0;
-        for (size_t i = 0; i < 8; i++) {
-            color = (color << 4) | static_cast<uint32_t>(BambuJsonScan::hexValue(hex[i]));
+    static uint64_t hexNumber(const char* hex, size_t digits) {
+        uint64_t n = 0;
+        for (size_t i = 0; i < digits; i++) {
+            n = (n << 4) | static_cast<uint64_t>(BambuJsonScan::hexValue(hex[i]));
         }
-        return color;
+        return n;
     }
 
     // A slot without an id, or with the id of an earlier slot of its unit,

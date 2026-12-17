@@ -13,8 +13,10 @@
 //
 // Events, in the order one report can raise them:
 //   JobStarted           a project_file message with result SUCCESS
-//   TrayChanged          a slot went from empty to holding filament or back,
-//                        or its type or colour changed
+//   SpoolInserted        a spool went into a slot
+//   SpoolRemoved         a spool came out of a slot
+//   TrayChanged          what a slot is described as changed: it got a type,
+//                        lost it, or its type or colour changed
 //   ActiveSourceChanged  something else feeds the extruder now
 //   LayerChanged         the print moved to another layer
 //   JobFinished          the job ran and the printer reached FINISH
@@ -38,19 +40,47 @@
 // A print that was already under way when the monitor started has no job: it
 // raises no job or layer events and runningWithoutJob() says so.
 //
+// A tray is `present` when a spool is in the slot and `loaded` when the slot
+// is described, and the two do not move together. On a P3C a spool put back
+// raises SpoolInserted at once and TrayChanged about 25 seconds later, when
+// the AMS has read it; pulling it out raises SpoolRemoved and TrayChanged in
+// the same report. A slot can stay present and never be described. All
+// events of one tray come together, presence first, and carry the tray as it
+// is after the report.
+//
+// Presence comes from the report's tray_exist_bits. A tray keeps to the bits
+// from the first report that has them: a later report without them says
+// nothing about presence, and the first bits a tray gets only correct it, with
+// no event. Until then, and for good on a unit BambuTray does not know or a
+// printer that never sends the bits, present follows loaded.
+//
 // The first report that shows a slot or a source only records it; events are
 // for changes. A field missing from a report keeps its last value, since
-// older printers send only what changed. A slot that is listed without a
-// tray_type is empty.
+// older printers send only what changed, and a field the report rejected
+// counts as missing. That holds inside a slot as well: a slot listed with
+// only its remaining filament keeps its type and colour. A slot loses its
+// description when the report gives it an empty tray_type, when the report's
+// bit says the slot is empty and no type came with it, or, for a tray that
+// never had a bit, when the slot is listed bare.
+//
+// What an event points to is borrowed. `job` and `tray` point into the
+// monitor, which changes them as soon as the callback returns: a JobStopped
+// for a job that is being replaced still shows the old job, and the JobStarted
+// right after it shows the new one through the same pointer. Take what is
+// needed inside the callback; a copy of the event is not a copy of the job or
+// the tray.
 //
 // Pure logic: no heap, no Arduino. The callback runs inside update() and must
 // not call back into the monitor's update() or reset().
 
 struct BambuTrayState {
     BambuSlot slot;
-    bool loaded;
+    bool present;       // a spool is in the slot
+    bool presentByBit;  // present comes from tray_exist_bits, not from the type
+    bool loaded;        // the slot is described: its type is known
     bool hasColor;
-    uint32_t color;  // 0xRRGGBBAA
+    int8_t flatIndex;   // the slot's bit in tray_exist_bits, -1 when BambuTray does not know the unit
+    uint32_t color;     // 0xRRGGBBAA
     char type[BambuReportSlot::TYPE_MAX];
 };
 
@@ -60,7 +90,8 @@ struct BambuJob {
 };
 
 enum class BambuPrintEventType : uint8_t {
-    JobStarted, LayerChanged, JobFinished, JobStopped, TrayChanged, ActiveSourceChanged
+    JobStarted, LayerChanged, JobFinished, JobStopped, TrayChanged, ActiveSourceChanged,
+    SpoolInserted, SpoolRemoved
 };
 
 struct BambuPrintEvent {
@@ -68,12 +99,13 @@ struct BambuPrintEvent {
     // LayerChanged: the layer being printed now, counted from 1.
     // JobStopped: the last layer seen printing, 0 when there was none.
     int32_t layer;
-    // TrayChanged: the tray. ActiveSourceChanged: the new source, not valid
-    // when nothing is loaded or BambuTray does not know the unit.
+    // Tray and spool events: the tray. ActiveSourceChanged: the new source,
+    // not valid when nothing is loaded or BambuTray does not know the unit.
     BambuSlot slot;
     uint32_t sourceId;           // ActiveSourceChanged: the printer's own number
-    const BambuJob* job;         // job and layer events: unchanged until the next JobStarted
-    const BambuTrayState* tray;  // TrayChanged: the tray as it is now
+    // Borrowed, good only until the callback returns.
+    const BambuJob* job;         // job and layer events: the job the event is about
+    const BambuTrayState* tray;  // tray and spool events: the tray as it is now
 };
 
 class BambuPrintMonitor {
@@ -103,7 +135,8 @@ public:
     // False when the report is not usable and was ignored.
     bool update(const BambuReport& report) {
         if (!report.usable()) return false;
-        if (report.command == BambuCommand::ProjectFile && isSuccess(report.result)) startJob(report);
+        const bool projectFile = report.hasCommand && report.command == BambuCommand::ProjectFile;
+        if (projectFile && report.hasResult && isSuccess(report.result)) startJob(report);
         updateTrays(report);
         updateSource(report);
         if (report.hasTotalLayers) totalLayers_ = report.totalLayers;
@@ -200,22 +233,46 @@ private:
     }
 
     // A job that is still open when the next one starts is closed first, so
-    // whoever follows the events never holds two jobs.
+    // whoever follows the events never holds two jobs. Its JobStopped has to
+    // go out before job_ is written: the event shows the job through job_.
     void startJob(const BambuReport& report) {
         if (phase_ != Phase::None) emit(BambuPrintEventType::JobStopped, jobLayer_);
         job_.project = report.project;
-        memcpy(job_.subtaskName, report.subtaskName, sizeof(job_.subtaskName));
+        memset(job_.subtaskName, 0, sizeof(job_.subtaskName));
+        if (report.hasSubtaskName) memcpy(job_.subtaskName, report.subtaskName, sizeof(job_.subtaskName));
         hasJob_ = true;
         phase_ = Phase::Pending;
         jobLayer_ = 0;
         emit(BambuPrintEventType::JobStarted);
     }
 
+    // The bits cover every slot, also those this report does not list, so
+    // every known tray gets a second look. It changes nothing for a tray that
+    // was listed, nor when the report has no bits.
     void updateTrays(const BambuReport& report) {
         for (size_t u = 0; u < report.unitCount; u++) {
             const BambuReportUnit& unit = report.units[u];
-            for (size_t s = 0; s < unit.slotCount; s++) updateTray(unit.id, unit.slots[s]);
+            for (size_t s = 0; s < unit.slotCount; s++) updateTray(report, unit.id, unit.slots[s]);
         }
+        for (size_t i = 0; i < trayCount_; i++) updatePresence(report, &trays_[i], true);
+    }
+
+    // The number BambuTray::fromFlatIndex() turns back into this slot.
+    static int8_t flatIndexOf(uint8_t ams, uint8_t slot) {
+        for (int flat = 0; flat < BambuReport::TRAY_BITS; flat++) {
+            if (BambuTray::same(BambuTray::fromFlatIndex(flat), {ams, slot, true})) return static_cast<int8_t>(flat);
+        }
+        return -1;
+    }
+
+    void updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce) {
+        const bool byBit = hasBit(report, *tray);
+        if (!byBit && tray->presentByBit) return;
+        const bool present = byBit ? report.spoolPresent(tray->flatIndex) : tray->loaded;
+        const bool news = announce && present != tray->present && byBit == tray->presentByBit;
+        tray->present = present;
+        tray->presentByBit = byBit;
+        if (news) emit(present ? BambuPrintEventType::SpoolInserted : BambuPrintEventType::SpoolRemoved, 0, tray);
     }
 
     // trayCount_ when the tray is not known.
@@ -225,7 +282,7 @@ private:
         return i;
     }
 
-    void updateTray(uint8_t unitId, const BambuReportSlot& seen) {
+    void updateTray(const BambuReport& report, uint8_t unitId, const BambuReportSlot& seen) {
         const size_t at = trayIndex(unitId, seen.index);
         const bool known = at < trayCount_;
         if (!known && trayCount_ >= MAX_TRAYS) {
@@ -236,25 +293,49 @@ private:
         if (!known) {
             memset(tray, 0, sizeof(*tray));
             tray->slot = {unitId, seen.index, true};
+            tray->flatIndex = flatIndexOf(unitId, seen.index);
             trayCount_++;
         }
-        const bool changed = known && differs(*tray, seen);
-        tray->loaded = seen.loaded;
-        memcpy(tray->type, seen.type, sizeof(tray->type));
+        const BambuTrayState before = *tray;
+        describe(report, tray, seen);
+        updatePresence(report, tray, known);
+        if (known && differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
+    }
+
+    // Only what the slot object says is taken over.
+    void describe(const BambuReport& report, BambuTrayState* tray, const BambuReportSlot& seen) {
         if (seen.hasColor) {
             tray->hasColor = true;
             tray->color = seen.color;
         }
-        if (changed) emit(BambuPrintEventType::TrayChanged, 0, tray);
+        if (seen.hasType) {
+            tray->loaded = seen.loaded;
+            memcpy(tray->type, seen.type, sizeof(tray->type));
+        } else if (emptied(report, *tray, seen)) {
+            tray->loaded = false;
+            memset(tray->type, 0, sizeof(tray->type));
+        }
     }
 
-    // The colour of an empty slot means nothing, and a report without a colour
-    // leaves the known one standing. A colour not yet known is stored as 0.
-    static bool differs(const BambuTrayState& tray, const BambuReportSlot& seen) {
-        if (tray.loaded != seen.loaded) return true;
-        if (!seen.loaded) return false;
-        if (strcmp(tray.type, seen.type) != 0) return true;
-        return seen.hasColor && tray.color != seen.color;
+    // A slot listed without a tray_type: is that because it is empty? The bit
+    // says so when this report has one. A tray that goes by its bit is not
+    // judged without it. Otherwise a slot with nothing but an id and a state
+    // is how a printer shows an empty slot, and a slot with any other field
+    // is a partial update.
+    static bool emptied(const BambuReport& report, const BambuTrayState& tray, const BambuReportSlot& seen) {
+        if (hasBit(report, tray)) return !report.spoolPresent(tray.flatIndex);
+        return !tray.presentByBit && seen.bare();
+    }
+
+    static bool hasBit(const BambuReport& report, const BambuTrayState& tray) {
+        return report.hasTrayExistBits && tray.flatIndex >= 0;
+    }
+
+    // The colour of an undescribed slot means nothing. A colour not yet known
+    // is stored as 0.
+    static bool differs(const BambuTrayState& before, const BambuTrayState& now) {
+        if (before.loaded != now.loaded) return true;
+        return now.loaded && (strcmp(before.type, now.type) != 0 || before.color != now.color);
     }
 
     void updateSource(const BambuReport& report) {
@@ -266,7 +347,7 @@ private:
     }
 
     void updateState(const BambuReport& report) {
-        if (report.gcodeState == BambuGcodeState::Unknown) return;
+        if (!report.hasGcodeState || report.gcodeState == BambuGcodeState::Unknown) return;
         state_ = report.gcodeState;
         const bool busy = isBusy(state_);
         if (phase_ == Phase::Pending && busy) phase_ = Phase::Active;
