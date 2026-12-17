@@ -6,6 +6,7 @@
 #include <esp_heap_caps.h>
 #include <new>
 
+#include "BambuDownloadRules.h"
 #include "BambuZip.h"
 
 struct BambuJobFetch::Unzip {
@@ -54,7 +55,11 @@ bool BambuJobFetch::run(const char* url, const char* entryName) {
     written_ = 0;
 
     bool ok = false;
-    if (!reader_.open(url)) {
+    if (!BambuDownloadRules::fileUrlUsable(url)) {
+        // The server's certificate is not checked yet, so a link from a
+        // forged report must at least not point at an address directly.
+        fail("the print file link is not an https address on a named host");
+    } else if (!reader_.open(url)) {
         fail("%s", reader_.lastError());
     } else {
         ok = fetchAndCount(entryName);
@@ -122,6 +127,12 @@ bool BambuJobFetch::fetchAndCount(const char* entryName) {
     if (written_ != entry.uncompressedSize || unzip_->inflate.bytesIn() != entry.compressedSize ||
         crc_.value() != entry.crc32) {
         fail("unpacked gcode does not match the zip's size or CRC");
+        return false;
+    }
+    // An empty entry passes every check above and gives a table with no rows,
+    // which would settle the print as having used nothing.
+    if (written_ == 0) {
+        fail("the print file's gcode is empty");
         return false;
     }
     if (!counter_->finish()) {

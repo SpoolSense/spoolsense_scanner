@@ -48,6 +48,16 @@ int main() {
     in = {}; in.enabled = true; in.connects = 3; in.failures = 1; in.mqttState = -3; in.messages = 500;
     CHECK(is(in, Level::Waiting, "dropped"), "a lost connection that worked before is retrying, not a setup problem");
 
+    in = {}; in.enabled = true; in.linkStartFailed = true;
+    CHECK(is(in, Level::Problem, "printer link is not running (out of memory)"),
+          "a link that could not start says so instead of connecting for ever");
+    in.linkStartFailed = false; in.trackingStartFailed = true; in.connected = true; in.connects = 1;
+    in.messages = 10;
+    CHECK(is(in, Level::Problem, "Print tracking is not running (out of memory)"),
+          "a connected link whose print tracking did not start is a problem, not good");
+    in.enabled = false;
+    CHECK(is(in, Level::Off, "is off"), "a start failure of a link that is off reads as off");
+
     CHECK(strcmp(BambuLinkStatus::levelName(Level::Good), "good") == 0 &&
           strcmp(BambuLinkStatus::levelName(Level::Waiting), "waiting") == 0 &&
           strcmp(BambuLinkStatus::levelName(Level::Problem), "problem") == 0 &&

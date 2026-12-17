@@ -30,6 +30,7 @@ void* tlsCalloc(size_t count, size_t size) {
 }  // namespace
 
 bool BambuLink::begin(const char* host, const char* serial, const char* accessCode) {
+    startFailed_ = true;  // until every step below has worked
     if (!host || !serial || !accessCode) return false;
     const size_t hostLen = strlen(host);
     const size_t serialLen = strlen(serial);
@@ -63,6 +64,7 @@ bool BambuLink::begin(const char* host, const char* serial, const char* accessCo
                                            static_cast<unsigned>(MQTT_BUFFER));
         return false;
     }
+    startFailed_ = false;
     return true;
 }
 
@@ -82,6 +84,7 @@ bool BambuLink::startTask() {
     if (!taskCreationSucceeded(rc, &task_)) {
         LogBuffer::getInstance().logPrintf("BambuLink: task start failed (rc=%ld)\n", static_cast<long>(rc));
         task_ = nullptr;
+        startFailed_ = true;
         return false;
     }
     return true;
@@ -151,6 +154,14 @@ bool BambuLink::connectOnce() {
     return true;
 }
 
+bool BambuLink::markDisconnected() {
+    portENTER_CRITICAL(&statsMux_);
+    const bool wasConnected = stats_.connected;
+    stats_.connected = false;
+    portEXIT_CRITICAL(&statsMux_);
+    return wasConnected;
+}
+
 void BambuLink::logStatus(const char* when) {
     const Stats s = stats();
     LogBuffer::getInstance().logPrintf(
@@ -177,21 +188,21 @@ void BambuLink::taskLoop() {
                 tls_.stop();
                 LogBuffer::getInstance().logPrintf("BambuLink: closed for the firmware update\n");
             }
+            if (markDisconnected() && stateHandler_) stateHandler_(false, stateContext_);
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
 
         if (!mqtt_.connected()) {
-            portENTER_CRITICAL(&statsMux_);
-            const bool wasConnected = stats_.connected;
-            stats_.connected = false;
-            portEXIT_CRITICAL(&statsMux_);
-            if (wasConnected) {
+            if (markDisconnected()) {
                 LogBuffer::getInstance().logPrintf("BambuLink: connection lost (mqtt_state=%d)\n", mqtt_.state());
                 tls_.stop();
                 if (stateHandler_) stateHandler_(false, stateContext_);
             }
-            if (WiFi.status() == WL_CONNECTED && static_cast<int32_t>(millis() - nextAttemptMs) >= 0) {
+            // Checked again here: a firmware update may have started since
+            // the top of the loop, and a connect takes the heap and the radio.
+            if (WiFi.status() == WL_CONNECTED && static_cast<int32_t>(millis() - nextAttemptMs) >= 0 &&
+                !WebServerManager::getInstance().otaExclusive()) {
                 if (connectOnce()) {
                     if (stateHandler_) stateHandler_(true, stateContext_);
                     backoffMs = BACKOFF_MIN_MS;

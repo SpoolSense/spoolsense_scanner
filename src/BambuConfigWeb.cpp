@@ -197,6 +197,8 @@ void WebServerManager::handleApiGetBambuStatus() {
     const uint32_t now = millis();
     BambuLinkStatus::Input in = {};
     in.enabled = ConfigurationManager::getInstance().isBambuEnabled();
+    in.linkStartFailed = BambuLink::getInstance().startFailed();
+    in.trackingStartFailed = BambuManager::getInstance().startFailed();
     in.connected = stats.connected;
     in.mqttState = stats.mqttState;
     in.connects = stats.connects;
@@ -213,9 +215,13 @@ void WebServerManager::handleApiGetBambuStatus() {
     doc["messages"] = stats.messages;
 
     static const char* const PHASES[] = {"idle", "fetching", "tracking", "no_table", "done"};
-    // About 1 KB: off the web server's stack.
+    // About 1 KB and 2 KB: off the web server's stack. One call, so the grams
+    // and the active tray come from the same moment.
     static BambuManager::Snapshot job;
-    BambuManager::getInstance().snapshot(job);
+    static BambuManager::TrayView views[BambuScreenState::MAX_TRAYS];
+    BambuManager::StagedView stagedSpool;
+    const size_t viewCount =
+        BambuManager::getInstance().status(job, views, BambuScreenState::MAX_TRAYS, &stagedSpool);
     JsonObject print = doc["print"].to<JsonObject>();
     print["phase"] = PHASES[static_cast<uint8_t>(job.phase)];
     print["untracked"] = job.printRunningUntracked;
@@ -232,9 +238,6 @@ void WebServerManager::handleApiGetBambuStatus() {
         tray["grams"] = job.trays[i].grams;
     }
 
-    static BambuManager::TrayView views[BambuScreenState::MAX_TRAYS];
-    BambuManager::StagedView stagedSpool;
-    const size_t viewCount = BambuManager::getInstance().trayViews(views, BambuScreenState::MAX_TRAYS, &stagedSpool);
     if (stagedSpool.staged) {
         JsonObject staged = doc["staged"].to<JsonObject>();
         staged["uid"] = stagedSpool.uid;
@@ -270,8 +273,13 @@ void WebServerManager::handleApiGetBambuStatus() {
         if (seen.colorMismatch) mismatch.add("color");
     }
 
+    // A document cut short by a failed allocation would show missing trays
+    // as the printer's real state.
     String body;
-    serializeJson(doc, body);
+    if (doc.overflowed() || serializeJson(doc, body) != measureJson(doc) || body.length() == 0) {
+        sendError(500, "The printer status did not fit in memory. Try again.");
+        return;
+    }
     _server.send(200, "application/json", body);
 }
 

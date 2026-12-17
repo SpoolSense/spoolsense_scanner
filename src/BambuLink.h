@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include <PubSubClient.h>
+#include <atomic>
 #include <WiFiClientSecure.h>
 
 // BambuLink — read-only connection to a Bambu printer's own MQTT broker on the
@@ -46,6 +47,8 @@ public:
     bool startTask();
 
     Stats stats() const;
+    // begin() or startTask() failed this boot: the link never connects.
+    bool startFailed() const { return startFailed_; }
 
 private:
     static constexpr uint16_t PORT = 8883;
@@ -63,6 +66,8 @@ private:
     static void onMqttMessage(char* topic, uint8_t* payload, unsigned int len);
     void taskLoop();
     bool connectOnce();
+    // Marks the link down; true when it was up, so the caller reports the loss once.
+    bool markDisconnected();
     void logStatus(const char* when);
 
     WiFiClientSecure tls_;
@@ -82,6 +87,7 @@ private:
     StateHandler stateHandler_ = nullptr;
     void* stateContext_ = nullptr;
     Stats stats_ = {};
+    std::atomic<bool> startFailed_{false};
 };
 
 #endif // SPOOLSENSE_BAMBU

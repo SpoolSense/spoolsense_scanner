@@ -277,6 +277,14 @@ class PageTrayCardTests(unittest.TestCase):
             "goneAgain": [answer(trays), {"level": "good", "text": "ok"}],
             "stagedGone": [answer(trays, staged={"uid": "04A1", "type": "PLA", "seconds_left": 9}),
                            answer(trays)],
+            "pollFails": [answer(trays, "tracking", cls.PRINTING,
+                                 staged={"uid": "04A1", "type": "PLA", "seconds_left": 212}),
+                          "network",
+                          answer(trays, "tracking", cls.PRINTING,
+                                 staged={"uid": "04A1", "type": "PLA", "seconds_left": 200})],
+            "serverError": [answer(trays, staged={"uid": "04A1", "type": "PLA", "seconds_left": 30}),
+                            {"status": 500, "body": {"success": False, "error": "did not fit"}},
+                            "network"],
         })["trays"]
 
     def test_card_stays_hidden_without_printer_trays(self):
@@ -374,6 +382,39 @@ class PageTrayCardTests(unittest.TestCase):
         self.assertFalse(self.cards["goneAgain"][0]["hidden"])
         self.assertTrue(self.cards["goneAgain"][1]["hidden"])
 
+
+    def test_good_status_shows_no_stale_notice(self):
+        card = self.cards["owner"][0]
+        self.assertIsNone(card["stale"])
+        self.assertEqual(card["link"]["text"], "Connected.")
+
+    def test_failed_poll_says_unavailable_in_words(self):
+        before, failed, _ = self.cards["pollFails"]
+        self.assertEqual(before["link"]["text"], "Connected.")
+        self.assertIn("unavailable", failed["link"]["text"])
+        self.assertNotEqual(failed["link"]["color"], before["link"]["color"])
+        self.assertEqual(failed["stale"], "! Status unavailable. These trays may be out of date.")
+
+    def test_failed_poll_stops_the_countdown_and_keeps_the_trays(self):
+        before, failed, _ = self.cards["pollFails"]
+        self.assertIsNotNone(before["staged"])
+        self.assertIsNone(failed["staged"])
+        self.assertFalse(failed["hidden"])
+        self.assertEqual(len(row_list(failed)), len(row_list(before)))
+
+    def test_next_good_poll_takes_the_notice_away(self):
+        _, _, after = self.cards["pollFails"]
+        self.assertIsNone(after["stale"])
+        self.assertEqual(after["link"]["text"], "Connected.")
+        self.assertEqual(after["staged"], "Scanned PLA spool: put it in a tray now (3:20 left)")
+
+    def test_server_error_reads_the_same_as_no_answer(self):
+        before, error, network = self.cards["serverError"]
+        self.assertIsNone(before["stale"])
+        for card in (error, network):
+            self.assertIn("unavailable", card["link"]["text"])
+            self.assertIsNotNone(card["stale"])
+            self.assertIsNone(card["staged"])
 
     def test_owner_case_gets_a_warning_in_words_with_a_symbol(self):
         card = self.cards["ownerCase"][0]

@@ -10,6 +10,7 @@
 #include "BambuReport.h"
 #include "BambuScreenTypes.h"
 #include "BambuSpoolNotes.h"
+#include "BambuSpoolShares.h"
 #include "BambuTrayLinks.h"
 #include "BambuUsageTracker.h"
 
@@ -23,7 +24,9 @@ class BambuJobFetch;
 // task. A print-start report starts a download of the print file on a task of
 // its own (it takes tens of seconds); the grams-per-layer table it yields is
 // then walked as the printer reports each new layer. A print that ends or is
-// stopped before the table is ready is settled as soon as the table arrives.
+// stopped before the table is ready is settled as soon as the table arrives,
+// also when the next print has started by then: one such ended print is kept
+// with the tray links it needs, and its table is fetched before the new one.
 //
 // A scanner that boots while a print is already running never saw the print
 // start, so it has no file link and does not track that print.
@@ -31,9 +34,11 @@ class BambuJobFetch;
 // A spool gets its tray like this: it is scanned, and within five minutes
 // the next tray the printer reports a spool going into, or the next tray it
 // loads filament from while not printing, is its tray (the AMS 3P reports no
-// spool going in). The link holds until the printer reports that tray empty. When a print is
-// settled, each tray's grams go to DeductionManager for the linked spool;
-// grams of a tray with no linked spool are only logged.
+// spool going in). The link holds until the printer reports that tray empty.
+// When a print is settled, each tray's grams go to DeductionManager for the
+// spool that supplied them (BambuSpoolShares: a tray's link may change during
+// a print); grams of a tray with no linked spool are only logged. A booking
+// NVS did not take stays queued and is tried again.
 
 class BambuManager {
 public:
@@ -77,8 +82,12 @@ public:
     // the printer link and starts the download task. Call before the link's
     // task starts.
     bool begin();
+    // begin() failed this boot: prints are not followed.
+    bool startFailed() const { return startFailed_; }
 
-    void snapshot(Snapshot& out);
+    // The print and every tray with its linked spool, for the web page, read
+    // together so they describe the same moment. Returns the tray count.
+    size_t status(Snapshot& job, TrayView* out, size_t capacity, StagedView* staged);
 
     // A spool was scanned: the next tray that gets a spool is its tray. type
     // may be empty, gramsLeft negative and rgb null when the tag does not say.
@@ -94,8 +103,6 @@ public:
     // Asks for the printer view to be drawn again, after something else took
     // the screen. Does nothing until the printer has reported once.
     void refreshScreen();
-    // Every tray with its linked spool, for the web page. Returns the count.
-    size_t trayViews(TrayView* out, size_t capacity, StagedView* staged);
 
 private:
     static constexpr uint32_t FETCH_TASK_STACK = 12288;  // a TLS handshake runs on it
@@ -103,8 +110,14 @@ private:
     static constexpr uint32_t NOTIFY_BOOK = 1u << 1;
     // Below this a tray was only primed or wiped on: not worth a Spoolman call.
     static constexpr float MIN_BOOKED_GRAMS = 0.05f;
+    // Two prints' worth: a tray whose spool changed books more than once, and
+    // an ended print can be settled while earlier bookings still wait.
+    static constexpr size_t MAX_BOOKINGS = 2 * BambuUsageTracker::MAX_TRAYS;
+    static constexpr uint32_t BOOKING_RETRY_MS = 60000;
+    static constexpr uint32_t SAVE_FAIL_LOG_MS = 60000;
 
-    struct Work;  // parser, report, monitor: about 8 KB, kept in PSRAM
+    struct Work;  // parser, report, monitor, ended print, bookings: about 14 KB, kept in PSRAM
+    struct EndedJob;
 
     struct Booking {
         char uid[BambuSpoolNote::UID_MAX + 1];
@@ -121,21 +134,29 @@ private:
     static void onPrintEvent(void* self, const BambuPrintEvent& event);
     static void fetchTaskEntry(void* self);
 
+    bool abandonBegin(void* workMem, void* fetchMem);
     void handleEvent(const BambuPrintEvent& event);
     void startJob(const BambuJob& job);
+    void keepEndedJob();
     void fetchLoop();
-    void runFetch();
+    bool fetchNext();
+    void settleEndedJob(bool ok);
     void runBookings();
     void settleIfEnded();
-    void logResult(const char* how);
-    void prepareBookings();
+    void logResult(const char* name, const char* how, int32_t layer);
+    void prepareBookings(const BambuTrayLinks& links, const BambuSpoolShares& shares);
+    bool queueBooking(const char* uid, const BambuSlot& slot, float grams);
     void afterReport();
     void trayFilled(const BambuSlot& slot);
     void loadedOutsidePrint(const BambuSlot& slot);
+    bool printerBusy() const;
+    void linksChanging();
     void linksChanged();
     void loadLinks();
     void flushSaves();
     void publishChanges();
+    void snapshotLocked(Snapshot& out);
+    size_t trayViewsLocked(TrayView* out, size_t capacity, StagedView* staged);
     BambuScreenState::Phase screenPhase(bool* usageKnown);
     size_t buildTrays(TrayView* out, size_t capacity);
 
@@ -150,6 +171,7 @@ private:
     // the app task and the web server.
     Phase phase_ = Phase::Idle;
     uint32_t jobSerial_ = 0;
+    uint32_t fetchSerial_ = 0;  // the job whose table was fetched last, or is being fetched
     BambuJob job_ = {};
     bool tableReady_ = false;
     bool finished_ = false;
@@ -167,11 +189,14 @@ private:
     bool saveLinks_ = false;
     bool saveNotes_ = false;
     bool screenDirty_ = false;
-    Booking bookings_[BambuUsageTracker::MAX_TRAYS] = {};
-    size_t bookingCount_ = 0;
     TrayView views_[BambuScreenState::MAX_TRAYS] = {};  // scratch for fillScreen
 
+    bool retryBookings_ = false;  // download task only: a booking waits for NVS
+    uint32_t saveFailLoggedMs_ = 0;  // under saveLock_
+    bool saveFailLogged_ = false;    // under saveLock_
+
     std::atomic<bool> screenPosted_{false};  // a BAMBU_SCREEN message is on its way
+    std::atomic<bool> startFailed_{false};
 };
 
 #endif // SPOOLSENSE_BAMBU

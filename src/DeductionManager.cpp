@@ -69,22 +69,26 @@ float DeductionManager::readPendingLocked(const char* uid) {
 #endif
 }
 
-void DeductionManager::writePendingLocked(const char* uid, float grams) {
+bool DeductionManager::writePendingLocked(const char* uid, float grams) {
 #ifndef NATIVE_TEST
     char key[16];
     makeNvsKey(uid, key, sizeof(key));
 
     Preferences prefs;
-    prefs.begin("deductions", false);  // RW mode
+    if (!prefs.begin("deductions", false)) return false;  // RW mode
+    bool ok;
     if (grams > 0.0f) {
-        prefs.putFloat(key, grams);
+        ok = prefs.putFloat(key, grams) == sizeof(float);
     } else {
-        prefs.remove(key);
+        // remove() is also false for a key that is not there, which is the goal.
+        ok = !prefs.isKey(key) || prefs.remove(key);
     }
     prefs.end();
+    return ok;
 #else
     (void)uid;
     (void)grams;
+    return true;
 #endif
 }
 
@@ -132,7 +136,7 @@ void DeductionManager::giveMutex() {
 
 // ── Public entry points ─────────────────────────────────────
 
-void DeductionManager::storePending(const char* uid, float grams) {
+bool DeductionManager::storePending(const char* uid, float grams) {
 #ifndef NATIVE_TEST
     // Unbounded wait: this persists user-visible deduction data, and a silent
     // drop here loses grams while MQTT reports success (#329 review). Safe
@@ -140,14 +144,23 @@ void DeductionManager::storePending(const char* uid, float grams) {
     // outside the manager mutex — so the wait is bounded by NVS I/O only.
     if (!takeMutexForever()) {
         Serial.println("DeductionManager: storePending mutex missing — skipped (fail closed)");
-        return;
+        return false;
     }
     float current = readPendingLocked(uid);
     float total = current + grams;
-    writePendingLocked(uid, total);
+    const bool ok = writePendingLocked(uid, total);
     giveMutex();
 
+    if (!ok) {
+        Serial.printf("DeductionManager: could not store %.1fg pending for %s\n", grams, uid);
+        return false;
+    }
     Serial.printf("DeductionManager: Stored %.1fg pending for %s (total: %.1fg)\n", grams, uid, total);
+    return true;
+#else
+    (void)uid;
+    (void)grams;
+    return true;
 #endif
 }
 

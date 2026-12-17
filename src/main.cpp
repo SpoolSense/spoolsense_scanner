@@ -437,13 +437,13 @@ void setup() {
 #ifdef SPOOLSENSE_BAMBU
     if (config.isBambuEnabled()) {
       BambuLink& bambu = BambuLink::getInstance();
-      // The link works without the manager: the page still shows it connected.
-      const bool bambuStarted =
+      // The link works without the manager; the page reports either failure.
+      bool bambuStarted =
           bambu.begin(config.getBambuHost(), config.getBambuSerial(), config.getBambuAccessCode());
       if (bambuStarted && !BambuManager::getInstance().begin()) {
         Serial.println("Setup: Bambu print tracking not running this boot");
       }
-      if (bambuStarted) bambu.startTask();
+      if (bambuStarted) bambuStarted = bambu.startTask();
       if (!bambuStarted) {
         Serial.println("Setup: Bambu printer link not running this boot");
       }

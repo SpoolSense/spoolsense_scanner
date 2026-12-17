@@ -38,7 +38,8 @@ public:
     bool begin();
 
     // Accumulate a deduction for a UID. Adds to any existing pending amount.
-    void storePending(const char* uid, float grams);
+    // False when nothing was stored: the caller still holds the grams.
+    bool storePending(const char* uid, float grams);
 
     // Apply pending deduction to the tag currently presented. Claims the
     // pending snapshot, enqueues the appropriate write, and leaves NVS intact
@@ -74,7 +75,7 @@ private:
 
     // NVS helpers — private so no caller can bypass claim/settlement.
     float readPendingLocked(const char* uid);
-    void writePendingLocked(const char* uid, float grams);  // grams <= 0 removes key
+    bool writePendingLocked(const char* uid, float grams);  // grams <= 0 removes key; false when NVS refused
     void clearPendingLocked(const char* uid);
 
     // Subtract the settled snapshot from the LATEST NVS total (which may have

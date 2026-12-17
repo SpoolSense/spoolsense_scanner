@@ -73,6 +73,7 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
         <p class="card-subtitle">What the printer reports for each slot, and the scanned spool linked to it.</p>
       </div>
       <div class="card-body">
+        <div id="trayStale" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;border:2px solid #f87171;color:#fecaca"></div>
         <div id="trayStaged" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;background:#78350f;color:#fde68a"></div>
         <div id="trayMismatch" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;border:2px solid #f59e0b;color:#fde68a"></div>
         <div id="trayList"></div>
@@ -311,17 +312,32 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
 
     var STATUS_COLORS = { good: ['#14532d', '#bbf7d0'], waiting: ['#1e3a8a', '#bfdbfe'], problem: ['#7f1d1d', '#fecaca'] };
 
+    function showLinkStatus(level, text) {
+      var box = document.getElementById('linkStatus');
+      var colors = STATUS_COLORS[level];
+      if (!colors) { box.classList.add('hidden'); return; }
+      box.textContent = text;
+      box.style.background = colors[0];
+      box.style.color = colors[1];
+      box.classList.remove('hidden');
+    }
+
+    // The last trays stay on screen, said in words to be old; the countdown
+    // goes, since nobody knows any more whether the scan still waits.
+    function showStatusUnavailable() {
+      showLinkStatus('problem', 'Printer status unavailable: the scanner did not answer. Trying again.');
+      document.getElementById('trayStaged').classList.add('hidden');
+      var stale = document.getElementById('trayStale');
+      stale.textContent = '! Status unavailable. These trays may be out of date.';
+      stale.classList.remove('hidden');
+    }
+
     function refreshLinkStatus() {
       api('/api/bambu/status').then(function(st) {
+        document.getElementById('trayStale').classList.add('hidden');
         renderTrays(st);
-        var box = document.getElementById('linkStatus');
-        var colors = STATUS_COLORS[st.level];
-        if (!colors) { box.classList.add('hidden'); return; }
-        box.textContent = st.text;
-        box.style.background = colors[0];
-        box.style.color = colors[1];
-        box.classList.remove('hidden');
-      }).catch(function() {});
+        showLinkStatus(st.level, st.text);
+      }).catch(showStatusUnavailable);
     }
     refreshLinkStatus();
     setInterval(refreshLinkStatus, 5000);

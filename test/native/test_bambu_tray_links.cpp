@@ -347,6 +347,50 @@ static void testReturn() {
     }
 }
 
+static void testRemovalExpiry() {
+    const uint32_t RETURN = BambuTrayLinks::RETURN_WINDOW_MS;
+    {
+        BambuTrayLinks t;
+        CHECK(!t.expireRemovals(5), "with nothing taken out there is nothing to expire");
+        put(t, T1, UID_A, 7);
+        t.onTrayEmptied(T1, 1000);
+        CHECK(!t.expireRemovals(1000 + RETURN - 1) && t.holds(UID_A, 1000 + RETURN - 1),
+              "expireRemovals keeps a removal inside the window");
+        CHECK(is(t.onTrayFilled(T1, 1000 + RETURN - 1), BambuFillOutcome::Returned, true) && holds(t, T1, UID_A, 7),
+              "and that spool still gets its link back");
+    }
+    {
+        BambuTrayLinks t;
+        put(t, T1, UID_A, 7);
+        t.onTrayEmptied(T1, 1000);
+        CHECK(t.expireRemovals(1000 + RETURN), "expireRemovals reports the removal it drops");
+        CHECK(!t.expireRemovals(1000 + RETURN + 1), "and drops it once");
+        const uint32_t wrapped = 1000u + 1000u;  // 2^32 + 1000 ms after the removal, read as 1000 ms
+        CHECK(!t.holds(UID_A, wrapped), "a dropped removal is not held when the clock comes round again");
+        CHECK(is(t.onTrayFilled(T1, wrapped), BambuFillOutcome::UnknownSpool, false) && unlinked(t, T1),
+              "an unscanned refill after a whole wrap does not bring the old spool back");
+    }
+    {
+        BambuTrayLinks t;
+        put(t, T1, UID_A, 7);
+        put(t, T2, UID_B, 2);
+        t.onTrayEmptied(T1, 0);
+        t.onTrayEmptied(T2, RETURN - 1);
+        CHECK(t.expireRemovals(RETURN) && !t.holds(UID_A, RETURN) && t.holds(UID_B, RETURN),
+              "only the removals past their window are dropped");
+        CHECK(is(t.onTrayFilled(T2, RETURN + 1), BambuFillOutcome::Returned, true) && holds(t, T2, UID_B, 2),
+              "the other one still comes back");
+    }
+    {
+        BambuTrayLinks t;
+        put(t, T1, UID_A, 7);
+        const uint32_t late = 0xFFFFFF00u;
+        t.onTrayEmptied(T1, late);
+        CHECK(!t.expireRemovals(0x100u) && t.holds(UID_A, 0x100u), "across a millis() wrap the window is kept");
+        CHECK(t.expireRemovals(late + RETURN), "and ends at the same limit");
+    }
+}
+
 static void testEmptied() {
     BambuTrayLinks t;
     put(t, T1, UID_A, 1);
@@ -708,6 +752,7 @@ int main() {
     testUnknownFill();
     testEmptied();
     testReturn();
+    testRemovalExpiry();
     testReconcile();
     testInvalidSlots();
     testTableFull();

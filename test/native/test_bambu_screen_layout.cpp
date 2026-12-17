@@ -336,7 +336,7 @@ static bool bandsMatchWhole(const BambuScreenState& s) {
     for (int bandY = 0; bandY < L::SCREEN_H; bandY += 32) {
         RasterCanvas band(32);
         drawBambuScreen(band, bandY, s);
-        for (int y = 0; y < 32; y++) {
+        for (int y = 0; y < 32 && bandY + y < L::SCREEN_H; y++) {
             for (int x = 0; x < L::SCREEN_W; x++) {
                 if (band.at(x, y) != whole.at(x, bandY + y)) return false;
             }
@@ -836,7 +836,8 @@ static void testFlagCard() {
     flagColor(c.trays[6]);
     printFrom(c, 6);
     checkFlagRules(c, "colour flag printing");
-    line = cardFlagLine(frameOf(c));
+    f = frameOf(c);
+    line = cardFlagLine(f);
     CHECK(line && !strcmp(line->text, "! Spool colour differs"), "card: ! Spool colour differs");
 
     flagMaterial(c.trays[6], "PC-ABS");
@@ -848,14 +849,17 @@ static void testFlagCard() {
 
     flagMaterial(c.trays[6], "TPU-95A-HF-LONG");
     checkFlagRules(c, "both flags, long spool name");
-    line = cardFlagLine(frameOf(c));
+    f = frameOf(c);
+    line = cardFlagLine(f);
     CHECK(line && !strcmp(line->text, "! Spool: TPU-95A-HF-LONG, colour"), "card: a long name shortens the colour words");
 
     c.trays[6].spoolType[0] = '\0';
-    line = cardFlagLine(frameOf(c));
+    f = frameOf(c);
+    line = cardFlagLine(f);
     CHECK(line && !strcmp(line->text, "! Spool type and colour differ"), "card: no spool name, words without it");
     c.trays[6].colorMismatch = false;
-    line = cardFlagLine(frameOf(c));
+    f = frameOf(c);
+    line = cardFlagLine(f);
     CHECK(line && !strcmp(line->text, "! Spool type differs"), "card: no spool name, type only");
 
     BambuScreenState u = owner();

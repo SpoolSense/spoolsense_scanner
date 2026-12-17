@@ -19,6 +19,8 @@ enum class Level : uint8_t { Off, Good, Waiting, Problem };
 
 struct Input {
     bool enabled;                 // switched on with host, serial and code all present
+    bool linkStartFailed;         // the link could not start this boot: it never connects
+    bool trackingStartFailed;     // the link runs, but prints are not followed
     bool connected;
     int mqttState;
     uint32_t connects;
@@ -40,6 +42,10 @@ constexpr uint32_t SILENCE_LIMIT_MS = 30000;
 
 inline View describe(const Input& in) {
     if (!in.enabled) return {Level::Off, "The printer link is off."};
+    // Both only happen at boot, when memory runs short, and last until the
+    // next restart; the counters would read as an endless first attempt.
+    if (in.linkStartFailed) return {Level::Problem, "The printer link is not running (out of memory)."};
+    if (in.trackingStartFailed) return {Level::Problem, "Print tracking is not running (out of memory)."};
     if (in.connected) {
         if (in.messages == 0) {
             if (in.msSinceConnect < FIRST_MESSAGE_GRACE_MS) {

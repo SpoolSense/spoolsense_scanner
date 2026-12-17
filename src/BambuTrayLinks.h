@@ -28,8 +28,9 @@
 // UID_MAX_LENGTH upper-case hex digits, as the scanner prints tag uids.
 //
 // Time is millis(). Elapsed time is taken as an unsigned difference, which
-// stays right when the clock wraps; expireStaging() must run now and then so
-// a scan left staged for a whole wrap (49.7 days) cannot look fresh again.
+// stays right when the clock wraps; expireStaging() and expireRemovals() must
+// run now and then so a scan or a removal left for a whole wrap (49.7 days)
+// cannot look fresh again.
 // A time earlier than the scan reads as long expired, so the caller must
 // take nowMs at the call and make all calls from one task or under one lock.
 //
@@ -156,6 +157,18 @@ public:
         if (!staged_.known() || staged(nowMs)) return false;
         staged_ = noSpool();
         return true;
+    }
+
+    // True when a removal whose return window ran out was dropped.
+    bool expireRemovals(uint32_t nowMs) {
+        bool dropped = false;
+        for (Removal& removal : removals_) {
+            if (removal.active && !isOpen(removal, nowMs)) {
+                removal.active = false;
+                dropped = true;
+            }
+        }
+        return dropped;
     }
 
     bool staged(uint32_t nowMs) const {

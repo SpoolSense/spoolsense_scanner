@@ -148,6 +148,9 @@ void ApplicationManager::processMessages() {
                 snprintf(line2, sizeof(line2), "Remain: %.0fg", delayedDisplayKgRemaining * 1000.0f);
             }
             display_->showText(line1, line2);
+#ifdef SPOOLSENSE_BAMBU
+            armBambuScreenReturn();
+#endif
 
             pendingTypeRemainDisplay = false;
 
@@ -933,12 +936,13 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
             rgb[1] = static_cast<uint8_t>(v >> 8);
             rgb[2] = static_cast<uint8_t>(v);
         }
-        BambuManager::getInstance().onSpoolInfo(
-            msg.payload.spoolmanSynced.spool_id, materialName,
-            msg.payload.spoolmanSynced.kg_remaining > 0.0f
-                ? static_cast<int32_t>(msg.payload.spoolmanSynced.kg_remaining * 1000.0f + 0.5f)
-                : -1,
-            hasColor ? rgb : nullptr);
+        // A lookup's weight is Spoolman's own, so 0 g is an empty spool. A
+        // write sync echoes what was sent, and a nominal tag sends 0 for "none".
+        const float kg = msg.payload.spoolmanSynced.kg_remaining;
+        const bool weightKnown = msg.payload.spoolmanSynced.is_uid_lookup ? kg >= 0.0f : kg > 0.0f;
+        BambuManager::getInstance().onSpoolInfo(msg.payload.spoolmanSynced.spool_id, materialName,
+                                                weightKnown ? static_cast<int32_t>(kg * 1000.0f + 0.5f) : -1,
+                                                hasColor ? rgb : nullptr);
     }
 #endif
     float kgRemaining = msg.payload.spoolmanSynced.kg_remaining;
@@ -1006,6 +1010,9 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
                 spool.totalWeight = msg.payload.spoolmanSynced.initial_weight_g;
                 spool.tagType = 5;  // "Spoolman" pseudo-type for display badge
                 display_->showSpool(spool);
+#ifdef SPOOLSENSE_BAMBU
+                armBambuScreenReturn();
+#endif
             } else {
                 // Smart tag: tag already has data (shown by handleSpoolDetected) — just cache enrichment for web UI
                 smartTagEnrichment_.valid = true;
@@ -1031,6 +1038,9 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
 #endif
             if (isGeneric) {
                 display_->showText("Generic Tag", "Not in Spoolman");
+#ifdef SPOOLSENSE_BAMBU
+                armBambuScreenReturn();
+#endif
             }
             // Smart tag lookup failed: tag has its own data, already displayed — no change needed
         } else {
@@ -1044,6 +1054,9 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
                 snprintf(line1, sizeof(line1), "Spool sync");
             }
             display_->showText(line1, "Spoolman Error");
+#ifdef SPOOLSENSE_BAMBU
+            armBambuScreenReturn();
+#endif
 
             // Schedule Type/Remain display after 5 seconds even on error
             if (materialName[0] != '\0' && kgRemaining > 0.0f) {
@@ -1464,6 +1477,8 @@ void ApplicationManager::handleBambuScreen() {
     if (display_ && dashboardRevertAt_ == 0) display_->showBambuScreen(bambuScreen_);
 }
 
+// Also for a result that arrives late, after the last timer ran out: without
+// a fresh one the next printer update would draw over it at once.
 void ApplicationManager::armBambuScreenReturn() {
     if (bambuScreenReady_) dashboardRevertAt_ = millis();
 }

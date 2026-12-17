@@ -72,6 +72,22 @@ public:
 
     float unmappedGrams() const { return static_cast<float>(unmapped_); }
 
+    // What the tray had used when the printer reported layerNum, by the same
+    // rule as onLayer() and read from the whole table, whatever has been
+    // booked so far. INT32_MAX gives the tray's whole table.
+    float gramsBefore(const BambuSlot& slot, int32_t layerNum) const {
+        if (layerNum < 1) return 0.0f;
+        const uint32_t limit = static_cast<uint32_t>(layerNum - 1);
+        double grams = 0.0;
+        for (size_t i = 0; i < rowCount_ && rows_[i].layer < limit; i++) {
+            const BambuUsageRow& row = rows_[i];
+            if (row.filament < filamentCount_ && BambuTray::same(filamentSlots_[row.filament], slot)) {
+                grams += row.grams;
+            }
+        }
+        return static_cast<float>(grams);
+    }
+
 private:
     struct TrayTotal {
         BambuSlot slot;

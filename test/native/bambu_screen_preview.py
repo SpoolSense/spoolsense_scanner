@@ -19,11 +19,13 @@ def read_ppm(path):
     fields = []
     pos = 0
     while len(fields) < 4:
-        while data[pos:pos + 1].isspace():
+        while pos < len(data) and data[pos:pos + 1].isspace():
             pos += 1
         start = pos
-        while not data[pos:pos + 1].isspace():
+        while pos < len(data) and not data[pos:pos + 1].isspace():
             pos += 1
+        if pos >= len(data):
+            raise ValueError(f"{path}: the header ends early")
         fields.append(data[start:pos])
     if fields[0] != b"P6" or fields[3] != b"255":
         raise ValueError(f"{path}: not an 8-bit P6 file")

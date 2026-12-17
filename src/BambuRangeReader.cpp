@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <esp_heap_caps.h>
 
+#include "BambuDownloadRules.h"
 #include "WebServerManager.h"
 
 bool BambuRangeReader::open(const char* url) {
@@ -44,6 +45,7 @@ bool BambuRangeReader::startLane(Lane& lane) {
     // The link is a time-limited signed address on a storage host that is
     // not known in advance. What is read is checked against the zip's CRC.
     lane.tls.setInsecure();
+    lane.tls.setHandshakeTimeout(HANDSHAKE_TIMEOUT_S);
     lane.http.setReuse(true);
     lane.http.setConnectTimeout(10000);
     lane.http.setTimeout(READ_TIMEOUT_MS);
@@ -89,7 +91,7 @@ void BambuRangeReader::close() {
 void BambuRangeReader::quiesce() {
     for (Lane& lane : lanes_) {
         if (!lane.busy) continue;
-        // Bounded by the lane's own connect and read timeouts.
+        // Bounded by the lane's request deadline.
         xSemaphoreTake(lane.ready, portMAX_DELAY);
         lane.busy = false;
     }
@@ -119,12 +121,10 @@ size_t BambuRangeReader::readBytes(uint8_t* out, size_t len) {
 bool BambuRangeReader::fetchTail(uint32_t maxLen, const uint8_t** data, size_t* len) {
     if (failed_ || !open_ || maxLen == 0 || maxLen > CHUNK_SIZE) return false;
     seek(0, 0);
-    char range[32];
-    snprintf(range, sizeof(range), "bytes=-%lu", static_cast<unsigned long>(maxLen));
     Lane& lane = lanes_[0];
     size_t got = 0;
     requests_++;
-    if (!request(lane, url_, range, 0, &got)) {
+    if (!request(lane, url_, 0, maxLen, true, &got)) {
         fail("%s", lane.error);
         failed_ = true;
         return false;
@@ -150,11 +150,8 @@ void BambuRangeReader::laneEntry(void* param) {
     for (;;) {
         xSemaphoreTake(lane.go, portMAX_DELAY);
         if (lane.quit) break;
-        char range[48];
-        snprintf(range, sizeof(range), "bytes=%lu-%lu", static_cast<unsigned long>(lane.offset),
-                 static_cast<unsigned long>(lane.offset + lane.length - 1));
         size_t got = 0;
-        lane.ok = request(lane, lane.owner->url_, range, lane.length, &got);
+        lane.ok = request(lane, lane.owner->url_, lane.offset, lane.length, false, &got);
         xSemaphoreGive(lane.ready);
     }
     // The reader deletes this task: a task that deletes itself is cleaned up
@@ -190,7 +187,7 @@ int BambuRangeReader::refill() {
         failed_ = true;
         return FAILED;
     }
-    if (fileSize_ == 0) fileSize_ = lane.fileSize;
+    if (!sameFile(lane.fileSize)) return FAILED;
     bytesFetched_ += lane.length;
     data_ = lane.buffer;
     len_ = lane.length;
@@ -201,17 +198,14 @@ int BambuRangeReader::refill() {
 
 int BambuRangeReader::fetchSingle() {
     Lane& lane = lanes_[0];
-    char range[48];
-    snprintf(range, sizeof(range), "bytes=%lu-%lu", static_cast<unsigned long>(rangeOffset_),
-             static_cast<unsigned long>(rangeOffset_ + rangeLength_ - 1));
     size_t got = 0;
     requests_++;
-    if (!request(lane, url_, range, rangeLength_, &got)) {
+    if (!request(lane, url_, rangeOffset_, rangeLength_, false, &got)) {
         fail("%s", lane.error);
         failed_ = true;
         return FAILED;
     }
-    if (fileSize_ == 0) fileSize_ = lane.fileSize;
+    if (!sameFile(lane.fileSize)) return FAILED;
     bytesFetched_ += got;
     data_ = lane.buffer;
     len_ = got;
@@ -220,10 +214,29 @@ int BambuRangeReader::fetchSingle() {
     return data_[pos_++];
 }
 
-bool BambuRangeReader::request(Lane& lane, const char* url, const char* range, uint32_t exactLen, size_t* got) {
+bool BambuRangeReader::sameFile(uint32_t answeredSize) {
+    if (fileSize_ == 0) fileSize_ = answeredSize;
+    if (answeredSize == fileSize_) return true;
+    fail("the print file changed size from %lu to %lu bytes during the download",
+         static_cast<unsigned long>(fileSize_), static_cast<unsigned long>(answeredSize));
+    failed_ = true;
+    return false;
+}
+
+bool BambuRangeReader::request(Lane& lane, const char* url, uint32_t offset, uint32_t length, bool tail,
+                               size_t* got) {
+    lane.fileSize = 0;
     if (WebServerManager::getInstance().otaExclusive()) {
         laneFail(lane, "stopped for a firmware update");
         return false;
+    }
+    const uint32_t started = millis();
+    char range[48];
+    if (tail) {
+        snprintf(range, sizeof(range), "bytes=-%lu", static_cast<unsigned long>(length));
+    } else {
+        snprintf(range, sizeof(range), "bytes=%lu-%lu", static_cast<unsigned long>(offset),
+                 static_cast<unsigned long>(offset + length - 1));
     }
     bool ok = false;
     const char* wanted[] = {"Content-Range"};
@@ -235,23 +248,36 @@ bool BambuRangeReader::request(Lane& lane, const char* url, const char* range, u
     lane.http.addHeader("Range", range);
     const int code = lane.http.GET();
     const int size = lane.http.getSize();
+    BambuDownloadRules::ContentRange answered = {};
     if (code != 206) {
         // 200 would be the whole file: the server ignored the range.
         laneFail(lane, "%s answered HTTP %d", range, code);
     } else if (size <= 0 || static_cast<size_t>(size) > CHUNK_SIZE ||
-               (exactLen != 0 && static_cast<uint32_t>(size) != exactLen)) {
+               (!tail && static_cast<uint32_t>(size) != length)) {
         laneFail(lane, "%s answered %d bytes", range, size);
+    } else if (!BambuDownloadRules::parseContentRange(lane.http.header("Content-Range").c_str(), &answered)) {
+        laneFail(lane, "%s answered without a usable Content-Range", range);
+    } else if (tail ? !BambuDownloadRules::answersTail(answered, length, static_cast<uint32_t>(size))
+                    : !BambuDownloadRules::answersRange(answered, offset, offset + length - 1,
+                                                        static_cast<uint32_t>(size))) {
+        laneFail(lane, "%s answered bytes %lu-%lu/%lu", range, static_cast<unsigned long>(answered.first),
+                 static_cast<unsigned long>(answered.last), static_cast<unsigned long>(answered.total));
     } else {
-        const String contentRange = lane.http.header("Content-Range");
-        const int slash = contentRange.lastIndexOf('/');
-        if (slash >= 0) lane.fileSize = static_cast<uint32_t>(strtoul(contentRange.c_str() + slash + 1, nullptr, 10));
-
         // Take what has arrived and wait for the rest: a TLS read with
         // nothing pending returns at once instead of blocking.
         WiFiClient* stream = lane.http.getStreamPtr();
         size_t done = 0;
         uint32_t lastData = millis();
+        const char* stopped = nullptr;
         while (done < static_cast<size_t>(size)) {
+            if (WebServerManager::getInstance().otaExclusive()) {
+                stopped = "stopped for a firmware update";
+                break;
+            }
+            if (millis() - started > REQUEST_DEADLINE_MS) {
+                stopped = "took too long";
+                break;
+            }
             const int available = stream->available();
             if (available > 0) {
                 const size_t want = static_cast<size_t>(size) - done;
@@ -267,13 +293,18 @@ bool BambuRangeReader::request(Lane& lane, const char* url, const char* range, u
             }
         }
         if (done == static_cast<size_t>(size)) {
+            lane.fileSize = answered.total;
             *got = done;
             ok = true;
         } else {
-            laneFail(lane, "%s stalled after %u of %d bytes", range, static_cast<unsigned>(done), size);
+            laneFail(lane, "%s %s after %u of %d bytes", range, stopped ? stopped : "stalled",
+                     static_cast<unsigned>(done), size);
         }
     }
     lane.http.end();
+    // A connection left in the middle of an answer cannot carry the next
+    // request, and one stopped for a firmware update must let go of its memory.
+    if (!ok) lane.tls.stop();
     return ok;
 }
 

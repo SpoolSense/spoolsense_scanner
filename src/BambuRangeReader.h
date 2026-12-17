@@ -30,7 +30,8 @@
 //
 // The shared HTTP mutex is not taken: this build has PSRAM for the TLS
 // sessions, and holding the mutex for a download of minutes would time out
-// Spoolman and the web pages. A download stops when a firmware update starts.
+// Spoolman and the web pages. A download stops when a firmware update starts,
+// also in the middle of a chunk.
 
 class BambuRangeReader {
 public:
@@ -75,7 +76,11 @@ public:
 
 private:
     static constexpr uint32_t READ_TIMEOUT_MS = 10000;
-    // A lane ends every request by its own timeouts; this only guards a lane that hangs.
+    static constexpr uint32_t HANDSHAKE_TIMEOUT_S = 15;
+    // A request ends by this time after it started, however slowly the
+    // server sends, so every wait for a lane is bounded.
+    static constexpr uint32_t REQUEST_DEADLINE_MS = 60000;
+    // A lane ends every request by its own deadline; this only guards a lane that hangs.
     static constexpr uint32_t LANE_WAIT_MS = 180000;
     static constexpr uint32_t LANE_STACK = 10240;  // a TLS handshake runs on each lane's task
     static constexpr BaseType_t LANE_CORE = 0;     // the unzip runs on core 1
@@ -101,13 +106,16 @@ private:
     };
 
     static void laneEntry(void* lane);
-    // One request on this lane's connection, body into its buffer. exactLen 0
-    // accepts any length up to CHUNK_SIZE.
-    static bool request(Lane& lane, const char* url, const char* range, uint32_t exactLen, size_t* got);
+    // One request on this lane's connection, body into its buffer: the bytes
+    // [offset, offset + length), or with tail set the last `length` bytes of
+    // the file. Sets lane.fileSize from this answer only.
+    static bool request(Lane& lane, const char* url, uint32_t offset, uint32_t length, bool tail, size_t* got);
     static void laneFail(Lane& lane, const char* format, ...) __attribute__((format(printf, 2, 3)));
 
     int refill();
     int fetchSingle();
+    // False, with the reader failed, when an answer gives another file size than the first.
+    bool sameFile(uint32_t answeredSize);
     bool startLane(Lane& lane);
     void stopLane(Lane& lane);
     // Waits until no lane is fetching, so lane 0's connection and every buffer are the caller's.

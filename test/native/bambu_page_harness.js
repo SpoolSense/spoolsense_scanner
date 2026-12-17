@@ -63,9 +63,16 @@ function loadPage(input, status) {
     window: { location: { reload() {} } },
     setTimeout() {},
     setInterval() {},  // the status box polls; the tests drive nothing by time
+    // A status answer of 'network' fails like an unreachable scanner, one
+    // with a `status` and a `body` is sent as that HTTP answer.
     fetch(url, options) {
       if (!options || options.method !== 'POST') {
-        const body = String(url).indexOf('/api/bambu/status') === 0 ? served : STORED;
+        const status = String(url).indexOf('/api/bambu/status') === 0;
+        const body = status ? served : STORED;
+        if (status && body === 'network') return Promise.reject(new TypeError('Failed to fetch'));
+        if (status && body && typeof body.status === 'number') {
+          return Promise.resolve({ ok: body.status === 200, status: body.status, json: () => Promise.resolve(body.body) });
+        }
         return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
       }
       posts.push(JSON.parse(options.body));
@@ -84,6 +91,9 @@ function loadPage(input, status) {
         hidden: els.trayCard.classList.contains('hidden'),
         staged: els.trayStaged.classList.contains('hidden') ? null : els.trayStaged.textContent,
         mismatch: els.trayMismatch.classList.contains('hidden') ? null : els.trayMismatch.textContent,
+        stale: els.trayStale.classList.contains('hidden') ? null : els.trayStale.textContent,
+        link: els.linkStatus.classList.contains('hidden') ? null
+                                                          : { text: els.linkStatus.textContent, color: els.linkStatus.style.color },
         list: els.trayList.children.map(dump),
       };
     },
