@@ -303,6 +303,8 @@ void setup() {
         tftDriver = TFTDriver::ILI9488;
     } else if (strcmp(config.getTftDriver(), "st7796") == 0) {
         tftDriver = TFTDriver::ST7796;
+    } else if (strcmp(config.getTftDriver(), "st7789p") == 0) {
+        tftDriver = TFTDriver::ST7789P;
     }
     tftManagerPtr = new TFTManager(tftDriver);
     tftManagerPtr->begin();
