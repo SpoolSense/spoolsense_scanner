@@ -55,6 +55,14 @@ jobs:
           cp .pio/build/esp32s3devkitc/bootloader.bin release/bootloader_esp32s3devkitc.bin
           cp .pio/build/esp32s3devkitc/partitions.bin release/partitions_esp32s3devkitc.bin
 
+      - name: Build + stage ESP32-S3-DevKitC Bambu
+        run: |
+          pio run -e esp32s3devkitc_bambu
+          python scripts/check_flash_budget.py esp32s3devkitc_bambu
+          cp .pio/build/esp32s3devkitc_bambu/firmware.bin   release/spoolsense_scanner_esp32s3devkitc_bambu.bin
+          cp .pio/build/esp32s3devkitc_bambu/bootloader.bin release/bootloader_esp32s3devkitc_bambu.bin
+          cp .pio/build/esp32s3devkitc_bambu/partitions.bin release/partitions_esp32s3devkitc_bambu.bin
+
       - name: Build + stage ESP32-C3
         run: |
           pio run -e esp32c3
@@ -123,6 +131,7 @@ jobs:
             release/spoolsense_scanner_esp32dev.bin
             release/spoolsense_scanner_esp32s3zero.bin
             release/spoolsense_scanner_esp32s3devkitc.bin
+            release/spoolsense_scanner_esp32s3devkitc_bambu.bin
             release/spoolsense_scanner_esp32c3.bin
             release/spoolsense_scanner_esp32c6.bin
             release/spoolsense_scanner_esp32c5.bin
@@ -130,6 +139,7 @@ jobs:
             release/bootloader_esp32dev.bin
             release/bootloader_esp32s3zero.bin
             release/bootloader_esp32s3devkitc.bin
+            release/bootloader_esp32s3devkitc_bambu.bin
             release/bootloader_esp32c3.bin
             release/bootloader_esp32c6.bin
             release/bootloader_esp32c5.bin
@@ -137,6 +147,7 @@ jobs:
             release/partitions_esp32dev.bin
             release/partitions_esp32s3zero.bin
             release/partitions_esp32s3devkitc.bin
+            release/partitions_esp32s3devkitc_bambu.bin
             release/partitions_esp32c3.bin
             release/partitions_esp32c6.bin
             release/partitions_esp32c5.bin

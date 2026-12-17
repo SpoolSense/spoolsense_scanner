@@ -240,14 +240,24 @@ void WebServerManager::handleApiPostBambuConfig() {
         return;
     }
 
-    Serial.println("WebServerManager: Bambu settings saved, rebooting...");
-    _server.send(200, "application/json", "{\"success\":true}");
-
-    // Same shutdown as handleApiPostConfig: queued tag writes drain first (#107)
-    for (int i = 0; i < 20 && !NFCManager::getInstance().isWriteQueueEmpty(); i++) {
+    // Queued tag writes drain first (#107). The scan task then stops at its
+    // loop boundary, after any write and readback in progress; it is never
+    // suspended mid-write. If it does not stop, the settings stay saved and
+    // apply on the next restart.
+    NFCManager& nfc = NFCManager::getInstance();
+    for (int i = 0; i < 20 && !nfc.isWriteQueueEmpty(); i++) {
         delay(100);
     }
-    NFCManager::getInstance().pauseScanTask();
+    nfc.requestScanPause();
+    if (!nfc.waitForScanPaused(5000) || !nfc.isWriteQueueEmpty()) {
+        nfc.resumeScan();
+        Serial.println("WebServerManager: Bambu settings saved, tag write still running, not restarting");
+        sendError(503, "Settings saved. A tag write is still running, so the scanner did not restart. Restart it to apply them.");
+        return;
+    }
+
+    Serial.println("WebServerManager: Bambu settings saved, rebooting...");
+    _server.send(200, "application/json", "{\"success\":true}");
     delay(200);
     ESP.restart();
 }

@@ -53,6 +53,9 @@ static const char* NVS_KEY_BAMBU_ON      = "bambu_on";
 static const char* NVS_KEY_BAMBU_HOST    = "bambu_host";
 static const char* NVS_KEY_BAMBU_SERIAL  = "bambu_serial";
 static const char* NVS_KEY_BAMBU_CODE    = "bambu_code";
+// All four settings in one blob, so one write changes them together. The
+// four keys above are read only when the blob is missing (older saves).
+static const char* NVS_KEY_BAMBU_CFG     = "bambu_cfg";
 #endif
 // NfcPinId order: rst, nss, busy, sck, mosi, miso
 static const char* NVS_KEYS_NFC_PIN[6] = {
@@ -411,6 +414,40 @@ static void loadBambuString(Preferences& prefs, const char* key, char* out, size
 }
 #endif
 
+#if defined(SPOOLSENSE_BAMBU) && !defined(NATIVE_TEST)
+struct BambuStored {
+    uint8_t version;
+    BambuConfigUpdate cfg;
+};
+static constexpr uint8_t BAMBU_STORED_VERSION = 1;
+
+static void takeBambuField(char* field, size_t cap, bool (*valid)(const char*), const char* name) {
+    field[cap - 1] = '\0';
+    if (field[0] != '\0' && !valid(field)) {
+        Serial.printf("ConfigurationManager: stored Bambu %s is not valid, ignoring it\n", name);
+        field[0] = '\0';
+    }
+}
+
+// False when there is no usable blob, so the caller reads the older keys.
+static bool loadBambuBlob(Preferences& prefs, BambuConfigUpdate& out) {
+    if (!prefs.isKey(NVS_KEY_BAMBU_CFG)) return false;
+    BambuStored stored;
+    if (prefs.getBytesLength(NVS_KEY_BAMBU_CFG) != sizeof(stored) ||
+        prefs.getBytes(NVS_KEY_BAMBU_CFG, &stored, sizeof(stored)) != sizeof(stored) ||
+        stored.version != BAMBU_STORED_VERSION) {
+        Serial.println("ConfigurationManager: stored Bambu settings are not readable, ignoring them");
+        memset(&out, 0, sizeof(out));
+        return true;  // a broken blob leaves the link off rather than reviving older keys
+    }
+    out = stored.cfg;
+    takeBambuField(out.host, sizeof(out.host), BambuConfigRules::hostValid, "host");
+    takeBambuField(out.serial, sizeof(out.serial), BambuConfigRules::serialValid, "serial");
+    takeBambuField(out.access_code, sizeof(out.access_code), BambuConfigRules::accessCodeValid, "access code");
+    return true;
+}
+#endif
+
 #ifndef NATIVE_TEST
 bool ConfigurationManager::loadFromNVS() {
     Preferences prefs;
@@ -421,13 +458,22 @@ bool ConfigurationManager::loadFromNVS() {
 #ifdef SPOOLSENSE_BAMBU
     // Ahead of the wifi_ssid gate below: the Bambu page saves on its own, and
     // in setup mode that can happen before any WiFi settings exist.
-    _bambuEnabled = prefs.isKey(NVS_KEY_BAMBU_ON) && prefs.getBool(NVS_KEY_BAMBU_ON, false);
-    loadBambuString(prefs, NVS_KEY_BAMBU_HOST, _bambuHost, sizeof(_bambuHost),
-                    BambuConfigRules::hostValid);
-    loadBambuString(prefs, NVS_KEY_BAMBU_SERIAL, _bambuSerial, sizeof(_bambuSerial),
-                    BambuConfigRules::serialValid);
-    loadBambuString(prefs, NVS_KEY_BAMBU_CODE, _bambuAccessCode, sizeof(_bambuAccessCode),
-                    BambuConfigRules::accessCodeValid);
+    BambuConfigUpdate bambu;
+    if (loadBambuBlob(prefs, bambu)) {
+        _bambuEnabled = bambu.enabled != 0;
+        snprintf(_bambuHost, sizeof(_bambuHost), "%s", bambu.host);
+        snprintf(_bambuSerial, sizeof(_bambuSerial), "%s", bambu.serial);
+        snprintf(_bambuAccessCode, sizeof(_bambuAccessCode), "%s", bambu.access_code);
+        memset(&bambu, 0, sizeof(bambu));
+    } else {
+        _bambuEnabled = prefs.isKey(NVS_KEY_BAMBU_ON) && prefs.getBool(NVS_KEY_BAMBU_ON, false);
+        loadBambuString(prefs, NVS_KEY_BAMBU_HOST, _bambuHost, sizeof(_bambuHost),
+                        BambuConfigRules::hostValid);
+        loadBambuString(prefs, NVS_KEY_BAMBU_SERIAL, _bambuSerial, sizeof(_bambuSerial),
+                        BambuConfigRules::serialValid);
+        loadBambuString(prefs, NVS_KEY_BAMBU_CODE, _bambuAccessCode, sizeof(_bambuAccessCode),
+                        BambuConfigRules::accessCodeValid);
+    }
 #endif
 
     // Check if NVS has any SpoolSense config at all
@@ -871,17 +917,6 @@ void ConfigurationManager::getBambuConfig(BambuConfigUpdate& out) const {
 }
 
 #ifndef NATIVE_TEST
-// putString() returns 0 for a failed write and for a stored empty string
-// alike, so a failed clear would read as success. An empty value is stored
-// as "no key" instead: remove() reports its own failure, and loadFromNVS()
-// reads a missing key as empty.
-static bool storeBambuString(Preferences& prefs, const char* key, const char* value) {
-    if (value[0] == '\0') {
-        return !prefs.isKey(key) || prefs.remove(key);
-    }
-    return prefs.putString(key, value) == strlen(value);
-}
-
 bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate& update) {
     // The rules stop at each field's limit, so a field that arrived full and
     // unterminated is refused here instead of being read past its end.
@@ -899,12 +934,23 @@ bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate& update) {
         return false;
     }
 
-    bool ok = prefs.putBool(NVS_KEY_BAMBU_ON, update.enabled != 0) == 1;
-    ok = storeBambuString(prefs, NVS_KEY_BAMBU_HOST, update.host) && ok;
-    ok = storeBambuString(prefs, NVS_KEY_BAMBU_SERIAL, update.serial) && ok;
-    // Skip an empty access code: the page leaves it blank to keep the stored one
-    if (update.access_code[0] != '\0') {
-        ok = storeBambuString(prefs, NVS_KEY_BAMBU_CODE, update.access_code) && ok;
+    // One blob, one write: either all four values change or none do.
+    BambuStored stored;
+    memset(&stored, 0, sizeof(stored));
+    stored.version = BAMBU_STORED_VERSION;
+    stored.cfg.enabled = update.enabled != 0 ? 1 : 0;
+    snprintf(stored.cfg.host, sizeof(stored.cfg.host), "%s", update.host);
+    snprintf(stored.cfg.serial, sizeof(stored.cfg.serial), "%s", update.serial);
+    // An empty access code keeps the stored one: the page leaves it blank.
+    snprintf(stored.cfg.access_code, sizeof(stored.cfg.access_code), "%s",
+             update.access_code[0] != '\0' ? update.access_code : _bambuAccessCode);
+    const bool ok = prefs.putBytes(NVS_KEY_BAMBU_CFG, &stored, sizeof(stored)) == sizeof(stored);
+    memset(&stored, 0, sizeof(stored));
+    if (ok) {
+        // The blob wins on load, so a key that fails to go only wastes space.
+        for (const char* key : {NVS_KEY_BAMBU_ON, NVS_KEY_BAMBU_HOST, NVS_KEY_BAMBU_SERIAL, NVS_KEY_BAMBU_CODE}) {
+            if (prefs.isKey(key)) prefs.remove(key);
+        }
     }
     prefs.end();
 
