@@ -44,7 +44,8 @@ struct BambuUsageRow {
 class BambuGcodeUsage {
 public:
     static constexpr size_t MAX_FILAMENTS = 32;
-    static constexpr size_t LINE_MAX = 256;
+    // Not LINE_MAX: <limits.h> defines that as a macro on the ESP32 toolchain.
+    static constexpr size_t MAX_LINE_LENGTH = 256;
     static constexpr int MAX_LAYERS = 65535;
     // One move never extrudes this much.
     static constexpr double MAX_E_MM = 100000.0;
@@ -82,7 +83,7 @@ public:
                 damaged_ = true;  // gcode is text; a NUL may sit where a marker was
             } else if (lineLen_ == 0 && isBlank(c)) {
                 continue;  // indentation must not use up the line buffer
-            } else if (lineLen_ >= LINE_MAX - 1) {
+            } else if (lineLen_ >= MAX_LINE_LENGTH - 1) {
                 lineLong_ = true;
             } else {
                 line_[lineLen_++] = c;
@@ -144,9 +145,9 @@ private:
     size_t capacity_;
     size_t rowCount_ = 0;
 
-    char line_[LINE_MAX];
+    char line_[MAX_LINE_LENGTH];
     size_t lineLen_ = 0;
-    bool lineLong_ = false;  // characters past LINE_MAX were dropped
+    bool lineLong_ = false;  // characters past MAX_LINE_LENGTH were dropped
 
     float density_[MAX_FILAMENTS] = {};
     float diameter_[MAX_FILAMENTS] = {};
