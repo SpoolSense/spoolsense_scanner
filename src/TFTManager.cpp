@@ -1,5 +1,8 @@
 #include "TFTManager.h"
 #include "TFTPanelCurve.h"
+#ifdef SPOOLSENSE_BAMBU
+#include "BambuScreen.h"
+#endif
 #include "ConfigurationManager.h"
 #include "MemoryDiagnostics.h"
 #include "SharedSPIBus.h"
@@ -366,6 +369,11 @@ void TFTManager::processQueue() {
                 case TFTState::TrayDashboard:
                     rendered = renderTrayDashboard(msg.dashboardState);
                     break;
+#ifdef SPOOLSENSE_BAMBU
+                case TFTState::BambuScreen:
+                    rendered = renderBambuScreen(msg.bambuScreen);
+                    break;
+#endif
             }
             // Commit state only after a successful (guarded) render, so the idle
             // status-bar refresh never paints a header over a screen that failed
@@ -947,6 +955,12 @@ bool TFTManager::renderTrayDashboard(const TrayDashboardState& state) {
     return render240Frame([&](LGFX_Sprite& c, int y) { _dashboard.draw(c, y, state); });
 }
 
+#ifdef SPOOLSENSE_BAMBU
+bool TFTManager::renderBambuScreen(const BambuScreenState& state) {
+    return render240Frame([&](LGFX_Sprite& c, int y) { drawBambuScreenOnSprite(c, y, state); });
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Drawing helpers
 // ---------------------------------------------------------------------------
@@ -1085,6 +1099,18 @@ void TFTManager::showTrayDashboard(const TrayDashboardState& state) {
         Serial.println("TFTManager: Queue full, dropping tray dashboard");
     }
 }
+
+#ifdef SPOOLSENSE_BAMBU
+void TFTManager::showBambuScreen(const BambuScreenState& state) {
+    if (!_messageQueue) return;
+    TFTMessage msg = {};
+    msg.state = TFTState::BambuScreen;
+    msg.bambuScreen = state;
+    if (xQueueSend(_messageQueue, &msg, 0) != pdTRUE) {
+        Serial.println("TFTManager: Queue full, dropping printer screen");
+    }
+}
+#endif
 
 void TFTManager::showSpool(const DisplaySpoolData& spool) {
     showSpoolScanned(spool);

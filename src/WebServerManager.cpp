@@ -259,6 +259,7 @@ bool WebServerManager::begin(bool apMode, uint16_t port) {
 #ifdef SPOOLSENSE_BAMBU
     _server.on("/bambu",               HTTP_GET,  [this]() { handleBambuConfigPage(); });
     _server.on("/api/bambu/config",    HTTP_GET,  [this]() { handleApiGetBambuConfig(); });
+    _server.on("/api/bambu/status",    HTTP_GET,  [this]() { handleApiGetBambuStatus(); });
     registerJsonPost("/api/bambu/config", [this]() { handleApiPostBambuConfig(); });
 #endif
     _server.on("/api/status",          HTTP_GET,  [this]() { handleApiStatus(); });

@@ -103,6 +103,7 @@ private:
     // Bambu direct mode settings (#387), defined in BambuConfigWeb.cpp
     void handleBambuConfigPage();
     void handleApiGetBambuConfig();
+    void handleApiGetBambuStatus();
     void handleApiPostBambuConfig();
 #endif
 

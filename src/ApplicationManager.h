@@ -4,6 +4,9 @@
 #include <cstdint>
 #include "IPrinterStrategy.h"  // for MAX_TOOLS constant
 #include "TrayDashboardTypes.h"
+#ifdef SPOOLSENSE_BAMBU
+#include "BambuScreenTypes.h"
+#endif
 
 #ifdef NATIVE_TEST
   #include "platform/NativePlatform.h"
@@ -33,6 +36,9 @@ enum class AppMessageType {
     KEYPAD_CANCEL,
     TRAY_UPDATE,
     TRAY_ASSIGN,
+#ifdef SPOOLSENSE_BAMBU
+    BAMBU_SCREEN,           // BambuManager: what the printer screen shows has changed
+#endif
 };
 
 enum class AutomationMode : uint8_t {
@@ -286,6 +292,18 @@ private:
     void handleKeypadCancel();
     void handleTrayUpdate();
     void handleTrayAssign();
+#ifdef SPOOLSENSE_BAMBU
+    void handleBambuScreen();
+    // A scan took the screen: give it back to the printer view after the usual delay.
+    void armBambuScreenReturn();
+    // Stages the spool for a tray, once for each time a tag is presented.
+    void stageSpoolForBambu(const char* uid, int32_t spoolmanId, const char* type, int32_t gramsLeft,
+                            const uint8_t* rgb);
+
+    BambuScreenState bambuScreen_ = {};
+    bool bambuScreenReady_ = false;  // the printer has reported at least once
+    char bambuLastScanned_[17] = {0};
+#endif
     bool sendAssignSpool(const char* toolNumber);
     void finishPrint(float gramsUsed, bool canceled);
     void enqueueSpoolmanSync(const SpoolDetectedPayload& spool);

@@ -1,0 +1,294 @@
+#ifdef SPOOLSENSE_BAMBU
+
+#include "BambuRangeReader.h"
+
+#include <cstdarg>
+#include <esp_heap_caps.h>
+
+#include "WebServerManager.h"
+
+bool BambuRangeReader::open(const char* url) {
+    close();
+    if (!url || strlen(url) >= URL_MAX) {
+        fail("link missing or longer than %u characters", static_cast<unsigned>(URL_MAX - 1));
+        return false;
+    }
+    strcpy(url_, url);
+    for (Lane& lane : lanes_) {
+        if (!startLane(lane)) {
+            close();
+            fail("no memory for %u downloads of %u bytes", static_cast<unsigned>(LANES),
+                 static_cast<unsigned>(CHUNK_SIZE));
+            return false;
+        }
+    }
+    open_ = true;
+    failed_ = false;
+    error_[0] = '\0';
+    fileSize_ = bytesFetched_ = requests_ = 0;
+    seek(0, 0);
+    return true;
+}
+
+bool BambuRangeReader::startLane(Lane& lane) {
+    lane.owner = this;
+    lane.busy = lane.quit = false;
+    lane.buffer = static_cast<uint8_t*>(heap_caps_malloc(CHUNK_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    lane.stack = static_cast<StackType_t*>(heap_caps_malloc(LANE_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    lane.tcb = static_cast<StaticTask_t*>(heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    lane.go = xSemaphoreCreateBinary();
+    lane.ready = xSemaphoreCreateBinary();
+    lane.gone = xSemaphoreCreateBinary();
+    if (!lane.buffer || !lane.stack || !lane.tcb || !lane.go || !lane.ready || !lane.gone) return false;
+
+    // The link is a time-limited signed address on a storage host that is
+    // not known in advance. What is read is checked against the zip's CRC.
+    lane.tls.setInsecure();
+    lane.http.setReuse(true);
+    lane.http.setConnectTimeout(10000);
+    lane.http.setTimeout(READ_TIMEOUT_MS);
+    lane.task = xTaskCreateStaticPinnedToCore(laneEntry, "BambuLane", LANE_STACK, &lane, 1, lane.stack, lane.tcb,
+                                              LANE_CORE);
+    return lane.task != nullptr;
+}
+
+void BambuRangeReader::stopLane(Lane& lane) {
+    if (lane.task) {
+        lane.quit = true;
+        xSemaphoreGive(lane.go);
+        xSemaphoreTake(lane.gone, portMAX_DELAY);
+        // The stack and the task record are freed below, so the task must be
+        // parked, not merely about to park, before it is deleted.
+        while (eTaskGetState(lane.task) != eSuspended) vTaskDelay(1);
+        vTaskDelete(lane.task);
+        lane.task = nullptr;
+    }
+    lane.http.end();
+    lane.tls.stop();
+    if (lane.buffer) heap_caps_free(lane.buffer);
+    if (lane.stack) heap_caps_free(lane.stack);
+    if (lane.tcb) heap_caps_free(lane.tcb);
+    if (lane.go) vSemaphoreDelete(lane.go);
+    if (lane.ready) vSemaphoreDelete(lane.ready);
+    if (lane.gone) vSemaphoreDelete(lane.gone);
+    lane.buffer = nullptr;
+    lane.stack = nullptr;
+    lane.tcb = nullptr;
+    lane.go = lane.ready = lane.gone = nullptr;
+}
+
+void BambuRangeReader::close() {
+    quiesce();
+    for (Lane& lane : lanes_) stopLane(lane);
+    open_ = false;
+    data_ = nullptr;
+    len_ = pos_ = 0;
+    rangeLength_ = 0;
+}
+
+void BambuRangeReader::quiesce() {
+    for (Lane& lane : lanes_) {
+        if (!lane.busy) continue;
+        // Bounded by the lane's own connect and read timeouts.
+        xSemaphoreTake(lane.ready, portMAX_DELAY);
+        lane.busy = false;
+    }
+}
+
+void BambuRangeReader::seek(uint32_t offset, uint32_t length) {
+    quiesce();
+    rangeOffset_ = offset;
+    rangeLength_ = length;
+    chunkCount_ = (length + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    nextChunk_ = 0;
+    started_ = false;
+    data_ = nullptr;
+    len_ = pos_ = 0;
+}
+
+size_t BambuRangeReader::readBytes(uint8_t* out, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        const int b = readByte();
+        if (b < 0) break;
+        out[done++] = static_cast<uint8_t>(b);
+    }
+    return done;
+}
+
+bool BambuRangeReader::fetchTail(uint32_t maxLen, const uint8_t** data, size_t* len) {
+    if (failed_ || !open_ || maxLen == 0 || maxLen > CHUNK_SIZE) return false;
+    seek(0, 0);
+    char range[32];
+    snprintf(range, sizeof(range), "bytes=-%lu", static_cast<unsigned long>(maxLen));
+    Lane& lane = lanes_[0];
+    size_t got = 0;
+    requests_++;
+    if (!request(lane, url_, range, 0, &got)) {
+        fail("%s", lane.error);
+        failed_ = true;
+        return false;
+    }
+    fileSize_ = lane.fileSize;
+    bytesFetched_ += got;
+    *data = lane.buffer;
+    *len = got;
+    return true;
+}
+
+void BambuRangeReader::assign(size_t laneIndex, uint32_t chunk) {
+    Lane& lane = lanes_[laneIndex];
+    lane.offset = rangeOffset_ + chunk * static_cast<uint32_t>(CHUNK_SIZE);
+    const uint32_t left = rangeLength_ - chunk * static_cast<uint32_t>(CHUNK_SIZE);
+    lane.length = left < CHUNK_SIZE ? left : static_cast<uint32_t>(CHUNK_SIZE);
+    lane.busy = true;
+    xSemaphoreGive(lane.go);
+}
+
+void BambuRangeReader::laneEntry(void* param) {
+    Lane& lane = *static_cast<Lane*>(param);
+    for (;;) {
+        xSemaphoreTake(lane.go, portMAX_DELAY);
+        if (lane.quit) break;
+        char range[48];
+        snprintf(range, sizeof(range), "bytes=%lu-%lu", static_cast<unsigned long>(lane.offset),
+                 static_cast<unsigned long>(lane.offset + lane.length - 1));
+        size_t got = 0;
+        lane.ok = request(lane, lane.owner->url_, range, lane.length, &got);
+        xSemaphoreGive(lane.ready);
+    }
+    // The reader deletes this task: a task that deletes itself is cleaned up
+    // later by the idle task, after its stack has been freed.
+    xSemaphoreGive(lane.gone);
+    vTaskSuspend(nullptr);
+}
+
+int BambuRangeReader::refill() {
+    if (failed_ || !open_) return FAILED;
+    if (!started_) {
+        started_ = true;
+        if (chunkCount_ == 1) return fetchSingle();
+        for (size_t i = 0; i < LANES && i < chunkCount_; i++) assign(i, static_cast<uint32_t>(i));
+    } else if (chunkCount_ > 1 && nextChunk_ > 0) {
+        // The chunk just used frees its lane for that lane's next chunk.
+        const uint32_t used = nextChunk_ - 1;
+        if (used + LANES < chunkCount_) assign(used % LANES, used + static_cast<uint32_t>(LANES));
+    }
+    if (nextChunk_ >= chunkCount_) return END;
+
+    Lane& lane = lanes_[nextChunk_ % LANES];
+    if (xSemaphoreTake(lane.ready, pdMS_TO_TICKS(LANE_WAIT_MS)) != pdTRUE) {
+        fail("download stalled at chunk %lu of %lu", static_cast<unsigned long>(nextChunk_),
+             static_cast<unsigned long>(chunkCount_));
+        failed_ = true;
+        return FAILED;
+    }
+    lane.busy = false;
+    requests_++;
+    if (!lane.ok) {
+        fail("%s", lane.error);
+        failed_ = true;
+        return FAILED;
+    }
+    if (fileSize_ == 0) fileSize_ = lane.fileSize;
+    bytesFetched_ += lane.length;
+    data_ = lane.buffer;
+    len_ = lane.length;
+    pos_ = 0;
+    nextChunk_++;
+    return data_[pos_++];
+}
+
+int BambuRangeReader::fetchSingle() {
+    Lane& lane = lanes_[0];
+    char range[48];
+    snprintf(range, sizeof(range), "bytes=%lu-%lu", static_cast<unsigned long>(rangeOffset_),
+             static_cast<unsigned long>(rangeOffset_ + rangeLength_ - 1));
+    size_t got = 0;
+    requests_++;
+    if (!request(lane, url_, range, rangeLength_, &got)) {
+        fail("%s", lane.error);
+        failed_ = true;
+        return FAILED;
+    }
+    if (fileSize_ == 0) fileSize_ = lane.fileSize;
+    bytesFetched_ += got;
+    data_ = lane.buffer;
+    len_ = got;
+    pos_ = 0;
+    nextChunk_ = 1;
+    return data_[pos_++];
+}
+
+bool BambuRangeReader::request(Lane& lane, const char* url, const char* range, uint32_t exactLen, size_t* got) {
+    if (WebServerManager::getInstance().otaExclusive()) {
+        laneFail(lane, "stopped for a firmware update");
+        return false;
+    }
+    bool ok = false;
+    const char* wanted[] = {"Content-Range"};
+    if (!lane.http.begin(lane.tls, url)) {
+        laneFail(lane, "bad link");
+        return false;
+    }
+    lane.http.collectHeaders(wanted, 1);
+    lane.http.addHeader("Range", range);
+    const int code = lane.http.GET();
+    const int size = lane.http.getSize();
+    if (code != 206) {
+        // 200 would be the whole file: the server ignored the range.
+        laneFail(lane, "%s answered HTTP %d", range, code);
+    } else if (size <= 0 || static_cast<size_t>(size) > CHUNK_SIZE ||
+               (exactLen != 0 && static_cast<uint32_t>(size) != exactLen)) {
+        laneFail(lane, "%s answered %d bytes", range, size);
+    } else {
+        const String contentRange = lane.http.header("Content-Range");
+        const int slash = contentRange.lastIndexOf('/');
+        if (slash >= 0) lane.fileSize = static_cast<uint32_t>(strtoul(contentRange.c_str() + slash + 1, nullptr, 10));
+
+        // Take what has arrived and wait for the rest: a TLS read with
+        // nothing pending returns at once instead of blocking.
+        WiFiClient* stream = lane.http.getStreamPtr();
+        size_t done = 0;
+        uint32_t lastData = millis();
+        while (done < static_cast<size_t>(size)) {
+            const int available = stream->available();
+            if (available > 0) {
+                const size_t want = static_cast<size_t>(size) - done;
+                const int n = stream->read(lane.buffer + done,
+                                           static_cast<size_t>(available) < want ? static_cast<size_t>(available) : want);
+                if (n <= 0) break;
+                done += static_cast<size_t>(n);
+                lastData = millis();
+            } else if (!stream->connected() || millis() - lastData > READ_TIMEOUT_MS) {
+                break;
+            } else {
+                vTaskDelay(1);
+            }
+        }
+        if (done == static_cast<size_t>(size)) {
+            *got = done;
+            ok = true;
+        } else {
+            laneFail(lane, "%s stalled after %u of %d bytes", range, static_cast<unsigned>(done), size);
+        }
+    }
+    lane.http.end();
+    return ok;
+}
+
+void BambuRangeReader::laneFail(Lane& lane, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(lane.error, sizeof(lane.error), format, args);
+    va_end(args);
+}
+
+void BambuRangeReader::fail(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(error_, sizeof(error_), format, args);
+    va_end(args);
+}
+
+#endif // SPOOLSENSE_BAMBU

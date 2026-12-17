@@ -67,6 +67,18 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       <span style="font-weight:400;font-size:0.9em;">The Bambu firmware was installed over the air on top of it, so later updates will stop fitting. Install the Bambu firmware once over USB to fix this.</span>
     </div>
 
+    <section id="trayCard" class="card hidden" style="margin-bottom:16px">
+      <div class="card-head">
+        <h2 class="card-title" style="font-size:18px">Filaments in the printer</h2>
+        <p class="card-subtitle">What the printer reports for each slot, and the scanned spool linked to it.</p>
+      </div>
+      <div class="card-body">
+        <div id="trayStaged" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;background:#78350f;color:#fde68a"></div>
+        <div id="trayMismatch" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;border:2px solid #f59e0b;color:#fde68a"></div>
+        <div id="trayList"></div>
+      </div>
+    </section>
+
     <section class="card">
       <div class="card-head">
         <h1 class="card-title">Bambu Printer</h1>
@@ -74,6 +86,7 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       </div>
 
       <div class="card-body">
+        <div id="linkStatus" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:16px;font-weight:700;font-size:14px"></div>
         <form id="bambuForm">
           <section>
             <div class="toggle-row" style="margin-bottom:14px">
@@ -148,6 +161,170 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
     }).catch(function() {
       showResult('Could not load the current settings. Reload the page to try again.', 'error');
     });
+
+    function unitName(ams) {
+      if (ams >= 0 && ams <= 3) return 'AMS ' + (ams + 1);
+      if (ams === 33) return 'AMS 3P';
+      if (ams === 254 || ams === 255) return 'External';
+      return 'Unit ' + ams;
+    }
+
+    function clock(seconds) {
+      var s = Math.max(0, Math.floor(Number(seconds) || 0));
+      return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
+    }
+
+    function trayPart(row, cls, text) {
+      var part = document.createElement('span');
+      part.className = cls;
+      part.textContent = text;
+      row.appendChild(part);
+      return part;
+    }
+
+    // What the printer is feeding from now, only while a print runs, and the
+    // grams that tray has used so far when the scanner has counted them.
+    function trayUse(tray, print) {
+      var busy = print && (print.phase === 'fetching' || print.phase === 'tracking');
+      if (!busy || !tray.active) return null;
+      var used = null;
+      (print.trays || []).forEach(function(t) {
+        if (t.ams === tray.ams && t.slot === tray.slot && typeof t.grams === 'number') used = t.grams;
+      });
+      return { grams: used };
+    }
+
+    function validColor(c) { return /^[0-9A-Fa-f]{6}$/.test(c || ''); }
+
+    // The linked spool differs from what the printer has set. Only a present
+    // tray can be flagged, and only the two flags the page knows count.
+    function trayFlags(tray) {
+      var flags = [];
+      if (!tray.present || !tray.mismatch || !tray.mismatch.length) return flags;
+      if (tray.mismatch.indexOf('material') !== -1) flags.push('material');
+      if (tray.mismatch.indexOf('color') !== -1) flags.push('color');
+      return flags;
+    }
+
+    function trayWarning(tray, flags) {
+      var lines = [];
+      if (flags.indexOf('material') !== -1) {
+        lines.push(tray.type && tray.spool_type
+          ? 'the printer has ' + tray.type + ' set, the spool is ' + tray.spool_type
+          : "the printer's material differs from the spool's");
+      }
+      if (flags.indexOf('color') !== -1) lines.push("the printer's colour differs from the spool's");
+      return '! ' + lines.map(function(l) { return 'Check: ' + l; }).join('. ');
+    }
+
+    function trayRow(tray, print) {
+      var row = document.createElement('div');
+      row.className = 'tray-row';
+      row.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 0;border-top:1px solid var(--border)';
+      if (!tray.present) row.style.opacity = '0.5';
+
+      var swatch = document.createElement('span');
+      swatch.className = 'tray-swatch';
+      swatch.style.cssText = 'flex:none;width:22px;height:22px;border-radius:50%;box-sizing:border-box;border:2px solid #9ca3af';
+      if (tray.present && validColor(tray.color)) swatch.style.background = '#' + tray.color;
+      swatch.setAttribute('title', 'Printer colour');
+      row.appendChild(swatch);
+      if (tray.present && tray.uid && validColor(tray.spool_color)) {
+        var spoolSwatch = document.createElement('span');
+        spoolSwatch.className = 'tray-spool-swatch';
+        spoolSwatch.style.cssText = swatch.style.cssText;
+        spoolSwatch.style.background = '#' + tray.spool_color;
+        spoolSwatch.setAttribute('title', 'Spool colour');
+        row.appendChild(spoolSwatch);
+        trayPart(row, 'tray-swatch-caption', 'printer / spool').style.cssText = 'font-size:11px;color:var(--muted)';
+      }
+
+      trayPart(row, 'tray-slot', 'Slot ' + tray.slot).style.fontWeight = '700';
+      if (tray.present) trayPart(row, 'tray-type', tray.type ? tray.type : 'Unknown filament');
+
+      var use = trayUse(tray, print);
+      if (use) {
+        var badge = trayPart(row, 'tray-badge', 'Printing');
+        badge.style.cssText = 'background:#14532d;color:#bbf7d0;border-radius:8px;padding:2px 8px;font-size:12px;font-weight:700';
+        if (use.grams !== null) trayPart(row, 'tray-used', 'used ' + use.grams.toFixed(1) + ' g');
+      }
+
+      var spool = 'Empty';
+      if (tray.present) {
+        if (!tray.uid) spool = 'No spool scanned';
+        else if (typeof tray.grams_left === 'number' && tray.grams_left >= 0) spool = Math.round(tray.grams_left) + ' g left';
+        else spool = 'Spool linked';
+      }
+      var spoolEl = trayPart(row, 'tray-spool', spool);
+      spoolEl.style.cssText = 'margin-left:auto;color:var(--muted);font-size:14px';
+
+      var flags = trayFlags(tray);
+      if (flags.length) {
+        var warn = trayPart(row, 'tray-warn', trayWarning(tray, flags));
+        warn.style.cssText = 'flex-basis:100%;color:#fde68a;font-size:13px;font-weight:700;border-left:3px solid #f59e0b;padding-left:8px';
+      }
+      return row;
+    }
+
+    // Rebuilds the list from the answer. Text only: tray types come from the
+    // printer, so nothing from the answer is ever parsed as markup.
+    function renderTrays(st) {
+      var card = document.getElementById('trayCard');
+      var trays = st && st.printer_trays;
+      if (!trays || !trays.length) { card.classList.add('hidden'); return; }
+
+      var staged = document.getElementById('trayStaged');
+      if (st.staged) {
+        staged.textContent = 'Scanned ' + (st.staged.type ? st.staged.type + ' ' : '') +
+          'spool: put it in a tray now (' + clock(st.staged.seconds_left) + ' left)';
+        staged.classList.remove('hidden');
+      } else {
+        staged.classList.add('hidden');
+      }
+
+      var flagged = trays.filter(function(t) { return trayFlags(t).length > 0; }).length;
+      var summary = document.getElementById('trayMismatch');
+      if (flagged) {
+        summary.textContent = '! ' + (flagged === 1 ? '1 tray does not match its spool'
+                                                    : flagged + ' trays do not match their spools');
+        summary.classList.remove('hidden');
+      } else {
+        summary.classList.add('hidden');
+      }
+
+      var list = document.getElementById('trayList');
+      list.textContent = '';
+      var unit = null;
+      trays.forEach(function(tray) {
+        if (tray.ams !== unit) {
+          unit = tray.ams;
+          var head = document.createElement('div');
+          head.className = 'tray-unit';
+          head.textContent = unitName(unit);
+          head.style.cssText = 'margin-top:12px;font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)';
+          list.appendChild(head);
+        }
+        list.appendChild(trayRow(tray, st.print));
+      });
+      card.classList.remove('hidden');
+    }
+
+    var STATUS_COLORS = { good: ['#14532d', '#bbf7d0'], waiting: ['#1e3a8a', '#bfdbfe'], problem: ['#7f1d1d', '#fecaca'] };
+
+    function refreshLinkStatus() {
+      api('/api/bambu/status').then(function(st) {
+        renderTrays(st);
+        var box = document.getElementById('linkStatus');
+        var colors = STATUS_COLORS[st.level];
+        if (!colors) { box.classList.add('hidden'); return; }
+        box.textContent = st.text;
+        box.style.background = colors[0];
+        box.style.color = colors[1];
+        box.classList.remove('hidden');
+      }).catch(function() {});
+    }
+    refreshLinkStatus();
+    setInterval(refreshLinkStatus, 5000);
 
     var HOST_FORMAT = 'Printer host must be a name or IP address, without http:// or a port (max 63 characters)';
     var HOST_NOT_AN_IP = 'That is not a complete IP address. It needs four numbers from 0 to 255 with dots between them, like 192.168.1.82.';

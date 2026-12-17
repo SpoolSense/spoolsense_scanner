@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include "TrayDashboardTypes.h"
+#ifdef SPOOLSENSE_BAMBU
+#include "BambuScreenTypes.h"
+#endif
 
 // Spool data passed to the display — enough for both LCD text and TFT graphics.
 struct DisplaySpoolData {
@@ -35,6 +38,11 @@ public:
 
     // Bambu AMS tray dashboard
     virtual void showTrayDashboard(const TrayDashboardState& state) {}
+
+#ifdef SPOOLSENSE_BAMBU
+    // Bambu direct mode: the printer's trays, the linked spools and the running print
+    virtual void showBambuScreen(const BambuScreenState& state) {}
+#endif
 
     // Screen timeout
     virtual void setScreenTimeoutMs(uint32_t timeoutMs) = 0;
