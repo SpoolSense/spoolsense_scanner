@@ -168,6 +168,21 @@ static int httpPost(const char* path, const char* body, String& response) {
     return code;
 }
 
+static int httpPut(const char* path, const char* body, String& response) {
+    const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
+    char url[256];
+    snprintf(url, sizeof(url), "%s%s", baseUrl, path);
+    spoolmanHttp.begin(spoolmanClient, url);
+    spoolmanHttp.setReuse(false);
+    spoolmanHttp.addHeader("Content-Type", "application/json");
+    int code = spoolmanHttp.PUT(body);
+    if (code > 0) {
+        response = spoolmanHttp.getString();
+    }
+    spoolmanHttp.end();
+    return code;
+}
+
 static int httpPatch(const char* path, const char* body, String& response) {
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     char url[256];
@@ -2108,16 +2123,27 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
 
-    // PATCH with new remaining weight
-    JsonDocument patchDoc;
-    patchDoc["remaining_weight"] = newRemaining;
+    // Spoolman's use endpoint subtracts on the server, so a change made by
+    // something else between the GET above and this call is not overwritten,
+    // and it sets the spool's first and last used dates. The GET still caps
+    // the amount at what is left, as before.
+    JsonDocument useDoc;
+    useDoc["use_weight"] = deduction;
     String body;
-    serializeJson(patchDoc, body);
+    serializeJson(useDoc, body);
 
-    code = httpPatch(path, body.c_str(), response);
+    char usePath[72];
+    snprintf(usePath, sizeof(usePath), "/api/v1/spool/%d/use", spoolId);
+    code = httpPut(usePath, body.c_str(), response);
     xSemaphoreGive(httpMutex_);
 
     if (code == 200) {
+        // What Spoolman says is left now, for the log; it may differ from the
+        // estimate when the spool changed in between.
+        JsonDocument after;
+        if (!deserializeJson(after, response) && !after["remaining_weight"].isNull()) {
+            newRemaining = after["remaining_weight"] | newRemaining;
+        }
         Serial.printf("SpoolmanManager: Deducted %.1fg from spool %d (%.1fg -> %.1fg)\n",
                       deduction, spoolId, currentRemaining, newRemaining);
         LogBuffer::getInstance().logPrintf("Spoolman: Deducted %.1fg from spool %d\n", deduction, spoolId);
@@ -2128,7 +2154,7 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return deduction;
     }
 
-    Serial.printf("SpoolmanManager: deductFromSpoolman — PATCH failed (HTTP %d)\n", code);
+    Serial.printf("SpoolmanManager: deductFromSpoolman — use failed (HTTP %d)\n", code);
     LogBuffer::getInstance().logPrintf("ERROR: Spoolman deduction failed, HTTP %d\n", code);
     return 0.0f;
 }
