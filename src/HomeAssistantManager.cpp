@@ -19,7 +19,6 @@
   #include <Arduino.h>
   #include <WiFi.h>
   #include <ArduinoJson.h>
-  #include <json.hpp>
 
   #include <esp_heap_caps.h>
   #include "NFCManager.h"
@@ -33,119 +32,7 @@
 #include <cstring>
 
 #ifndef NATIVE_TEST
-using namespace io;
-using namespace json;
-
-struct ParsedHACommandPayload {
-    char uid[32];
-    char filament_type[16];
-    char color[16];
-    char manufacturer[64];
-    float initial_weight_g;
-    float remaining_g;
-    int32_t spoolman_id;
-    bool has_uid;
-    bool has_filament_type;
-    bool has_color;
-    bool has_manufacturer;
-    bool has_initial_weight_g;
-    bool has_remaining_g;
-    bool has_spoolman_id;
-};
-
-static void initParsedHACommandPayload(ParsedHACommandPayload& out) {
-    memset(&out, 0, sizeof(out));
-    out.initial_weight_g = 0.0f;
-    out.remaining_g = 0.0f;
-    out.spoolman_id = -1;
-}
-
-static bool readStringValue(json_reader& reader, char* out, size_t outSize) {
-    if (out == nullptr || outSize == 0) return false;
-    out[0] = '\0';
-    json_node_type node = reader.node_type();
-    if (node != json_node_type::value &&
-        node != json_node_type::value_part &&
-        node != json_node_type::end_value_part) {
-        return false;
-    }
-
-    size_t written = 0;
-    auto append = [&]() {
-        const char* value = reader.value();
-        if (value == nullptr) return;
-        while (*value != '\0' && written + 1 < outSize) {
-            out[written++] = *value++;
-        }
-        out[written] = '\0';
-    };
-
-    append();
-    if (node == json_node_type::value_part) {
-        while (reader.read()) {
-            json_node_type next = reader.node_type();
-            if (next != json_node_type::value_part &&
-                next != json_node_type::end_value_part) {
-                return written > 0;
-            }
-            append();
-            if (next == json_node_type::end_value_part) {
-                break;
-            }
-        }
-    }
-    return written > 0;
-}
-
-static bool parseHACommandPayload(const char* payload, ParsedHACommandPayload& out) {
-    initParsedHACommandPayload(out);
-    const_buffer_stream stm((const uint8_t*)payload, strlen(payload));
-    json_reader reader(stm);
-
-    if (!reader.read() || reader.node_type() != json_node_type::object) {
-        return false;
-    }
-    const unsigned rootDepth = reader.depth();
-
-    while (reader.read()) {
-        if (reader.node_type() == json_node_type::end_object && reader.depth() == rootDepth) {
-            return true;
-        }
-        if (reader.node_type() != json_node_type::field || reader.depth() != rootDepth) {
-            continue;
-        }
-        const char* field = reader.value();
-        if (!reader.read()) {
-            return false;
-        }
-
-        if (strcmp(field, "uid") == 0) {
-            out.has_uid = readStringValue(reader, out.uid, sizeof(out.uid));
-        } else if (strcmp(field, "filament_type") == 0) {
-            out.has_filament_type = readStringValue(reader, out.filament_type, sizeof(out.filament_type));
-        } else if (strcmp(field, "color") == 0) {
-            out.has_color = readStringValue(reader, out.color, sizeof(out.color));
-        } else if (strcmp(field, "manufacturer") == 0) {
-            out.has_manufacturer = readStringValue(reader, out.manufacturer, sizeof(out.manufacturer));
-        } else if (strcmp(field, "initial_weight_g") == 0 &&
-                   reader.node_type() == json_node_type::value &&
-                   (reader.value_type() == json_value_type::real || reader.value_type() == json_value_type::integer)) {
-            out.initial_weight_g = static_cast<float>(reader.value_real());
-            out.has_initial_weight_g = true;
-        } else if (strcmp(field, "remaining_g") == 0 &&
-                   reader.node_type() == json_node_type::value &&
-                   (reader.value_type() == json_value_type::real || reader.value_type() == json_value_type::integer)) {
-            out.remaining_g = static_cast<float>(reader.value_real());
-            out.has_remaining_g = true;
-        } else if (strcmp(field, "spoolman_id") == 0 &&
-                   reader.node_type() == json_node_type::value &&
-                   reader.value_type() == json_value_type::integer) {
-            out.spoolman_id = static_cast<int32_t>(reader.value_int());
-            out.has_spoolman_id = true;
-        }
-    }
-    return true;
-}
+#include "HACommandPayload.h"
 #endif
 
 HomeAssistantManager& HomeAssistantManager::getInstance() {

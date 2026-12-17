@@ -7,6 +7,14 @@ CFLAGS = -std=c11 -DNATIVE_TEST -I../../lib/openprinttag -I../../lib/opentag3d
 OPT_OBJS = openprinttag_lib.o cbor_native.o
 OT3D_OBJS = opentag3d_lib.o
 
+# ArduinoJson for native tests: the release single header, pinned and checked.
+# PlatformIO's copy is not there on a fresh checkout (CI), so fetch it once.
+ARDUINOJSON_VERSION = 7.4.3
+ARDUINOJSON_SHA256 = ab5fbb8268b846b5f4bc5a5fee11bb2c96f7b8b846f5bef6540afb6a9cc76a5b
+ARDUINOJSON_H = .deps/ArduinoJson.h
+JSON_CXXFLAGS = -I.deps
+JSON_TESTS = test_ha_command_payload
+
 PYTHON ?= python3
 FWB_SRCS = test_firmware_build.cpp ../../src/FirmwareBuildInfo.cpp
 FWB_DEPS = $(FWB_SRCS) ../../src/FirmwareBuildInfo.h
@@ -16,7 +24,7 @@ FWB_VARIANTS = test_firmware_build test_firmware_build_xiao test_firmware_build_
 
 .PHONY: all clean test test_deduction_manager_compile
 
-all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
+all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(JSON_TESTS) $(FWB_VARIANTS)
 
 openprinttag_lib.o: ../../lib/openprinttag/openprinttag_lib.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -75,6 +83,17 @@ test_raw_write_slot: test_raw_write_slot.cpp ../../src/RawWriteSlot.h ../../src/
 test_ndef_mime_builder: test_ndef_mime_builder.cpp ../../src/NdefMimeBuilder.h
 	$(CXX) $(CXXFLAGS) -o $@ test_ndef_mime_builder.cpp
 
+$(ARDUINOJSON_H):
+	mkdir -p .deps
+	curl -sSLf -o $@.tmp https://github.com/bblanchon/ArduinoJson/releases/download/v$(ARDUINOJSON_VERSION)/ArduinoJson-v$(ARDUINOJSON_VERSION).h
+	echo "$(ARDUINOJSON_SHA256)  $@.tmp" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+	mv $@.tmp $@
+
+HA_DEPS = test_ha_command_payload.cpp test_helpers.h ../../src/HACommandPayload.h $(ARDUINOJSON_H)
+
+test_ha_command_payload: $(HA_DEPS)
+	$(CXX) $(CXXFLAGS) $(JSON_CXXFLAGS) -o $@ test_ha_command_payload.cpp
+
 test_firmware_build: $(FWB_DEPS)
 	$(CXX) $(CXXFLAGS) -DEXPECT_BOARD=\"esp32dev\" -o $@ $(FWB_SRCS)
 
@@ -96,7 +115,7 @@ test_firmware_build_s3devkitc: $(FWB_DEPS)
 test_firmware_build_s3zero: $(FWB_DEPS)
 	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_ZERO=1 -DEXPECT_BOARD=\"esp32s3zero\" -o $@ $(FWB_SRCS)
 
-test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS)
+test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(JSON_TESTS) $(FWB_VARIANTS)
 	@echo ""
 	@echo "=== Running PrinterManager tests ==="
 	@./test_printer_manager
@@ -143,6 +162,9 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@echo "=== Running raw write slot tests ==="
 	@./test_raw_write_slot
 	@echo ""
+	@echo "=== Running HA command payload tests ==="
+	@./test_ha_command_payload
+	@echo ""
 	@echo "=== Running firmware build info tests ==="
 	@./test_firmware_build
 	@./test_firmware_build_xiao
@@ -159,4 +181,5 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 clean:
 	rm -f test_printer_manager test_opt_ndef_bounds test_diagnostics \
 	      test_tft_landscape_layout test_tigertag_parser test_bambutag_parser \
-	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(FWB_VARIANTS) *.o
+	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot $(JSON_TESTS) $(FWB_VARIANTS) *.o
+	rm -rf .deps
