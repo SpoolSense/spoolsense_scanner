@@ -2095,8 +2095,12 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
 
+    // Only remaining_weight is read, so the filament, vendor and extra fields
+    // are not kept on the heap.
+    JsonDocument weightOnly;
+    weightOnly["remaining_weight"] = true;
     JsonDocument doc;
-    if (deserializeJson(doc, response)) {
+    if (deserializeJson(doc, response, DeserializationOption::Filter(weightOnly))) {
         xSemaphoreGive(httpMutex_);
         return 0.0f;
     }
@@ -2109,6 +2113,7 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
     float currentRemaining = doc["remaining_weight"] | 0.0f;
+    doc.clear();
     float deduction = (grams > currentRemaining) ? currentRemaining : grams;
     float newRemaining = currentRemaining - deduction;
     if (newRemaining < 0.0f) newRemaining = 0.0f;
@@ -2141,7 +2146,8 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         // What Spoolman says is left now, for the log; it may differ from the
         // estimate when the spool changed in between.
         JsonDocument after;
-        if (!deserializeJson(after, response) && !after["remaining_weight"].isNull()) {
+        if (!deserializeJson(after, response, DeserializationOption::Filter(weightOnly)) &&
+            !after["remaining_weight"].isNull()) {
             newRemaining = after["remaining_weight"] | newRemaining;
         }
         Serial.printf("SpoolmanManager: Deducted %.1fg from spool %d (%.1fg -> %.1fg)\n",
