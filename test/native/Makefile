@@ -12,11 +12,12 @@ FWB_SRCS = test_firmware_build.cpp ../../src/FirmwareBuildInfo.cpp
 FWB_DEPS = $(FWB_SRCS) ../../src/FirmwareBuildInfo.h
 FWB_VARIANTS = test_firmware_build test_firmware_build_xiao test_firmware_build_c6 \
                test_firmware_build_c5 test_firmware_build_c3 \
-               test_firmware_build_s3devkitc test_firmware_build_s3zero
+               test_firmware_build_s3devkitc test_firmware_build_s3devkitc_bambu \
+               test_firmware_build_s3zero
 
 .PHONY: all clean test test_deduction_manager_compile
 
-all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor
+all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_config_rules
 
 openprinttag_lib.o: ../../lib/openprinttag/openprinttag_lib.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -96,6 +97,10 @@ test_firmware_build_c3: $(FWB_DEPS)
 test_firmware_build_s3devkitc: $(FWB_DEPS)
 	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_DEVKITC=1 -DEXPECT_BOARD=\"esp32s3devkitc\" -o $@ $(FWB_SRCS)
 
+# Same flags as [env:esp32s3devkitc_bambu]: the plain S3 board flags stay set.
+test_firmware_build_s3devkitc_bambu: $(FWB_DEPS)
+	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_DEVKITC=1 -DBOARD_HAS_PSRAM=1 -DSPOOLSENSE_BAMBU=1 -DEXPECT_BOARD=\"esp32s3devkitc_bambu\" -o $@ $(FWB_SRCS)
+
 test_firmware_build_s3zero: $(FWB_DEPS)
 	$(CXX) $(CXXFLAGS) -DBOARD_ESP32_S3=1 -DBOARD_S3_ZERO=1 -DEXPECT_BOARD=\"esp32s3zero\" -o $@ $(FWB_SRCS)
 
@@ -123,7 +128,10 @@ test_bambu_report: test_bambu_report.cpp ../../src/BambuReport.h ../../src/Bambu
 test_bambu_print_monitor: test_bambu_print_monitor.cpp ../../src/BambuPrintMonitor.h ../../src/BambuReport.h ../../src/BambuJsonScan.h ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_print_monitor.cpp
 
-test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor
+test_bambu_config_rules: test_bambu_config_rules.cpp ../../src/BambuConfigRules.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_config_rules.cpp
+
+test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_config_rules
 	@echo ""
 	@echo "=== Running PrinterManager tests ==="
 	@./test_printer_manager
@@ -180,6 +188,7 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@./test_bambu_json_scan
 	@./test_bambu_report
 	@./test_bambu_print_monitor
+	@./test_bambu_config_rules
 	@echo ""
 	@echo "=== Running firmware build info tests ==="
 	@./test_firmware_build
@@ -188,13 +197,18 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@./test_firmware_build_c5
 	@./test_firmware_build_c3
 	@./test_firmware_build_s3devkitc
+	@./test_firmware_build_s3devkitc_bambu
 	@./test_firmware_build_s3zero
 	@echo ""
 	@echo "=== Running git commit bake tests ==="
 	@$(PYTHON) -B test_bake_git_commit.py
 	@echo ""
+	@echo "=== Running build script tests ==="
+	@$(PYTHON) -B test_gen_gzip_assets.py
+	@$(PYTHON) -B test_check_flash_budget.py
+	@echo ""
 
 clean:
 	rm -f test_printer_manager test_opt_ndef_bounds test_diagnostics \
 	      test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser \
-	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) *.o test_bambu_json_scan test_bambu_report test_bambu_print_monitor
+	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) *.o test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_config_rules

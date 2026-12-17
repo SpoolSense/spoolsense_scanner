@@ -8,10 +8,21 @@
 // Short git commit baked in at build time, or "unknown".
 const char* firmwareBuildCommit();
 
+// The Bambu direct mode build exists for one board only. Its id below is tied
+// to that board, so the flag on any other env would report the wrong image.
+#if defined(SPOOLSENSE_BAMBU) && !defined(BOARD_S3_DEVKITC)
+#error "SPOOLSENSE_BAMBU is only supported on the esp32s3devkitc_bambu env"
+#endif
+
 // PlatformIO env name; the OTA page downloads spoolsense_scanner_<board>.bin
 // by this string. XIAO must precede BOARD_ESP32_C6: its env defines both.
+// SPOOLSENSE_BAMBU must precede BOARD_S3_DEVKITC for the same reason: its env
+// keeps the plain S3 board flags, and an update must never hand it the plain
+// S3 image.
 inline const char* firmwareBoardName() {
-#if defined(BOARD_SEEED_XIAO_ESP32_C6)
+#if defined(SPOOLSENSE_BAMBU)
+    return "esp32s3devkitc_bambu";
+#elif defined(BOARD_SEEED_XIAO_ESP32_C6)
     return "seeed_xiao_esp32c6";
 #elif defined(BOARD_ESP32_C6)
     return "esp32c6";

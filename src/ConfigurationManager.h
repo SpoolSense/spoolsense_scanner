@@ -4,8 +4,17 @@
 #include <cstdint>
 #include <cstddef>
 
+// Every board defaults to the same mDNS name, so two scanners on one network
+// collide. The Bambu direct mode build sits next to a regular scanner by
+// design and takes its own default.
+#ifdef SPOOLSENSE_BAMBU
+#define DEFAULT_HOSTNAME "spoolsense-bambu"
+#else
+#define DEFAULT_HOSTNAME "spoolsense"
+#endif
+
 // Sanitize hostname in-place: lowercase alphanum + hyphens, no leading/trailing
-// hyphens, falls back to "spoolsense" if empty. cap = buffer size including null.
+// hyphens, falls back to DEFAULT_HOSTNAME if empty. cap = buffer size including null.
 void sanitizeHostname(char* buf, size_t cap);
 
 #ifndef FIRMWARE_VERSION
@@ -59,6 +68,17 @@ struct ConfigUpdate {
     uint8_t nfc_pins[6];      // NFC reader pin overrides (NfcPinId order); 0xFF = board default (#201)
 };
 
+#ifdef SPOOLSENSE_BAMBU
+// Bambu direct mode printer link (#387). Kept out of ConfigUpdate: that struct
+// is the /api/config contract shared by every build.
+struct BambuConfigUpdate {
+    uint8_t enabled;
+    char host[64];         // printer host name or IPv4 address, max 63 chars
+    char serial[32];       // printer serial number, max 31 chars
+    char access_code[16];  // LAN access code, max 15 chars; empty on save = keep the stored one
+};
+#endif
+
 class ConfigurationManager {
 public:
     static ConfigurationManager& getInstance();
@@ -91,7 +111,7 @@ public:
     // NFC reader selection (NVS, default "pn5180")
     const char* getNfcReader() const;
 
-    // mDNS / WiFi hostname (NVS, default "spoolsense")
+    // mDNS / WiFi hostname (NVS, default DEFAULT_HOSTNAME)
     const char* getHostname() const;
 
     // Optional hardware features (compile-time default, overridable via NVS)
@@ -127,6 +147,28 @@ public:
     // Web config support
     void getCurrentConfig(ConfigUpdate& out) const;
     bool saveToNVS(const ConfigUpdate& update);
+
+#ifdef SPOOLSENSE_BAMBU
+    // Bambu direct mode printer link (#387). isBambuEnabled() is true only
+    // when the switch is on AND host, serial and access code are all present,
+    // so the link never starts half-configured. The strings are empty when
+    // unset. Values are read once at boot; a save applies on the reboot that
+    // follows it.
+    bool isBambuEnabled() const;
+    const char* getBambuHost() const;
+    const char* getBambuSerial() const;
+    // Secret: never log it and never return it from an API.
+    const char* getBambuAccessCode() const;
+
+    // Settings page support. getBambuConfig() reports the raw switch and
+    // leaves access_code empty; hasBambuAccessCode() says whether one is stored.
+    void getBambuConfig(BambuConfigUpdate& out) const;
+    bool hasBambuAccessCode() const;
+    // Refuses (returns false, writes nothing) when a field breaks
+    // BambuConfigRules or when enabling would leave the link without a host,
+    // serial or access code.
+    bool saveBambuToNVS(const BambuConfigUpdate& update);
+#endif
 
 private:
     ConfigurationManager() = default;
@@ -164,7 +206,7 @@ private:
     char _nfcReader[8] = "pn5180";
 
     // mDNS / WiFi hostname
-    char _hostname[33] = "spoolsense";
+    char _hostname[33] = DEFAULT_HOSTNAME;
 
     // Optional hardware features
     bool _lcdEnabled = false;
@@ -185,6 +227,13 @@ private:
     uint8_t _ledPin = LED_PIN_DEFAULT;  // 0xFF = use board default (PIN_STATUS_LED)
     uint8_t _nfcPins[6] = { LED_PIN_DEFAULT, LED_PIN_DEFAULT, LED_PIN_DEFAULT,
                             LED_PIN_DEFAULT, LED_PIN_DEFAULT, LED_PIN_DEFAULT };
+
+#ifdef SPOOLSENSE_BAMBU
+    bool _bambuEnabled = false;
+    char _bambuHost[64] = {0};
+    char _bambuSerial[32] = {0};
+    char _bambuAccessCode[16] = {0};
+#endif
 
     bool _initialized = false;
 };

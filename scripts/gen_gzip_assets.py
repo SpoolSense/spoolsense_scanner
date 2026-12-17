@@ -8,6 +8,12 @@ src/*HTML.h / src/Shared*.h (edit those); this script parses each
 FIRMWARE_VERSION splices the same way the C compiler concatenates them — gzips
 the result, and writes one generated header, src/gen/WebAssetsGz.h.
 
+A declaration may wrap some of its literals in `#ifdef FLAG ... #endif` for a
+flag listed in VARIANT_FLAGS. NAME_GZ then leaves the wrapped part out and a
+second array, NAME_<suffix>_GZ, carries it; the firmware picks one with the
+same #ifdef. Both are always generated, so the header is identical for every
+env, and the array a build never references is not linked into it.
+
 The generated header is git-ignored and rewritten only when its content
 changes, so unchanged assets don't trigger a recompile.
 
@@ -35,23 +41,48 @@ OUT_HEADER = os.path.join(GEN_DIR, "WebAssetsGz.h")
 # and don't match this pattern, so they're left alone.
 DECL_RE = re.compile(r"const\s+char\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*PROGMEM\s*=\s*")
 
+# Build flag -> array name suffix for the copy of an asset that includes the
+# literals wrapped in `#ifdef <flag>`. A flag that is not listed fails the
+# build: silently dropping or keeping the wrapped part would be worse.
+VARIANT_FLAGS = {"SPOOLSENSE_BAMBU": "BAMBU"}
 
-def reconstruct_literal(text, start, version):
-    """Walk the C string-concatenation expression after `... = ` and return the
-    logical bytes: raw-string literals contribute their inner content, bare
-    `FIRMWARE_VERSION` tokens contribute the version string."""
+IFDEF_RE = re.compile(r"#\s*ifdef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+ENDIF_RE = re.compile(r"#\s*endif\s*$")
+
+
+def parse_declaration(text, start, version):
+    """Walk the C string-concatenation expression after `... = ` and return
+    [(flag, string), ...]: raw-string literals contribute their inner content,
+    bare `FIRMWARE_VERSION` tokens contribute the version string. flag is None,
+    or the VARIANT_FLAGS name of the `#ifdef` block the piece sits in."""
     i = start
     n = len(text)
     parts = []
+    flag = None
     while i < n:
         c = text[i]
         if c.isspace():
             i += 1
             continue
         if c == ";":
-            break
+            if flag is not None:
+                raise ValueError("#ifdef %s is not closed before the asset ends" % flag)
+            return parts
+        if c == "#":
+            eol = text.find("\n", i)
+            eol = n if eol < 0 else eol
+            line = text[i:eol].rstrip()
+            opened = IFDEF_RE.match(line)
+            if opened and flag is None and opened.group(1) in VARIANT_FLAGS:
+                flag = opened.group(1)
+            elif ENDIF_RE.match(line) and flag is not None:
+                flag = None
+            else:
+                raise ValueError("unsupported directive in asset: %r" % line)
+            i = eol
+            continue
         if text.startswith("FIRMWARE_VERSION", i):
-            parts.append(version)
+            parts.append((flag, version))
             i += len("FIRMWARE_VERSION")
             continue
         if c == "R" and i + 1 < n and text[i + 1] == '"':
@@ -59,13 +90,36 @@ def reconstruct_literal(text, start, version):
             delim = text[i + 2:open_paren]
             closer = ")" + delim + '"'
             end = text.index(closer, open_paren + 1)
-            parts.append(text[open_paren + 1:end])
+            parts.append((flag, text[open_paren + 1:end]))
             i = end + len(closer)
             continue
         raise ValueError(
             "unexpected token building asset near: %r" % text[i:i + 24]
         )
-    return "".join(parts)
+    raise ValueError("asset declaration has no terminating ';'")
+
+
+def render_parts(parts, flags=()):
+    """The asset text a build with these flags defined would compile."""
+    return "".join(s for flag, s in parts if flag is None or flag in flags)
+
+
+def gzip_text(content):
+    return gzip.compress(content.encode("utf-8"), compresslevel=9, mtime=0)
+
+
+def assets_from_text(text, version):
+    """[(NAME, gzipped_bytes), ...] for the string assets declared in one file:
+    the plain asset, then one NAME_<suffix> copy per flag it uses."""
+    assets = []
+    for m in DECL_RE.finditer(text):
+        name = m.group(1)
+        parts = parse_declaration(text, m.end(), version)
+        assets.append((name, gzip_text(render_parts(parts))))
+        for flag in sorted({f for f, _ in parts if f is not None}):
+            assets.append(("%s_%s" % (name, VARIANT_FLAGS[flag]),
+                           gzip_text(render_parts(parts, (flag,)))))
+    return assets
 
 
 def collect_assets(version):
@@ -77,11 +131,11 @@ def collect_assets(version):
         path = os.path.join(SRC_DIR, fname)
         with open(path, "r", encoding="utf-8") as fh:
             text = fh.read()
-        for m in DECL_RE.finditer(text):
-            name = m.group(1)
-            content = reconstruct_literal(text, m.end(), version)
-            gz = gzip.compress(content.encode("utf-8"), compresslevel=9, mtime=0)
-            assets.append((name, gz))
+        assets.extend(assets_from_text(text, version))
+    names = [name for name, _ in assets]
+    for name in names:
+        if names.count(name) > 1:
+            raise ValueError("asset %s is generated twice" % name)
     return assets
 
 

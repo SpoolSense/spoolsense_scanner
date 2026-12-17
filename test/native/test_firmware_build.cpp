@@ -83,8 +83,8 @@ int main() {
     char boot[96];
     n = formatFirmwareLine(boot, sizeof(boot), "1.11.4",
                            "0123456789abcdef0123456789abcdef01234567",
-                           "seeed_xiao_esp32c6");
-    CHECK(n == 79 && n < 96 && std::strlen(boot) == 79,
+                           "esp32s3devkitc_bambu");
+    CHECK(n == 81 && n < 96 && std::strlen(boot) == 81,
           "boundary: worst-case boot line fits in 96");
 
     // formatLogsWithIdentity: /logs must always start with the identity line.
@@ -151,8 +151,8 @@ int main() {
         biglog[sizeof(biglog) - 1] = '\0';
         n = formatLogsWithIdentity(worst, sizeof(worst), "1.11.4",
                                    "0123456789abcdef0123456789abcdef01234567",
-                                   "seeed_xiao_esp32c6", biglog);
-        CHECK(n == 79 + 1 + 4096 && std::strlen(worst) == 79 + 1 + 4096,
+                                   "esp32s3devkitc_bambu", biglog);
+        CHECK(n == 81 + 1 + 4096 && std::strlen(worst) == 81 + 1 + 4096,
               "boundary: worst-case identity plus full 4096 log fits in 4194");
 
         char guard[4];

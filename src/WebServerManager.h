@@ -99,6 +99,12 @@ private:
     void handleOpenSpoolLogo();
     void handleUpdatePage();
     void handleConfigPage();
+#ifdef SPOOLSENSE_BAMBU
+    // Bambu direct mode settings (#387), defined in BambuConfigWeb.cpp
+    void handleBambuConfigPage();
+    void handleApiGetBambuConfig();
+    void handleApiPostBambuConfig();
+#endif
 
     // API handlers
     void handleApiStatus();
