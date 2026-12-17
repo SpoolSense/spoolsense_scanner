@@ -60,6 +60,9 @@ constexpr size_t LOCAL_HEADER_SIZE = 30;
 constexpr uint32_t END_SIGNATURE = 0x06054b50;
 constexpr uint32_t CENTRAL_SIGNATURE = 0x02014b50;
 constexpr uint32_t LOCAL_SIGNATURE = 0x04034b50;
+constexpr uint32_t DIGITAL_SIGNATURE = 0x05054b50;
+// Signature and a 16-bit size, then that many bytes.
+constexpr size_t DIGITAL_SIGNATURE_HEADER_SIZE = 6;
 
 // Zip64 puts all ones in a field whose real value is in an extra record.
 constexpr uint16_t ZIP64_MARK16 = 0xFFFF;
@@ -95,10 +98,13 @@ inline Result readEndRecord(const uint8_t* record, uint32_t recordOffset, BambuZ
     return Result::Ok;
 }
 
-// tail holds the last tailLen bytes of a file of fileSize bytes. The search
-// runs backwards and takes the first end record whose comment fits in what
-// follows it. NotFound means there is none in this tail; a longer tail, up to
-// MAX_TAIL_SIZE, may still hold one.
+// tail holds the last tailLen bytes of a file of fileSize bytes. An end record
+// is a signature whose comment ends exactly at the end of the file. A comment
+// or an entry's bytes may hold the signature too, and "the comment fits" would
+// take such a place for the record; bytes after the comment are therefore not
+// tolerated. The search runs backwards: of two places that qualify, the one
+// nearer the end of the file is taken. NotFound means there is none in this
+// tail; a longer tail, up to MAX_TAIL_SIZE, may still hold one.
 inline Result findDirectory(const uint8_t* tail, size_t tailLen, uint32_t fileSize,
                             BambuZipDirectory* out) {
     if (tailLen > fileSize) return Result::BadData;
@@ -107,7 +113,7 @@ inline Result findDirectory(const uint8_t* tail, size_t tailLen, uint32_t fileSi
         const uint8_t* record = tail + at;
         if (le32(record) != END_SIGNATURE) continue;
         const size_t after = tailLen - at - END_RECORD_SIZE;
-        if (le16(record + 20) > after) continue;
+        if (le16(record + 20) != after) continue;
         return readEndRecord(record, fileSize - static_cast<uint32_t>(tailLen - at), out);
     }
     return Result::NotFound;
@@ -142,6 +148,15 @@ inline Result readEntry(const uint8_t* header, const BambuZipDirectory& where, B
     return Result::Ok;
 }
 
+// What may follow the last file header of a central directory: nothing, or
+// one digital signature record that fills the rest exactly. The record is
+// part of the directory's size but is not an entry.
+inline bool directoryEndsWith(const uint8_t* rest, size_t len) {
+    if (len == 0) return true;
+    if (len < DIGITAL_SIGNATURE_HEADER_SIZE || le32(rest) != DIGITAL_SIGNATURE) return false;
+    return DIGITAL_SIGNATURE_HEADER_SIZE + le16(rest + 4) == len;
+}
+
 // directory holds the whole central directory that findDirectory() described.
 // The name must match exactly and in full. Every header is walked, so a count
 // or a length that does not fit the buffer is BadData even when the name was
@@ -165,7 +180,7 @@ inline Result findEntry(const uint8_t* directory, size_t len, const BambuZipDire
         }
         at += whole;
     }
-    if (at != len) return Result::BadData;
+    if (!directoryEndsWith(directory + at, len - at)) return Result::BadData;
     if (!match) return Result::NotFound;
     return readEntry(match, where, out);
 }

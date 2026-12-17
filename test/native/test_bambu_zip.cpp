@@ -191,17 +191,8 @@ static void testEndRecord() {
     CHECK(BambuZip::findDirectory(file.data(), file.size(), size, &where) == Result::NotFound,
           "a comment length that runs past the file is not an end record");
     put16(file, at + 20, static_cast<uint16_t>(v.commentLen - 1));
-    CHECK(BambuZip::findDirectory(file.data(), file.size(), size, &where) == Result::Ok,
-          "a comment shorter than what follows still fits");
-
-    // A comment that holds an end signature whose own comment would not fit.
-    file = fileOf(v);
-    const size_t commentAt = at + BambuZip::END_RECORD_SIZE;
-    put32(file, commentAt, BambuZip::END_SIGNATURE);
-    std::fill(file.begin() + commentAt + 4, file.end(), 0xFF);
-    CHECK(BambuZip::findDirectory(file.data(), file.size(), size, &where) == Result::Ok &&
-          where.offset == v.directoryOffset && where.entryCount == v.entryCount,
-          "an end signature inside the comment is passed over");
+    CHECK(BambuZip::findDirectory(file.data(), file.size(), size, &where) == Result::NotFound,
+          "a record with a byte left after its comment is not an end record");
 
     struct Patch { size_t field; int width; uint32_t value; Result want; const char* msg; };
     const Patch patches[] = {
@@ -245,6 +236,45 @@ static void testEndRecord() {
     BambuZipEntry entry = {};
     CHECK(BambuZip::findEntry(file.data(), 0, where, GCODE_NAME, &entry) == Result::NotFound,
           "nothing is found in an empty directory");
+}
+
+static bool findsRealDirectory(const Bytes& file, const BambuZipVector& v) {
+    BambuZipDirectory where = {};
+    return BambuZip::findDirectory(file.data(), file.size(), static_cast<uint32_t>(file.size()), &where) == Result::Ok &&
+           where.offset == v.directoryOffset && where.size == v.directorySize && where.entryCount == v.entryCount;
+}
+
+// The end signature can also turn up in the archive comment or in an entry's
+// bytes. Only a place whose comment ends the file is the record, and of two
+// such places the one nearer the end.
+static void testEndRecordChoice() {
+    const BambuZipVector& v = BAMBU_ZIP_VECTORS[0];
+    const size_t commentAt = endRecordAt(v) + BambuZip::END_RECORD_SIZE;
+    const BambuZipVectorEntry& first = v.entries[0];
+    const size_t payloadAt = first.localHeaderOffset + first.dataOffset;
+    CHECK(v.commentLen > BambuZip::END_RECORD_SIZE && first.method == BambuZip::METHOD_STORED &&
+          first.uncompressedSize >= BambuZip::END_RECORD_SIZE,
+          "set-up: the comment and the first entry's stored bytes can each hold an end record");
+
+    Bytes file = fileOf(v);
+    put32(file, commentAt, BambuZip::END_SIGNATURE);
+    std::fill(file.begin() + commentAt + 4, file.end(), 0xFF);
+    CHECK(findsRealDirectory(file, v), "an end signature in the comment whose own comment would not fit is passed over");
+
+    // A whole record of zeros in the comment, then one more comment byte: it
+    // would give an empty directory at offset 0.
+    file = fileOf(v);
+    put32(file, commentAt, BambuZip::END_SIGNATURE);
+    std::fill(file.begin() + commentAt + 4, file.begin() + commentAt + BambuZip::END_RECORD_SIZE, 0);
+    CHECK(findsRealDirectory(file, v), "a record in the comment that stops short of the end of the file is passed over");
+
+    file = fileOf(v);
+    put32(file, payloadAt, BambuZip::END_SIGNATURE);
+    std::fill(file.begin() + payloadAt + 4, file.begin() + payloadAt + BambuZip::END_RECORD_SIZE, 0);
+    CHECK(findsRealDirectory(file, v), "a record in an entry's bytes that stops short of the end of the file is passed over");
+
+    put16(file, payloadAt + 20, static_cast<uint16_t>(file.size() - payloadAt - BambuZip::END_RECORD_SIZE));
+    CHECK(findsRealDirectory(file, v), "of two records that end the file, the one nearer the end is taken");
 }
 
 static void testNames() {
@@ -330,6 +360,66 @@ static void testDamagedDirectory() {
     put16(directory, first + 28, static_cast<uint16_t>(strlen(GCODE_NAME)));
     put16(directory, first + 30, 4);
     CHECK(lookUp(directory, where) == Result::BadData, "two entries with the wanted name are refused");
+}
+
+static Bytes joined(const Bytes& a, const Bytes& b) {
+    Bytes out(a.size() + b.size());
+    std::copy(a.begin(), a.end(), out.begin());
+    std::copy(b.begin(), b.end(), out.begin() + a.size());
+    return out;
+}
+
+// A central directory may end with a digital signature record: signature
+// 0x05054b50, a 16-bit size, that many bytes. It counts in the directory's
+// size but is not an entry.
+static void testSignatureRecord() {
+    const BambuZipVector& v = BAMBU_ZIP_VECTORS[0];
+    const Bytes clean = directoryOf(v);
+    BambuZipDirectory where = whereOf(v);
+    BambuZipEntry plain = {};
+    BambuZip::findEntry(clean.data(), clean.size(), where, GCODE_NAME, &plain);
+
+    Bytes large = {0x50, 0x4b, 0x05, 0x05, 0x00, 0x01};
+    large.resize(6 + 256, 0x58);
+    struct Case { Bytes record; Result want; const char* msg; };
+    const Case cases[] = {
+        {{0x50, 0x4b, 0x05, 0x05, 0x01, 0x00, 0x58}, Result::Ok, "a digital signature record after the file headers is accepted"},
+        {{0x50, 0x4b, 0x05, 0x05, 0x00, 0x00}, Result::Ok, "a digital signature record with no data is accepted"},
+        {large, Result::Ok, "the record's size is a 16-bit little-endian field"},
+        {{0x50, 0x4b, 0x05, 0x04, 0x01, 0x00, 0x58}, Result::BadData, "other bytes after the file headers are refused"},
+        {{0x50, 0x4b, 0x05, 0x05, 0x02, 0x00, 0x58}, Result::BadData, "a digital signature record that runs past the directory is refused"},
+        {{0x50, 0x4b, 0x05, 0x05, 0x00, 0x00, 0x58}, Result::BadData, "a byte after the digital signature record is refused"},
+        {{0x50, 0x4b, 0x05, 0x05, 0x01}, Result::BadData, "a digital signature record cut inside its size is refused"},
+        {{0x50, 0x4b, 0x05}, Result::BadData, "a digital signature record cut inside its signature is refused"},
+        {{0x00}, Result::BadData, "a single byte after the file headers is refused"},
+    };
+    for (const Case& c : cases) {
+        // An allocation of exactly the directory's size, so a read past it is caught.
+        const Bytes directory = joined(clean, c.record);
+        where.size = static_cast<uint32_t>(directory.size());
+        BambuZipEntry got = {};
+        const Result result = BambuZip::findEntry(directory.data(), directory.size(), where, GCODE_NAME, &got);
+        CHECK(result == c.want && (result != Result::Ok || (got.crc32 == plain.crc32 &&
+              got.localHeaderOffset == plain.localHeaderOffset && got.compressedSize == plain.compressedSize)), c.msg);
+    }
+
+    const Bytes directory = joined(clean, cases[0].record);
+    where.size = static_cast<uint32_t>(directory.size());
+    CHECK(lookUp(directory, where, "Metadata/plate_2.gcode") == Result::NotFound,
+          "a name that is not there is still just not found");
+    where.entryCount++;
+    CHECK(lookUp(directory, where) == Result::BadData, "the digital signature record is not an entry");
+
+    // The whole way through a file: the record sits between the last file
+    // header and the end record, and the end record's size covers it.
+    Bytes file = fileOf(v);
+    const size_t at = endRecordAt(v);
+    file.insert(file.begin() + at, cases[0].record.begin(), cases[0].record.end());
+    put32(file, at + cases[0].record.size() + 12, static_cast<uint32_t>(v.directorySize + cases[0].record.size()));
+    Bytes bytes;
+    BambuZipEntry entry = {};
+    CHECK(extract(file, GCODE_NAME, file.size(), &bytes, &entry) && bytes.size() == plain.uncompressedSize &&
+          entry.crc32 == plain.crc32, "an entry is unpacked from an archive whose directory ends with the record");
 }
 
 static void testEntryRules() {
@@ -531,8 +621,10 @@ int main() {
     printf("=== Bambu zip tests ===\n");
     testVectors();
     testEndRecord();
+    testEndRecordChoice();
     testNames();
     testDamagedDirectory();
+    testSignatureRecord();
     testEntryRules();
     testLocalHeader();
     reportRealFile();
