@@ -257,7 +257,8 @@ static void testDamagedNumbers() {
     const std::string start = std::string(HEADER) + "M620 S0A\n; CHANGE_LAYER\nG1 E100\n";
     for (const char* bad : {"G1 X5 Einf", "G1 X6 Enan", "G1 X7 E1e9", "G1 E100000", "G1 E100e+", "G1 E1.2.3",
                             "G1 E", "G1 E1e-999", "G1 E0x10", "G1 E-", "G1 E.", "G1 E100 E100e+", "G1 E5 E5",
-                            "M620.11 S1 I0 E1x F523", "M620.11 E18 E100e+", "M620 S1Ajunk", "M620 S1B"}) {
+                            "M620.11 S1 I0 E1x F523", "M620.11 E18 E100e+", "M620 S1Ajunk", "M620 S1B", "M620 SA",
+                            "M620 SfooA", "M620 S"}) {
         run(start + bad + "\n", rows, 8, &c);
         CHECK(c->damaged() && !c->ok(), bad);
     }
@@ -413,6 +414,13 @@ static void reportRealFile() {
     while ((got = fread(buf, 1, sizeof(buf), f)) > 0) counter.feed(buf, got);
     fclose(f);
     const bool ok = counter.finish();
+    if (!ok) {
+        // The rows are not grams, or not complete, when the table is refused.
+        printf("  real file: table refused (overflow=%d header=%d absolute=%d damaged=%d)\n", counter.overflowed(),
+               counter.headerMissing(), counter.absoluteExtrusion(), counter.damaged());
+        failures++;
+        return;
+    }
     printf("  real file: ok=%d layers=%u rows=%zu changes=%u\n", ok, counter.layerCount(),
            counter.rowCount(), counter.filamentChanges());
     for (uint8_t i = 0; i < BambuGcodeUsage::MAX_FILAMENTS; i++) {

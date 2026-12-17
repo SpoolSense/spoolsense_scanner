@@ -262,8 +262,8 @@ private:
     void selectFilament(const char* digits) {
         char* end = nullptr;
         const long n = strtol(digits, &end, 10);
-        if (end == digits || *end == '\0' || isBlank(*end)) return;
-        if (*end != 'A' || (end[1] != '\0' && !isBlank(end[1]))) {
+        if (end != digits && (*end == '\0' || isBlank(*end))) return;
+        if (end == digits || *end != 'A' || (end[1] != '\0' && !isBlank(end[1]))) {
             damaged_ = true;
             return;
         }
