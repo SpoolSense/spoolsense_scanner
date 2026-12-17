@@ -40,6 +40,18 @@ static constexpr uint32_t TAG_REMOVED_STATUS_DELAY_MS = 5000;
 static constexpr uint32_t TYPE_REMAIN_DISPLAY_DELAY_MS = 5000;
 #endif
 
+namespace {
+// Leaf lock: never call NVS, the display or another manager while holding it.
+struct TrayLock {
+    explicit TrayLock(SemaphoreHandle_t m) : m_(m) { if (m_) xSemaphoreTake(m_, portMAX_DELAY); }
+    ~TrayLock() { if (m_) xSemaphoreGive(m_); }
+    TrayLock(const TrayLock&) = delete;
+    TrayLock& operator=(const TrayLock&) = delete;
+private:
+    SemaphoreHandle_t m_;
+};
+}  // namespace
+
 // ── Singleton ────────────────────────────────────────────────────────────────
 
 ApplicationManager& ApplicationManager::getInstance() {
@@ -55,6 +67,12 @@ bool ApplicationManager::begin(DisplayI* display) {
     }
 
     display_ = display;
+
+#ifndef NATIVE_TEST
+    if (trayMutex_ == nullptr) {
+        trayMutex_ = xSemaphoreCreateMutexStatic(&trayMutexBuffer_);
+    }
+#endif
 
     messageQueue = xQueueCreate(QUEUE_SIZE, sizeof(AppMessage));
     if (messageQueue == nullptr) {
@@ -292,11 +310,15 @@ void ApplicationManager::handleMessage(const AppMessage& msg) {
             break;
 
         case AppMessageType::TRAY_UPDATE:
-            handleTrayUpdate();
+            handleTrayUpdate(msg);
             break;
 
         case AppMessageType::TRAY_ASSIGN:
-            handleTrayAssign();
+            handleTrayAssign(msg);
+            break;
+
+        case AppMessageType::TRAY_DEDUCT:
+            handleTrayDeduct(msg);
             break;
     }
 }
@@ -1045,20 +1067,14 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
                 strcasecmp(trayDashboardState_.trays[i].uid, msg.payload.spoolmanSynced.spool_id) == 0) {
                 uint16_t weightG = static_cast<uint16_t>(msg.payload.spoolmanSynced.kg_remaining * 1000.0f);
                 if (weightG != trayDashboardState_.trays[i].weight_g) {
-                    trayDashboardState_.trays[i].weight_g = weightG;
+                    {
+                        TrayLock lock(trayMutex_);
+                        trayDashboardState_.trays[i].weight_g = weightG;
+                    }
                     Serial.printf("ApplicationManager: Dashboard tray %d weight updated to %dg\n",
                                   trayDashboardState_.trays[i].tray_index, weightG);
-#ifndef NATIVE_TEST
-                    Preferences prefs;
-                    prefs.begin("spoolsense", false);
-                    prefs.putBytes("tray_dash", &trayDashboardState_, sizeof(TrayDashboardState));
-                    prefs.end();
-
-                    bool dashEnabled = ConfigurationManager::getInstance().isBambuDashboardEnabled();
-                    if (dashEnabled && display_) {
-                        display_->showTrayDashboard(trayDashboardState_);
-                    }
-#endif
+                    saveTrayDashboard();
+                    renderTrayDashboard();
                 }
                 break;
             }
@@ -1393,26 +1409,31 @@ void ApplicationManager::handleKeypadCancel() {
 
 // ── Tray Dashboard ──────────────────────────────────────────────────────────
 
-void ApplicationManager::updateTrayDashboard(const TrayDashboardState& state) {
-    trayDashboardState_ = state;
+uint32_t ApplicationManager::stageTrayDashboard(const TrayDashboardState& state) {
+    TrayLock lock(trayMutex_);
+    return traySnapshot_.stage(state);
 }
 
-const TrayDashboardState& ApplicationManager::getTrayDashboardState() const {
+bool ApplicationManager::getTrayUid(uint8_t trayIndex, char* out, size_t outLen) const {
+    TrayLock lock(trayMutex_);
+    return TrayOps::findUid(trayDashboardState_, trayIndex, out, outLen);
+}
+
+TrayDashboardState ApplicationManager::getTrayDashboardState() const {
+    TrayLock lock(trayMutex_);
     return trayDashboardState_;
 }
 
-void ApplicationManager::handleTrayUpdate() {
+void ApplicationManager::saveTrayDashboard() {
 #ifndef NATIVE_TEST
-    // Persist to NVS
     Preferences prefs;
     prefs.begin("spoolsense", false);
     prefs.putBytes("tray_dash", &trayDashboardState_, sizeof(TrayDashboardState));
     prefs.end();
 #endif
+}
 
-    Serial.printf("ApplicationManager: Tray dashboard updated, %d trays\n",
-                  trayDashboardState_.tray_count);
-
+void ApplicationManager::renderTrayDashboard() {
 #ifndef NATIVE_TEST
     bool dashEnabled = ConfigurationManager::getInstance().isBambuDashboardEnabled();
 #else
@@ -1423,40 +1444,64 @@ void ApplicationManager::handleTrayUpdate() {
     }
 }
 
-void ApplicationManager::handleTrayAssign() {
-    uint8_t idx = pendingAssignTrayIndex_;
-    if (idx >= MAX_TRAYS) {
-        Serial.printf("ApplicationManager: tray_assign rejected — index %d out of range\n", idx);
+void ApplicationManager::handleTrayUpdate(const AppMessage& msg) {
+    bool applied;
+    {
+        TrayLock lock(trayMutex_);
+        applied = traySnapshot_.take(msg.payload.trayUpdate.ticket, trayDashboardState_);
+    }
+    if (!applied) return;  // a newer snapshot is still queued
+
+    saveTrayDashboard();
+    Serial.printf("ApplicationManager: Tray dashboard updated, %d trays\n",
+                  trayDashboardState_.tray_count);
+    renderTrayDashboard();
+}
+
+void ApplicationManager::handleTrayAssign(const AppMessage& msg) {
+    const TrayAssignPayload& assign = msg.payload.trayAssign;
+    TrayOps::AssignResult result;
+    {
+        TrayLock lock(trayMutex_);
+        result = TrayOps::applyAssign(trayDashboardState_, assign);
+    }
+    if (result == TrayOps::AssignResult::IndexOutOfRange) {
+        Serial.printf("ApplicationManager: tray_assign rejected — index %d out of range\n", assign.tray_index);
+        return;
+    }
+    if (result == TrayOps::AssignResult::TrayNotFound) {
+        Serial.printf("ApplicationManager: tray_assign — index %d not in current dashboard, assignment ignored\n",
+                      assign.tray_index);
         return;
     }
 
-    for (uint8_t i = 0; i < trayDashboardState_.tray_count; i++) {
-        if (trayDashboardState_.trays[i].tray_index == idx) {
-            strncpy(trayDashboardState_.trays[i].uid, pendingAssignUid_, sizeof(trayDashboardState_.trays[i].uid) - 1);
-            trayDashboardState_.trays[i].uid[sizeof(trayDashboardState_.trays[i].uid) - 1] = '\0';
-            trayDashboardState_.trays[i].spoolman_id = pendingAssignSpoolmanId_;
-
-            Serial.printf("ApplicationManager: Tray %d assigned UID=%s spoolman_id=%d\n",
-                          idx, pendingAssignUid_, pendingAssignSpoolmanId_);
+    Serial.printf("ApplicationManager: Tray %d assigned UID=%s spoolman_id=%d\n",
+                  assign.tray_index, assign.uid, assign.spoolman_id);
+    saveTrayDashboard();
 
 #ifndef NATIVE_TEST
-            Preferences prefs;
-            prefs.begin("spoolsense", false);
-            prefs.putBytes("tray_dash", &trayDashboardState_, sizeof(TrayDashboardState));
-            prefs.end();
-
-            if (strlen(pendingAssignUid_) > 0 && SpoolmanManager::getInstance().isConfigured()) {
-                SpoolmanSyncRequest req = {};
-                strncpy(req.spool_id, pendingAssignUid_, sizeof(req.spool_id) - 1);
-                req.lookup_only = true;
-                SpoolmanManager::getInstance().enqueueSync(req);
-            }
-#endif
-            return;
-        }
+    if (assign.uid[0] != '\0' && SpoolmanManager::getInstance().isConfigured()) {
+        SpoolmanSyncRequest req = {};
+        strncpy(req.spool_id, assign.uid, sizeof(req.spool_id) - 1);
+        req.lookup_only = true;
+        SpoolmanManager::getInstance().enqueueSync(req);
     }
+#endif
+}
 
-    Serial.printf("ApplicationManager: tray_assign — index %d not in current dashboard, assignment ignored\n", idx);
+void ApplicationManager::handleTrayDeduct(const AppMessage& msg) {
+    bool found;
+    {
+        TrayLock lock(trayMutex_);
+        found = TrayOps::applyDeduct(trayDashboardState_, msg.payload.trayDeduct);
+    }
+    if (!found) {
+        Serial.printf("ApplicationManager: tray deduct — index %d not in current dashboard, ignored\n",
+                      msg.payload.trayDeduct.tray_index);
+        return;
+    }
+    saveTrayDashboard();
+    renderTrayDashboard();
 }
 
 bool ApplicationManager::sendAssignSpool(const char* toolNumber) {

@@ -19,3 +19,22 @@ struct TrayDashboardState {
     uint8_t tray_count;    // number of populated trays
     bool has_data;         // false until first cmd/tray_update received
 };
+
+// Saved to NVS as one blob ("tray_dash"); a size change drops saved dashboards.
+static_assert(sizeof(TrayDashboardState) == 644, "TrayDashboardState layout is persisted in NVS");
+
+// Payloads carried in AppMessage from other tasks to the main loop.
+struct TrayAssignPayload {
+    uint8_t tray_index;
+    char uid[17];
+    int32_t spoolman_id;
+};
+
+struct TrayDeductPayload {
+    uint8_t tray_index;
+    float grams;
+};
+
+struct TrayUpdatePayload {
+    uint32_t ticket;   // from SnapshotSlot::stage()
+};
