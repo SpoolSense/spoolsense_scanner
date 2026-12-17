@@ -101,13 +101,23 @@ class RepoTableTests(unittest.TestCase):
         self.assertEqual(bambu["nvs"], plain["nvs"])
         self.assertEqual(bambu["otadata"], plain["otadata"])
 
-    def test_bambu_table_fits_the_flash_without_overlap(self):
+    def test_bambu_table_is_the_released_layout(self):
+        """Frozen from the first release: OTA cannot move or resize any of these."""
+        self.assertEqual(read_table("partitions_16mb_bambu.csv"), {
+            "nvs":      ("data", "nvs",      0x9000,   0x5000),
+            "otadata":  ("data", "ota",      0xE000,   0x2000),
+            "app0":     ("app",  "ota_0",    0x10000,  0x600000),
+            "app1":     ("app",  "ota_1",    0x610000, 0x600000),
+            "coredump": ("data", "coredump", 0xC10000, 0x10000),
+            "spiffs":   ("data", "spiffs",   0xC20000, 0x3E0000),
+        })
+
+    def test_bambu_table_fills_the_flash_without_gap_or_overlap(self):
         bambu = read_table("partitions_16mb_bambu.csv")
-        self.assertEqual(bambu["app0"][3], bambu["app1"][3])
         spans = sorted((offset, offset + size) for _, _, offset, size in bambu.values())
         for (_, end), (start, _) in zip(spans, spans[1:]):
-            self.assertLessEqual(end, start)
-        self.assertLessEqual(spans[-1][1], FLASH_16MB)
+            self.assertEqual(end, start)
+        self.assertEqual(spans[-1][1], FLASH_16MB)
         for name in ("app0", "app1"):
             self.assertEqual(bambu[name][2] % 0x10000, 0, name)
 

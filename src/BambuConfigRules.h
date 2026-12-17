@@ -31,19 +31,86 @@ inline bool isAlnum(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-// A host name or an IPv4 address, with no scheme, port or path: the link
-// opens its own connection to the printer's fixed port. Underscores are let
-// through because routers hand out such names.
-inline bool hostValid(const char* s) {
+inline bool isDigit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+// The page shows these next to the address field, so they are written for
+// someone who has never heard of DNS. BambuConfigHTML.h carries the same
+// three strings; test_bambu_page_rules.py fails when they drift apart.
+constexpr char HOST_ERROR_FORMAT[] =
+    "Printer host must be a name or IP address, without http:// or a port (max 63 characters)";
+constexpr char HOST_ERROR_NOT_AN_IP[] =
+    "That is not a complete IP address. It needs four numbers from 0 to 255 with dots between them, like 192.168.1.82.";
+constexpr char HOST_ERROR_LEADING_ZERO[] =
+    "Write the IP address without leading zeros, like 192.168.1.82.";
+
+// Why a printer address is refused, or nullptr when it may be saved.
+//
+// The address is a host name or an IPv4 address, with no scheme, port or
+// path: the link opens its own connection to the printer's fixed port.
+// Underscores are let through because routers hand out such names.
+//
+// A value that is meant as an IP address must be a whole one. "Meant as an IP
+// address" is: the last dot-separated part is all digits (no host name ends
+// that way), or there is nothing but digits and dots. Without this a slip
+// such as 192l168.1.82 passes as a host name, is saved, and only fails much
+// later as a name that cannot be found.
+//
+// Leading zeros (192.168.01.82) are refused: the network stack reads a part
+// with a leading zero as octal while the Arduino parser reads it as decimal,
+// so 192.168.010.82 would mean two different printers depending on the caller.
+inline const char* hostError(const char* s) {
     const size_t n = boundedLength(s, HOST_MAX_LEN);
-    if (n == 0) return false;
+    if (n == 0) return HOST_ERROR_FORMAT;
+
+    size_t labels = 1;
+    size_t lastLabel = 0;
+    bool emptyLabel = (s[0] == '.');
+    bool onlyDigitsAndDots = true;
     for (size_t i = 0; i < n; i++) {
         const char c = s[i];
-        if (!(isAlnum(c) || c == '.' || c == '-' || c == '_')) return false;
+        if (c == '.') {
+            labels++;
+            lastLabel = i + 1;
+            if (i + 1 == n || s[i + 1] == '.') emptyLabel = true;
+            continue;
+        }
+        if (!(isAlnum(c) || c == '-' || c == '_')) return HOST_ERROR_FORMAT;
+        if (!isDigit(c)) onlyDigitsAndDots = false;
     }
-    const char first = s[0];
-    const char last = s[n - 1];
-    return first != '.' && first != '-' && last != '.' && last != '-';
+
+    bool lastLabelIsNumber = lastLabel < n;
+    for (size_t i = lastLabel; i < n; i++) {
+        if (!isDigit(s[i])) lastLabelIsNumber = false;
+    }
+
+    if (!lastLabelIsNumber && !onlyDigitsAndDots) {
+        const bool edgeHyphen = (s[0] == '-' || s[n - 1] == '-');
+        return (emptyLabel || edgeHyphen) ? HOST_ERROR_FORMAT : nullptr;
+    }
+
+    if (emptyLabel || labels != 4) return HOST_ERROR_NOT_AN_IP;
+    bool leadingZero = false;
+    size_t start = 0;
+    for (size_t i = 0; i <= n; i++) {
+        if (i < n && s[i] != '.') continue;
+        const size_t len = i - start;
+        if (len > 3) return HOST_ERROR_NOT_AN_IP;
+        unsigned value = 0;
+        for (size_t j = start; j < i; j++) {
+            if (!isDigit(s[j])) return HOST_ERROR_NOT_AN_IP;
+            value = value * 10 + static_cast<unsigned>(s[j] - '0');
+        }
+        if (value > 255) return HOST_ERROR_NOT_AN_IP;
+        if (len > 1 && s[start] == '0') leadingZero = true;
+        start = i + 1;
+    }
+    return leadingZero ? HOST_ERROR_LEADING_ZERO : nullptr;
+}
+
+inline bool hostValid(const char* s) {
+    return hostError(s) == nullptr;
 }
 
 // The serial becomes part of an MQTT topic, so '/', '+' and '#' must never
@@ -76,8 +143,8 @@ inline const char* updateError(bool enabled, const char* host, const char* seria
     const bool hasHost = host && host[0] != '\0';
     const bool hasSerial = serial && serial[0] != '\0';
     const bool hasCode = accessCode && accessCode[0] != '\0';
-    if (hasHost && !hostValid(host)) {
-        return "Printer host must be a name or IP address, without http:// or a port (max 63 characters)";
+    if (hasHost && hostError(host)) {
+        return hostError(host);
     }
     if (hasSerial && !serialValid(serial)) {
         return "Serial number must be letters and digits only (max 31 characters)";

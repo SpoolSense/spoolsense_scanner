@@ -4,6 +4,8 @@
 // Only the esp32s3devkitc_bambu build serves it: no other build references
 // BAMBU_CONFIG_HTML_GZ, so the page adds nothing to their images.
 // Field rules mirror src/BambuConfigRules.h; the server has the final word.
+// The address rule (hostProblem) and its three messages are checked against
+// that header by test/native/test_bambu_page_rules.py.
 
 const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -82,7 +84,8 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
             </div>
             <div class="field">
               <label for="bambu_host">Printer IP address or host name</label>
-              <input id="bambu_host" type="text" maxlength="63" placeholder="192.168.1.50" autocorrect="off" autocapitalize="off" spellcheck="false" />
+              <input id="bambu_host" type="text" maxlength="63" placeholder="192.168.1.50" autocorrect="off" autocapitalize="off" spellcheck="false" aria-describedby="hostError" />
+              <div id="hostError" class="hidden" role="alert" style="color:#fca5a5;font-size:13px;font-weight:700;margin-top:6px"></div>
               <div class="hint" style="margin-top:4px">Without http:// and without a port. A fixed IP address is the most reliable.</div>
             </div>
             <div class="grid-2" style="margin-top:14px">
@@ -106,6 +109,7 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
 
           <div class="actions">
             <button type="submit" class="btn-primary" id="saveBtn" disabled>Save &amp; Reboot</button>
+            <button type="button" class="btn-secondary hidden" id="saveAnywayBtn">Save anyway</button>
           </div>
         </form>
       </div>
@@ -144,10 +148,39 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       showResult('Could not load the current settings. Reload the page to try again.', 'error');
     });
 
-    // Same rules as BambuConfigRules.h, so a typo is caught before the reboot.
+    var HOST_FORMAT = 'Printer host must be a name or IP address, without http:// or a port (max 63 characters)';
+    var HOST_NOT_AN_IP = 'That is not a complete IP address. It needs four numbers from 0 to 255 with dots between them, like 192.168.1.82.';
+    var HOST_LEADING_ZERO = 'Write the IP address without leading zeros, like 192.168.1.82.';
+
+    // Same rule and same messages as hostError() in BambuConfigRules.h: a value
+    // that ends in a number, or is only digits and dots, must be a whole IP address.
+    function hostProblem(host) {
+      if (!/^[A-Za-z0-9._-]{1,63}$/.test(host)) return HOST_FORMAT;
+      var parts = host.split('.');
+      var empty = parts.indexOf('') !== -1;
+      var ip = /^[0-9]+$/.test(parts[parts.length - 1]) || /^[0-9.]+$/.test(host);
+      if (!ip) return (empty || /^-|-$/.test(host)) ? HOST_FORMAT : '';
+      if (empty || parts.length !== 4) return HOST_NOT_AN_IP;
+      var zero = false;
+      for (var i = 0; i < 4; i++) {
+        if (!/^[0-9]{1,3}$/.test(parts[i]) || Number(parts[i]) > 255) return HOST_NOT_AN_IP;
+        if (parts[i].length > 1 && parts[i].charAt(0) === '0') zero = true;
+      }
+      return zero ? HOST_LEADING_ZERO : '';
+    }
+
+    // Shows the problem right under the address field. True while it is wrong.
+    function showHostProblem() {
+      var host = document.getElementById('bambu_host').value.trim();
+      var problem = host ? hostProblem(host) : '';
+      var el = document.getElementById('hostError');
+      el.textContent = problem;
+      el.classList.toggle('hidden', !problem);
+      return !!problem;
+    }
+
+    // The other rules of BambuConfigRules.h, so a typo is caught before the reboot.
     function validate(body) {
-      if (body.host && !/^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?$/.test(body.host))
-        return 'Printer host must be a name or IP address, without http:// or a port.';
       if (body.serial && !/^[A-Za-z0-9]+$/.test(body.serial))
         return 'Serial number must be letters and digits only.';
       if (body.access_code && !/^[\x21-\x7E]+$/.test(body.access_code))
@@ -157,38 +190,83 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       return '';
     }
 
-    document.getElementById('bambuForm').addEventListener('submit', function(e) {
-      e.preventDefault();
+    function setBusy(busy, label) {
       var btn = document.getElementById('saveBtn');
+      btn.disabled = busy;
+      btn.textContent = busy ? label : 'Save & Reboot';
+      document.getElementById('saveAnywayBtn').disabled = busy;
+    }
+
+    // anyway: the scanner found no printer at the address and the user chose
+    // to save it all the same, so the scanner must not check again.
+    function save(anyway) {
+      if (showHostProblem()) {
+        document.getElementById('bambu_host').focus();
+        return;
+      }
       var body = {
         enabled: document.getElementById('bambu_enabled').checked ? 1 : 0,
         host: document.getElementById('bambu_host').value.trim(),
         serial: document.getElementById('bambu_serial').value.trim(),
         access_code: document.getElementById('bambu_code').value.trim()
       };
-
       var problem = validate(body);
       if (problem) { showResult(problem, 'error'); return; }
+      if (anyway) body.skip_check = true;
 
-      btn.disabled = true;
-      btn.textContent = 'Saving...';
+      var anywayBtn = document.getElementById('saveAnywayBtn');
+      setBusy(true, (body.enabled && !anyway) ? 'Checking the printer...' : 'Saving...');
 
-      api('/api/bambu/config', {
+      fetch('/api/bambu/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
-      }).then(function() {
-        showResult('Settings saved! Rebooting in 3 seconds...', 'success');
-        setTimeout(function() {
-          document.getElementById('saveResult').textContent += '\nReloading page in 10 seconds...';
-        }, 3000);
-        setTimeout(function() { window.location.reload(); }, 13000);
-      }).catch(function(err) {
-        btn.disabled = false;
-        btn.textContent = 'Save & Reboot';
-        showResult(err.message || 'Failed to save settings', 'error');
+      }).then(function(res) {
+        return res.json().then(function(data) { return { ok: res.ok, data: data || {} }; });
+      }).then(function(reply) {
+        if (reply.ok && reply.data.success) {
+          anywayBtn.classList.add('hidden');
+          showResult('Settings saved! Rebooting in 3 seconds...', 'success');
+          setTimeout(function() {
+            document.getElementById('saveResult').textContent += '\nReloading page in 10 seconds...';
+          }, 3000);
+          setTimeout(function() { window.location.reload(); }, 13000);
+          return;
+        }
+        setBusy(false);
+        var failed = reply.data.check_failed === true;
+        anywayBtn.classList.toggle('hidden', !failed);
+        showResult((reply.data.error || 'Failed to save settings') +
+                   (failed ? '\nNothing was saved. If the printer is only switched off, choose Save anyway.' : ''),
+                   'error');
+      }).catch(function() {
+        setBusy(false);
+        showResult('The scanner did not answer. Check that it is on, then try again.', 'error');
+      });
+    }
+
+    document.getElementById('bambu_host').addEventListener('change', showHostProblem);
+    document.getElementById('bambu_host').addEventListener('input', function() {
+      if (!document.getElementById('hostError').classList.contains('hidden')) showHostProblem();
+    });
+
+    // "Save anyway" belongs to the values the scanner just checked. Once the
+    // form changes, it goes away with its message and the next save is
+    // checked again.
+    ['input', 'change'].forEach(function(type) {
+      document.getElementById('bambuForm').addEventListener(type, function() {
+        var anywayBtn = document.getElementById('saveAnywayBtn');
+        if (anywayBtn.classList.contains('hidden')) return;
+        anywayBtn.classList.add('hidden');
+        document.getElementById('saveResult').className = 'hidden';
       });
     });
+
+    document.getElementById('bambuForm').addEventListener('submit', function(e) {
+      e.preventDefault();
+      save(false);
+    });
+    document.getElementById('saveAnywayBtn').addEventListener('click', function() { save(true); });
   </script>
 </body>
 </html>

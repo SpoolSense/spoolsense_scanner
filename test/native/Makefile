@@ -206,6 +206,7 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@echo "=== Running build script tests ==="
 	@$(PYTHON) -B test_gen_gzip_assets.py
 	@$(PYTHON) -B test_check_flash_budget.py
+	@$(PYTHON) -B test_bambu_page_rules.py
 	@echo ""
 
 clean:

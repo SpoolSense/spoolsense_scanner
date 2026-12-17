@@ -6,12 +6,16 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <WiFi.h>
+#include <atomic>
+#include <new>
 #include <esp_ota_ops.h>
 
 #include "gen/WebAssetsGz.h"
 #include "BambuConfigRules.h"
 #include "ConfigurationManager.h"
 #include "NFCManager.h"
+#include "TaskUtils.h"
 
 // App slot size of partitions.csv, the table of the plain S3 build. It is
 // frozen by the installed base, and partitions_16mb_bambu.csv is larger.
@@ -25,6 +29,130 @@ static constexpr uint32_t PLAIN_APP_SLOT_BYTES = 0x1E0000;
 static bool flashLayoutOk() {
     const esp_partition_t* running = esp_ota_get_running_partition();
     return !running || running->size > PLAIN_APP_SLOT_BYTES;
+}
+
+// ---------------------------------------------------------------------------
+// Reachability check before saving
+// ---------------------------------------------------------------------------
+// A mistyped address used to be saved and only failed after the reboot, as a
+// quiet DNS error in the log. Before the link is switched on, the save now
+// asks whether anything answers on the printer's MQTT port. It is one plain
+// TCP connect that is closed at once: no TLS, no MQTT, and the access code is
+// not sent anywhere.
+
+static constexpr uint16_t PRINTER_MQTT_PORT = 8883;
+static constexpr int32_t PROBE_CONNECT_TIMEOUT_MS = 3000;
+// The web server is single threaded: while the handler waits, no other page
+// or API call is served. This is the whole wait, name lookup included.
+static constexpr uint32_t PROBE_DEADLINE_MS = 4500;
+static constexpr uint32_t PROBE_TASK_STACK_BYTES = 6144;
+
+enum class ProbeResult : uint8_t { REACHABLE, NAME_NOT_FOUND, NO_ANSWER, NOT_STARTED };
+
+// The lookup of a name nobody answers for blocks for many seconds and cannot
+// be cancelled, so it runs in a task of its own and the handler waits for it
+// with a deadline. Both sides hold the probe; whichever lets go last frees it.
+struct PrinterProbe {
+    char host[BambuConfigRules::HOST_MAX_LEN + 1];
+    SemaphoreHandle_t done;
+    std::atomic<uint8_t> owners;
+    ProbeResult result;
+};
+
+static void releaseProbe(PrinterProbe* probe) {
+    if (probe->owners.fetch_sub(1) == 1) {
+        vSemaphoreDelete(probe->done);
+        delete probe;
+    }
+}
+
+static ProbeResult connectToPrinter(const char* host) {
+    IPAddress address;
+    if (!WiFi.hostByName(host, address)) {
+        return ProbeResult::NAME_NOT_FOUND;
+    }
+    WiFiClient client;
+    const bool answered = client.connect(address, PRINTER_MQTT_PORT, PROBE_CONNECT_TIMEOUT_MS);
+    client.stop();
+    return answered ? ProbeResult::REACHABLE : ProbeResult::NO_ANSWER;
+}
+
+static void printerProbeTask(void* param) {
+    PrinterProbe* probe = static_cast<PrinterProbe*>(param);
+    // connectToPrinter() has returned, and destroyed its client, before
+    // vTaskDelete(): that call never unwinds the stack.
+    probe->result = connectToPrinter(probe->host);
+    xSemaphoreGive(probe->done);
+    releaseProbe(probe);
+    vTaskDelete(nullptr);
+}
+
+// Blocks for at most PROBE_DEADLINE_MS. A probe that is still running then
+// counts as no answer and finishes on its own.
+static ProbeResult probePrinter(const char* host) {
+    PrinterProbe* probe = new (std::nothrow) PrinterProbe();
+    if (!probe) return ProbeResult::NOT_STARTED;
+    probe->done = xSemaphoreCreateBinary();
+    if (!probe->done) {
+        delete probe;
+        return ProbeResult::NOT_STARTED;
+    }
+    strncpy(probe->host, host, sizeof(probe->host) - 1);
+    probe->host[sizeof(probe->host) - 1] = '\0';
+    probe->owners = 2;
+    probe->result = ProbeResult::NO_ANSWER;
+
+    TaskHandle_t task = nullptr;
+    const BaseType_t created = xTaskCreate(printerProbeTask, "bambu_probe", PROBE_TASK_STACK_BYTES,
+                                           probe, 1, &task);
+    if (!taskCreationSucceeded(created, &task)) {
+        vSemaphoreDelete(probe->done);
+        delete probe;
+        return ProbeResult::NOT_STARTED;
+    }
+
+    ProbeResult result = ProbeResult::NO_ANSWER;
+    if (xSemaphoreTake(probe->done, pdMS_TO_TICKS(PROBE_DEADLINE_MS)) == pdTRUE) {
+        result = probe->result;
+    }
+    releaseProbe(probe);
+    return result;
+}
+
+// True when something answers at host. Otherwise reason holds what the page
+// shows; host is safe to print, BambuConfigRules has already limited it to
+// letters, digits, dots, hyphens and underscores.
+static bool printerAnswers(const char* host, char* reason, size_t cap) {
+    if (WiFi.status() != WL_CONNECTED) {
+        snprintf(reason, cap,
+                 "This scanner is not connected to your WiFi, so the printer could not be checked.");
+        return false;
+    }
+
+    const ProbeResult result = probePrinter(host);
+    switch (result) {
+        case ProbeResult::REACHABLE:
+            Serial.printf("WebServerManager: Bambu printer answers at %s\n", host);
+            return true;
+        case ProbeResult::NAME_NOT_FOUND:
+            snprintf(reason, cap,
+                     "The name %s was not found on your network. Check the spelling, or use the "
+                     "printer's IP address.", host);
+            break;
+        case ProbeResult::NOT_STARTED:
+            snprintf(reason, cap,
+                     "The scanner could not check the printer right now. Try again in a moment.");
+            break;
+        case ProbeResult::NO_ANSWER:
+        default:
+            snprintf(reason, cap,
+                     "No printer answers at %s. Check the address, and that the printer is on and "
+                     "on the same network.", host);
+            break;
+    }
+    Serial.printf("WebServerManager: Bambu printer check failed for %s (%u)\n", host,
+                  static_cast<unsigned>(result));
+    return false;
 }
 
 void WebServerManager::handleBambuConfigPage() {
@@ -50,6 +178,10 @@ void WebServerManager::handleApiGetBambuConfig() {
 }
 
 void WebServerManager::handleApiPostBambuConfig() {
+    // A save reboots the scanner, and the check below opens a socket: neither
+    // belongs in the middle of a firmware download.
+    if (otaStandDown503()) return;
+
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, jsonBody());
     if (err) {
@@ -71,6 +203,23 @@ void WebServerManager::handleApiPostBambuConfig() {
     if (problem) {
         sendError(400, problem);
         return;
+    }
+
+    // Only when the link is being switched on, and never when the page was
+    // told to save anyway: a printer may simply be off during setup.
+    const bool skipCheck = doc["skip_check"] | false;
+    if (enabled && !skipCheck) {
+        char reason[192];
+        if (!printerAnswers(host, reason, sizeof(reason))) {
+            JsonDocument reply;
+            reply["success"] = false;
+            reply["error"] = reason;
+            reply["check_failed"] = true;
+            String body;
+            serializeJson(reply, body);
+            _server.send(409, "application/json", body);
+            return;
+        }
     }
 
     BambuConfigUpdate update;
