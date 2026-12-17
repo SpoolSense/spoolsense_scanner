@@ -12,6 +12,7 @@
 #include <esp_ota_ops.h>
 
 #include "gen/WebAssetsGz.h"
+#include "BambuConfigRequest.h"
 #include "BambuConfigRules.h"
 #include "ConfigurationManager.h"
 #include "NFCManager.h"
@@ -56,6 +57,9 @@ struct PrinterProbe {
     char host[BambuConfigRules::HOST_MAX_LEN + 1];
     SemaphoreHandle_t done;
     std::atomic<uint8_t> owners;
+    // Set once the name has an address, so that a probe cut off at the
+    // deadline can still say which half it was stuck in.
+    std::atomic<bool> lookedUp;
     ProbeResult result;
 };
 
@@ -66,11 +70,14 @@ static void releaseProbe(PrinterProbe* probe) {
     }
 }
 
-static ProbeResult connectToPrinter(const char* host) {
+static ProbeResult connectToPrinter(PrinterProbe* probe) {
     IPAddress address;
-    if (!WiFi.hostByName(host, address)) {
+    // hostByName() returns 1 for an address and the resolver's error code,
+    // which is not 0, for a name nobody knows.
+    if (WiFi.hostByName(probe->host, address) != 1) {
         return ProbeResult::NAME_NOT_FOUND;
     }
+    probe->lookedUp = true;
     WiFiClient client;
     const bool answered = client.connect(address, PRINTER_MQTT_PORT, PROBE_CONNECT_TIMEOUT_MS);
     client.stop();
@@ -81,14 +88,15 @@ static void printerProbeTask(void* param) {
     PrinterProbe* probe = static_cast<PrinterProbe*>(param);
     // connectToPrinter() has returned, and destroyed its client, before
     // vTaskDelete(): that call never unwinds the stack.
-    probe->result = connectToPrinter(probe->host);
+    probe->result = connectToPrinter(probe);
     xSemaphoreGive(probe->done);
     releaseProbe(probe);
     vTaskDelete(nullptr);
 }
 
 // Blocks for at most PROBE_DEADLINE_MS. A probe that is still running then
-// counts as no answer and finishes on its own.
+// finishes on its own; it counts as a name that was not found while the
+// lookup is still out, and as no answer after that.
 static ProbeResult probePrinter(const char* host) {
     PrinterProbe* probe = new (std::nothrow) PrinterProbe();
     if (!probe) return ProbeResult::NOT_STARTED;
@@ -100,6 +108,7 @@ static ProbeResult probePrinter(const char* host) {
     strncpy(probe->host, host, sizeof(probe->host) - 1);
     probe->host[sizeof(probe->host) - 1] = '\0';
     probe->owners = 2;
+    probe->lookedUp = false;
     probe->result = ProbeResult::NO_ANSWER;
 
     TaskHandle_t task = nullptr;
@@ -111,9 +120,11 @@ static ProbeResult probePrinter(const char* host) {
         return ProbeResult::NOT_STARTED;
     }
 
-    ProbeResult result = ProbeResult::NO_ANSWER;
+    ProbeResult result;
     if (xSemaphoreTake(probe->done, pdMS_TO_TICKS(PROBE_DEADLINE_MS)) == pdTRUE) {
         result = probe->result;
+    } else {
+        result = probe->lookedUp ? ProbeResult::NO_ANSWER : ProbeResult::NAME_NOT_FOUND;
     }
     releaseProbe(probe);
     return result;
@@ -189,17 +200,13 @@ void WebServerManager::handleApiPostBambuConfig() {
         return;
     }
 
-    const bool enabled = doc["enabled"].is<bool>() ? doc["enabled"].as<bool>()
-                                                   : (doc["enabled"] | 0) != 0;
-    const char* host = doc["host"] | "";
-    const char* serial = doc["serial"] | "";
-    const char* accessCode = doc["access_code"] | "";
-
-    // Checked on the JSON strings, before they are copied into fixed buffers:
-    // an over-long value is refused here, never cut to fit.
+    // Read strictly and with real string lengths, before anything is copied
+    // into fixed buffers: a wrong type, a missing field, an over-long value
+    // or a NUL inside a string is refused here, never defaulted or cut to fit.
     auto& config = ConfigurationManager::getInstance();
-    const char* problem = BambuConfigRules::updateError(enabled, host, serial, accessCode,
-                                                        config.hasBambuAccessCode());
+    BambuConfigRequest request;
+    const char* problem = readBambuConfigRequest(doc.as<JsonVariantConst>(),
+                                                 config.hasBambuAccessCode(), request);
     if (problem) {
         sendError(400, problem);
         return;
@@ -207,10 +214,9 @@ void WebServerManager::handleApiPostBambuConfig() {
 
     // Only when the link is being switched on, and never when the page was
     // told to save anyway: a printer may simply be off during setup.
-    const bool skipCheck = doc["skip_check"] | false;
-    if (enabled && !skipCheck) {
+    if (request.enabled && !request.skipCheck) {
         char reason[192];
-        if (!printerAnswers(host, reason, sizeof(reason))) {
+        if (!printerAnswers(request.fields.host, reason, sizeof(reason))) {
             JsonDocument reply;
             reply["success"] = false;
             reply["error"] = reason;
@@ -224,10 +230,10 @@ void WebServerManager::handleApiPostBambuConfig() {
 
     BambuConfigUpdate update;
     memset(&update, 0, sizeof(update));
-    update.enabled = enabled ? 1 : 0;
-    strncpy(update.host, host, sizeof(update.host) - 1);
-    strncpy(update.serial, serial, sizeof(update.serial) - 1);
-    strncpy(update.access_code, accessCode, sizeof(update.access_code) - 1);
+    update.enabled = request.enabled ? 1 : 0;
+    strncpy(update.host, request.fields.host, sizeof(update.host) - 1);
+    strncpy(update.serial, request.fields.serial, sizeof(update.serial) - 1);
+    strncpy(update.access_code, request.fields.accessCode, sizeof(update.access_code) - 1);
 
     if (!config.saveBambuToNVS(update)) {
         sendError(500, "Failed to save config");

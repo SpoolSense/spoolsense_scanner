@@ -871,6 +871,17 @@ void ConfigurationManager::getBambuConfig(BambuConfigUpdate& out) const {
 }
 
 #ifndef NATIVE_TEST
+// putString() returns 0 for a failed write and for a stored empty string
+// alike, so a failed clear would read as success. An empty value is stored
+// as "no key" instead: remove() reports its own failure, and loadFromNVS()
+// reads a missing key as empty.
+static bool storeBambuString(Preferences& prefs, const char* key, const char* value) {
+    if (value[0] == '\0') {
+        return !prefs.isKey(key) || prefs.remove(key);
+    }
+    return prefs.putString(key, value) == strlen(value);
+}
+
 bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate& update) {
     // The rules stop at each field's limit, so a field that arrived full and
     // unterminated is refused here instead of being read past its end.
@@ -889,12 +900,11 @@ bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate& update) {
     }
 
     bool ok = prefs.putBool(NVS_KEY_BAMBU_ON, update.enabled != 0) == 1;
-    ok = (prefs.putString(NVS_KEY_BAMBU_HOST, update.host) == strlen(update.host)) && ok;
-    ok = (prefs.putString(NVS_KEY_BAMBU_SERIAL, update.serial) == strlen(update.serial)) && ok;
+    ok = storeBambuString(prefs, NVS_KEY_BAMBU_HOST, update.host) && ok;
+    ok = storeBambuString(prefs, NVS_KEY_BAMBU_SERIAL, update.serial) && ok;
     // Skip an empty access code: the page leaves it blank to keep the stored one
     if (update.access_code[0] != '\0') {
-        ok = (prefs.putString(NVS_KEY_BAMBU_CODE, update.access_code) ==
-              strlen(update.access_code)) && ok;
+        ok = storeBambuString(prefs, NVS_KEY_BAMBU_CODE, update.access_code) && ok;
     }
     prefs.end();
 

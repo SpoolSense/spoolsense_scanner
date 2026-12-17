@@ -2,6 +2,7 @@
 #define BAMBU_CONFIG_RULES_H
 
 #include <cstddef>
+#include <cstring>
 
 // BambuConfigRules — what the Bambu direct mode printer settings may hold
 // (issue #387). The settings API and the NVS read both go through these, so a
@@ -113,6 +114,11 @@ inline bool hostValid(const char* s) {
     return hostError(s) == nullptr;
 }
 
+constexpr char SERIAL_ERROR[] =
+    "Serial number must be letters and digits only (max 31 characters)";
+constexpr char ACCESS_CODE_ERROR[] =
+    "Access code must not contain spaces (max 15 characters)";
+
 // The serial becomes part of an MQTT topic, so '/', '+' and '#' must never
 // get in. Bambu serials are letters and digits only.
 inline bool serialValid(const char* s) {
@@ -147,15 +153,54 @@ inline const char* updateError(bool enabled, const char* host, const char* seria
         return hostError(host);
     }
     if (hasSerial && !serialValid(serial)) {
-        return "Serial number must be letters and digits only (max 31 characters)";
+        return SERIAL_ERROR;
     }
     if (hasCode && !accessCodeValid(accessCode)) {
-        return "Access code must not contain spaces (max 15 characters)";
+        return ACCESS_CODE_ERROR;
     }
     if (enabled && !(hasHost && hasSerial && (hasCode || storedCode))) {
         return "Printer host, serial number and access code are required to enable the printer link";
     }
     return nullptr;
+}
+
+// A text value with its real length, as a JSON parser hands it over. A JSON
+// string can hold a NUL ("\u0000"): read as a C string, "192.0.2.10\0:8883"
+// would pass every rule above as its first ten characters and be saved as
+// something the request never said.
+struct Text {
+    const char* data;
+    size_t size;
+};
+
+// The three values of an update as C strings, sized for the limits above.
+struct UpdateFields {
+    char host[HOST_MAX_LEN + 1];
+    char serial[SERIAL_MAX_LEN + 1];
+    char accessCode[ACCESS_CODE_MAX_LEN + 1];
+};
+
+// Copies text into out as a C string. False, with out left empty, when the
+// value does not fit or has a NUL inside it. Reads exactly text.size bytes.
+inline bool copyText(Text text, char* out, size_t cap) {
+    out[0] = '\0';
+    if (text.size == 0) return true;
+    if (!text.data || text.size >= cap) return false;
+    if (memchr(text.data, '\0', text.size) != nullptr) return false;
+    memcpy(out, text.data, text.size);
+    out[text.size] = '\0';
+    return true;
+}
+
+// updateError() for values that arrive with a length: fills out and returns
+// why the update cannot be saved, or nullptr when it can. out is only
+// meaningful when nullptr comes back.
+inline const char* readUpdate(bool enabled, Text host, Text serial, Text accessCode,
+                              bool storedCode, UpdateFields& out) {
+    if (!copyText(host, out.host, sizeof(out.host))) return HOST_ERROR_FORMAT;
+    if (!copyText(serial, out.serial, sizeof(out.serial))) return SERIAL_ERROR;
+    if (!copyText(accessCode, out.accessCode, sizeof(out.accessCode))) return ACCESS_CODE_ERROR;
+    return updateError(enabled, out.host, out.serial, out.accessCode, storedCode);
 }
 
 }  // namespace BambuConfigRules

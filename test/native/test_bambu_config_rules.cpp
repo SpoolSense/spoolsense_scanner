@@ -127,6 +127,59 @@ int main() {
     CHECK(updateError(false, nullptr, nullptr, nullptr, false) == nullptr,
           "null fields count as empty");
 
+    // Values that arrive with a length, as from the JSON parser. A NUL inside
+    // one must not let its beginning pass for the whole value.
+    {
+        UpdateFields f;
+        const char hostWithNul[] = "192.0.2.10\0:8883";
+        const Text host{hostWithNul, sizeof(hostWithNul) - 1};
+        const Text serial{"EXAMPLE123", 10};
+        const Text code{"ABCDEFGH", 8};
+        const Text none{nullptr, 0};
+        CHECK(hostError(hostWithNul) == nullptr && host.size == 16,
+              "read as a C string, the host with a NUL looks valid");
+        CHECK(same(readUpdate(true, host, serial, code, false, f), HOST_ERROR_FORMAT),
+              "a NUL inside the host is refused");
+        CHECK(same(readUpdate(true, {"192.0.2.10", 10}, {"EXAMPLE\0" "123", 11}, code, false, f),
+                   SERIAL_ERROR), "a NUL inside the serial is refused");
+        CHECK(same(readUpdate(true, {"192.0.2.10", 10}, serial, {"ABCD\0EFG", 8}, false, f),
+                   ACCESS_CODE_ERROR), "a NUL inside the access code is refused");
+        CHECK(same(readUpdate(false, {"\0", 1}, none, none, false, f), HOST_ERROR_FORMAT),
+              "a value that is only a NUL is not an empty value");
+
+        CHECK(readUpdate(true, {"192.0.2.10", 10}, serial, code, false, f) == nullptr &&
+              strcmp(f.host, "192.0.2.10") == 0 && strcmp(f.serial, "EXAMPLE123") == 0 &&
+              strcmp(f.accessCode, "ABCDEFGH") == 0,
+              "a clean update is copied out in full");
+        // Only the counted bytes belong to the value, whatever follows them.
+        CHECK(readUpdate(false, {"p3c.local:8883", 9}, none, none, false, f) == nullptr &&
+              strcmp(f.host, "p3c.local") == 0 && f.serial[0] == '\0' && f.accessCode[0] == '\0',
+              "a value is read by its length, not up to a terminator");
+
+        const std::string host63(63, 'a'), host64(64, 'a'), serial32(32, '7'), code16(16, 'x');
+        CHECK(readUpdate(false, {host63.data(), 63}, none, none, false, f) == nullptr &&
+              strlen(f.host) == 63, "a 63 character host fits by length");
+        CHECK(same(readUpdate(false, {host64.data(), 64}, none, none, false, f), HOST_ERROR_FORMAT) &&
+              same(readUpdate(false, none, {serial32.data(), 32}, none, false, f), SERIAL_ERROR) &&
+              same(readUpdate(false, none, none, {code16.data(), 16}, true, f), ACCESS_CODE_ERROR),
+              "an over-long value is refused by its length, not cut");
+        CHECK(same(readUpdate(false, {nullptr, 5}, none, none, false, f), HOST_ERROR_FORMAT),
+              "a length without data is refused");
+        {
+            // A value exactly as long as the buffer has no room for its NUL.
+            char buffer[5] = {'#', '#', '#', '#', '#'};
+            CHECK(!copyText({"abcd", 4}, buffer, 4) && buffer[0] == '\0' && buffer[4] == '#',
+                  "a value as long as its buffer is refused and nothing is written past it");
+            CHECK(copyText({"abc", 3}, buffer, 4) && strcmp(buffer, "abc") == 0 && buffer[4] == '#',
+                  "a value one shorter than its buffer fits exactly");
+        }
+        CHECK(same(readUpdate(true, {"192l168.1.82", 12}, serial, code, false, f),
+                   HOST_ERROR_NOT_AN_IP) &&
+              readUpdate(true, {"192.0.2.10", 10}, serial, none, false, f) != nullptr &&
+              readUpdate(true, {"192.0.2.10", 10}, serial, none, true, f) == nullptr,
+              "the field rules apply to the copied values");
+    }
+
     // sendError() escapes the message into a 192 byte buffer next to a JSON
     // wrapper; a longer message would reach the page cut off.
     {
@@ -134,6 +187,8 @@ int main() {
             HOST_ERROR_FORMAT,
             HOST_ERROR_NOT_AN_IP,
             HOST_ERROR_LEADING_ZERO,
+            SERIAL_ERROR,
+            ACCESS_CODE_ERROR,
             updateError(false, "http://printer", "", "", false),
             updateError(false, "", "bad/serial", "", false),
             updateError(false, "", "", "bad code", false),

@@ -4,8 +4,9 @@
 // Only the esp32s3devkitc_bambu build serves it: no other build references
 // BAMBU_CONFIG_HTML_GZ, so the page adds nothing to their images.
 // Field rules mirror src/BambuConfigRules.h; the server has the final word.
-// The address rule (hostProblem) and its three messages are checked against
-// that header by test/native/test_bambu_page_rules.py.
+// test/native/test_bambu_page_rules.py runs this page's script under node:
+// the address rule and its three messages against that header, and what Save
+// and "Save anyway" send.
 
 const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -190,31 +191,51 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       return '';
     }
 
+    var FIELD_IDS = ['bambu_enabled', 'bambu_host', 'bambu_serial', 'bambu_code'];
+
+    // The values the scanner checked and found no printer for. "Save anyway"
+    // sends exactly these, never what the form holds by then: an address that
+    // was typed in later has not been checked by anyone.
+    var uncheckedOffer = null;
+
+    function withdrawOffer() {
+      uncheckedOffer = null;
+      document.getElementById('saveAnywayBtn').classList.add('hidden');
+    }
+
+    // The fields are locked while a request is out, so what comes back is
+    // about the values still on screen.
     function setBusy(busy, label) {
       var btn = document.getElementById('saveBtn');
       btn.disabled = busy;
       btn.textContent = busy ? label : 'Save & Reboot';
       document.getElementById('saveAnywayBtn').disabled = busy;
+      FIELD_IDS.forEach(function(id) { document.getElementById(id).disabled = busy; });
     }
 
-    // anyway: the scanner found no printer at the address and the user chose
-    // to save it all the same, so the scanner must not check again.
-    function save(anyway) {
-      if (showHostProblem()) {
-        document.getElementById('bambu_host').focus();
-        return;
-      }
-      var body = {
+    function readForm() {
+      return {
         enabled: document.getElementById('bambu_enabled').checked ? 1 : 0,
         host: document.getElementById('bambu_host').value.trim(),
         serial: document.getElementById('bambu_serial').value.trim(),
         access_code: document.getElementById('bambu_code').value.trim()
       };
-      var problem = validate(body);
-      if (problem) { showResult(problem, 'error'); return; }
-      if (anyway) body.skip_check = true;
+    }
 
-      var anywayBtn = document.getElementById('saveAnywayBtn');
+    function sameValues(a, b) {
+      return a.enabled === b.enabled && a.host === b.host && a.serial === b.serial &&
+             a.access_code === b.access_code;
+    }
+
+    // values: what readForm() gave. anyway: the scanner found no printer for
+    // exactly these values and the user chose to save them all the same.
+    function send(values, anyway) {
+      var body = {
+        enabled: values.enabled, host: values.host, serial: values.serial,
+        access_code: values.access_code
+      };
+      if (anyway) body.skip_check = true;
+      withdrawOffer();
       setBusy(true, (body.enabled && !anyway) ? 'Checking the printer...' : 'Saving...');
 
       fetch('/api/bambu/config', {
@@ -225,7 +246,6 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
         return res.json().then(function(data) { return { ok: res.ok, data: data || {} }; });
       }).then(function(reply) {
         if (reply.ok && reply.data.success) {
-          anywayBtn.classList.add('hidden');
           showResult('Settings saved! Rebooting in 3 seconds...', 'success');
           setTimeout(function() {
             document.getElementById('saveResult').textContent += '\nReloading page in 10 seconds...';
@@ -234,10 +254,18 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
           return;
         }
         setBusy(false);
-        var failed = reply.data.check_failed === true;
-        anywayBtn.classList.toggle('hidden', !failed);
-        showResult((reply.data.error || 'Failed to save settings') +
-                   (failed ? '\nNothing was saved. If the printer is only switched off, choose Save anyway.' : ''),
+        if (reply.data.check_failed !== true) {
+          showResult(reply.data.error || 'Failed to save settings', 'error');
+          return;
+        }
+        if (!sameValues(readForm(), values)) {
+          showResult('The settings were changed while the printer was being checked. Nothing was saved. Choose Save to check them again.', 'error');
+          return;
+        }
+        uncheckedOffer = values;
+        document.getElementById('saveAnywayBtn').classList.remove('hidden');
+        showResult((reply.data.error || 'The printer could not be checked.') +
+                   '\nNothing was saved. If the printer is only switched off, choose Save anyway.',
                    'error');
       }).catch(function() {
         setBusy(false);
@@ -245,28 +273,39 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       });
     }
 
+    function save() {
+      if (showHostProblem()) {
+        document.getElementById('bambu_host').focus();
+        return;
+      }
+      var values = readForm();
+      var problem = validate(values);
+      if (problem) { showResult(problem, 'error'); return; }
+      send(values, false);
+    }
+
     document.getElementById('bambu_host').addEventListener('change', showHostProblem);
     document.getElementById('bambu_host').addEventListener('input', function() {
       if (!document.getElementById('hostError').classList.contains('hidden')) showHostProblem();
     });
 
-    // "Save anyway" belongs to the values the scanner just checked. Once the
-    // form changes, it goes away with its message and the next save is
-    // checked again.
+    // Once the form changes, the offer goes away with its message and the
+    // next save is checked again.
     ['input', 'change'].forEach(function(type) {
       document.getElementById('bambuForm').addEventListener(type, function() {
-        var anywayBtn = document.getElementById('saveAnywayBtn');
-        if (anywayBtn.classList.contains('hidden')) return;
-        anywayBtn.classList.add('hidden');
+        if (!uncheckedOffer) return;
+        withdrawOffer();
         document.getElementById('saveResult').className = 'hidden';
       });
     });
 
     document.getElementById('bambuForm').addEventListener('submit', function(e) {
       e.preventDefault();
-      save(false);
+      save();
     });
-    document.getElementById('saveAnywayBtn').addEventListener('click', function() { save(true); });
+    document.getElementById('saveAnywayBtn').addEventListener('click', function() {
+      if (uncheckedOffer) send(uncheckedOffer, true);
+    });
   </script>
 </body>
 </html>
