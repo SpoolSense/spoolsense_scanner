@@ -177,7 +177,11 @@ void BambuLink::logStatus(const char* when) {
 
 void BambuLink::taskLoop() {
     uint32_t backoffMs = BACKOFF_MIN_MS;
-    uint32_t nextAttemptMs = 0;
+    // Elapsed time since the last failed attempt, so a millis() wrap during a
+    // long healthy session cannot hold off the next connect.
+    bool retryPending = false;
+    uint32_t failedAtMs = 0;
+    uint32_t waitMs = 0;
     uint32_t lastReportMs = 0;
 
     for (;;) {
@@ -201,14 +205,17 @@ void BambuLink::taskLoop() {
             }
             // Checked again here: a firmware update may have started since
             // the top of the loop, and a connect takes the heap and the radio.
-            if (WiFi.status() == WL_CONNECTED && static_cast<int32_t>(millis() - nextAttemptMs) >= 0 &&
+            if (WiFi.status() == WL_CONNECTED && (!retryPending || millis() - failedAtMs >= waitMs) &&
                 !WebServerManager::getInstance().otaExclusive()) {
                 if (connectOnce()) {
                     if (stateHandler_) stateHandler_(true, stateContext_);
+                    retryPending = false;
                     backoffMs = BACKOFF_MIN_MS;
                     logStatus("after connect");
                 } else {
-                    nextAttemptMs = millis() + backoffMs;
+                    retryPending = true;
+                    failedAtMs = millis();
+                    waitMs = backoffMs;
                     backoffMs = backoffMs * 2 > BACKOFF_MAX_MS ? BACKOFF_MAX_MS : backoffMs * 2;
                 }
             }

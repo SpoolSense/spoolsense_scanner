@@ -73,6 +73,9 @@ public:
     uint32_t bytesFetched() const { return bytesFetched_; }
     uint32_t requests() const { return requests_; }
     const char* lastError() const { return error_; }
+    // The last failure was a request stopped or refused for a firmware
+    // update, not a problem with the file or the server.
+    bool stoppedForOta() const { return otaStopped_; }
 
 private:
     static constexpr uint32_t READ_TIMEOUT_MS = 10000;
@@ -102,6 +105,7 @@ private:
         bool busy = false;  // reader's view: a chunk is assigned and not collected
         bool ok = false;
         bool quit = false;
+        bool otaStop = false;  // the last request ended for a firmware update
         char error[96] = {};
     };
 
@@ -121,6 +125,7 @@ private:
     // Waits until no lane is fetching, so lane 0's connection and every buffer are the caller's.
     void quiesce();
     void assign(size_t laneIndex, uint32_t chunk);
+    void laneFailed(const Lane& lane);
     void fail(const char* format, ...) __attribute__((format(printf, 2, 3)));
 
     Lane lanes_[LANES];
@@ -141,6 +146,7 @@ private:
     uint32_t bytesFetched_ = 0;
     uint32_t requests_ = 0;
     bool failed_ = false;
+    bool otaStopped_ = false;
     char error_[96] = {};
 };
 

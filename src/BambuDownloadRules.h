@@ -106,10 +106,11 @@ inline bool answersRange(const ContentRange& got, uint32_t first, uint32_t last,
     return got.first == first && got.last == last && bodyLength == last - first + 1;
 }
 
-// The answer to "bytes=-maxLength" ends at the file's last byte and is as
-// long as the body that came with it.
+// The answer to "bytes=-maxLength" is the whole suffix: the last maxLength
+// bytes, or the whole file when it is shorter, as long as the body with it.
 inline bool answersTail(const ContentRange& got, uint32_t maxLength, uint32_t bodyLength) {
-    return got.last == got.total - 1 && bodyLength == got.last - got.first + 1 && bodyLength <= maxLength;
+    const uint32_t want = got.total < maxLength ? got.total : maxLength;
+    return got.last == got.total - 1 && bodyLength == got.last - got.first + 1 && bodyLength == want;
 }
 
 }  // namespace BambuDownloadRules

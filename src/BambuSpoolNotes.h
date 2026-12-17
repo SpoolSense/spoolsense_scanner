@@ -64,6 +64,19 @@ public:
         return true;
     }
 
+    // True when the spool is known and its material changed. The grams and
+    // colour stay as they are.
+    bool setType(const char* uid, const char* type) {
+        const size_t at = indexOf(uid);
+        if (at == count_ || !type) return false;
+        BambuSpoolNote& note = notes_[at];
+        char clean[sizeof(note.type)] = {};
+        strncpy(clean, type, sizeof(clean) - 1);
+        if (strcmp(note.type, clean) == 0) return false;
+        memcpy(note.type, clean, sizeof(note.type));
+        return true;
+    }
+
     // True when the spool is known and its colour changed.
     bool setColor(const char* uid, const uint8_t rgb[3]) {
         const size_t at = indexOf(uid);

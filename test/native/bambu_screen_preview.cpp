@@ -141,20 +141,22 @@ void renderBands(const BambuScreenState& s) {
     }
 }
 
+// False when any write or the close failed, a full disk included.
 bool writePpm(const std::string& path) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
-    fprintf(f, "P6\n%d %d\n255\n", SCREEN, SCREEN);
-    for (int y = 0; y < SCREEN; y++) {
-        for (int x = 0; x < SCREEN; x++) {
+    bool ok = fprintf(f, "P6\n%d %d\n255\n", SCREEN, SCREEN) > 0;
+    for (int y = 0; ok && y < SCREEN; y++) {
+        for (int x = 0; ok && x < SCREEN; x++) {
             const unsigned char rgb[3] = {static_cast<unsigned char>(frame[y][x] >> 16),
                                           static_cast<unsigned char>(frame[y][x] >> 8),
                                           static_cast<unsigned char>(frame[y][x])};
-            fwrite(rgb, 1, 3, f);
+            ok = fwrite(rgb, 1, 3, f) == 3;
         }
     }
-    fclose(f);
-    return true;
+    if (ferror(f)) ok = false;
+    if (fclose(f) != 0) ok = false;
+    return ok;
 }
 
 // ---- example states ----------------------------------------------------------

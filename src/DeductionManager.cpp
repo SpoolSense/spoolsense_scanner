@@ -62,7 +62,9 @@ float DeductionManager::readPendingLocked(const char* uid) {
     prefs.begin("deductions", true);  // RO mode
     float value = prefs.getFloat(key, 0.0f);
     prefs.end();
-    return value;
+    const Unsaved* unsaved = findUnsaved(key);
+    if (unsaved) value -= unsaved->grams;
+    return value > 0.0f ? value : 0.0f;
 #else
     (void)uid;
     return 0.0f;
@@ -84,18 +86,16 @@ bool DeductionManager::writePendingLocked(const char* uid, float grams) {
         ok = !prefs.isKey(key) || prefs.remove(key);
     }
     prefs.end();
+    if (ok) {
+        // The stored total is the true one again.
+        Unsaved* unsaved = findUnsaved(key);
+        if (unsaved) unsaved->key[0] = '\0';
+    }
     return ok;
 #else
     (void)uid;
     (void)grams;
     return true;
-#endif
-}
-
-void DeductionManager::clearPendingLocked(const char* uid) {
-    writePendingLocked(uid, 0.0f);
-#ifndef NATIVE_TEST
-    Serial.printf("DeductionManager: Cleared pending deduction for %s\n", uid);
 #endif
 }
 
@@ -106,17 +106,55 @@ void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
 #ifndef NATIVE_TEST
     float latest = readPendingLocked(uid);
     float remainder = latest - snapshot;
+    bool saved;
     if (remainder > 0.0f) {
-        writePendingLocked(uid, remainder);
+        saved = writePendingLocked(uid, remainder);
         Serial.printf("DeductionManager: Settled %.1fg for %s (%.1fg added during write stays pending)\n",
                       snapshot, uid, remainder);
     } else {
-        clearPendingLocked(uid);
+        saved = writePendingLocked(uid, 0.0f);
+        Serial.printf("DeductionManager: Cleared pending deduction for %s\n", uid);
+    }
+    if (saved) return;
+    // Applied, but still in NVS: held back in RAM, never applied again and
+    // never sent to Spoolman again to make up for the failed write.
+    char key[16];
+    makeNvsKey(uid, key, sizeof(key));
+    const float applied = remainder > 0.0f ? snapshot : latest;
+    if (rememberUnsaved(key, applied)) {
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it: held back until the next save\n",
+                                           applied, uid);
+    } else {
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it and no room to hold it back: "
+                                           "it may be applied again\n",
+                                           applied, uid);
     }
 #else
     (void)uid;
     (void)snapshot;
 #endif
+}
+
+DeductionManager::Unsaved* DeductionManager::findUnsaved(const char* key) {
+    for (Unsaved& unsaved : unsaved_) {
+        if (unsaved.key[0] != '\0' && strcmp(unsaved.key, key) == 0) return &unsaved;
+    }
+    return nullptr;
+}
+
+bool DeductionManager::rememberUnsaved(const char* key, float grams) {
+    Unsaved* unsaved = findUnsaved(key);
+    if (unsaved) {
+        unsaved->grams += grams;
+        return true;
+    }
+    for (Unsaved& slot : unsaved_) {
+        if (slot.key[0] != '\0') continue;
+        snprintf(slot.key, sizeof(slot.key), "%s", key);
+        slot.grams = grams;
+        return true;
+    }
+    return false;
 }
 
 bool DeductionManager::takeMutex() {

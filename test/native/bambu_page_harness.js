@@ -92,6 +92,7 @@ function loadPage(input, status) {
         staged: els.trayStaged.classList.contains('hidden') ? null : els.trayStaged.textContent,
         mismatch: els.trayMismatch.classList.contains('hidden') ? null : els.trayMismatch.textContent,
         stale: els.trayStale.classList.contains('hidden') ? null : els.trayStale.textContent,
+        omitted: els.trayOmitted.classList.contains('hidden') ? null : els.trayOmitted.textContent,
         link: els.linkStatus.classList.contains('hidden') ? null
                                                           : { text: els.linkStatus.textContent, color: els.linkStatus.style.color },
         list: els.trayList.children.map(dump),

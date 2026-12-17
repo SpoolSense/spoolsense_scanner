@@ -74,6 +74,19 @@ static void testColor() {
     CHECK(notes.set("04AA", "PETG", 5) && !notes.find("04AA")->hasColor, "set without one clears it");
 }
 
+static void testSetType() {
+    BambuSpoolNotes notes;
+    const uint8_t red[3] = {200, 10, 10};
+    notes.set("04AA", "", 700, red);
+    CHECK(notes.setType("04AA", "PLA"), "a material is filled in");
+    const BambuSpoolNote* note = notes.find("04AA");
+    CHECK(strcmp(note->type, "PLA") == 0 && note->gramsLeft == 700 && note->hasColor &&
+              memcmp(note->color, red, sizeof(red)) == 0,
+          "and the grams and the colour stay");
+    CHECK(!notes.setType("04AA", "PLA") && !notes.setType("04BB", "PLA") && !notes.setType("04AA", nullptr),
+          "the same material, an unknown spool or no material change nothing");
+}
+
 static void testVersionOne() {
     // A table as version 1 stored it: uid, type, grams, no colour.
     uint8_t v1[2 + 2 * 37] = {1, 2};
@@ -182,6 +195,7 @@ int main() {
     testSetAndFind();
     testGrams();
     testColor();
+    testSetType();
     testVersionOne();
     testPruneAndFull();
     testBlob();

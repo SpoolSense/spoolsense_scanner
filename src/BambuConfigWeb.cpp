@@ -238,6 +238,7 @@ void WebServerManager::handleApiGetBambuStatus() {
         tray["grams"] = job.trays[i].grams;
     }
 
+    doc["trays_omitted"] = job.traysOmitted;
     if (stagedSpool.staged) {
         JsonObject staged = doc["staged"].to<JsonObject>();
         staged["uid"] = stagedSpool.uid;
@@ -274,9 +275,12 @@ void WebServerManager::handleApiGetBambuStatus() {
     }
 
     // A document cut short by a failed allocation would show missing trays
-    // as the printer's real state.
+    // as the printer's real state. The String writer counts bytes it could
+    // not append, so the body itself is measured.
+    const size_t expected = measureJson(doc);
     String body;
-    if (doc.overflowed() || serializeJson(doc, body) != measureJson(doc) || body.length() == 0) {
+    serializeJson(doc, body);
+    if (doc.overflowed() || expected == 0 || body.length() != expected) {
         sendError(500, "The printer status did not fit in memory. Try again.");
         return;
     }

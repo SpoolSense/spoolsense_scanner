@@ -117,6 +117,7 @@ struct SpoolmanSyncedPayload {
     float density;               // g/cm³ (0 = not available)
     float diameter_mm;           // mm (0 = not available)
     bool is_uid_lookup;          // True = result of a UID-only lookup (generic tag)
+    bool weight_known;           // UID lookup: Spoolman gave the remaining weight, kg_remaining is no fallback
 };
 
 struct TagRemovedPayload {
@@ -303,6 +304,8 @@ private:
     BambuScreenState bambuScreen_ = {};
     bool bambuScreenReady_ = false;  // the printer has reported at least once
     char bambuLastScanned_[17] = {0};
+    static constexpr uint32_t BAMBU_STAGING_CHECK_MS = 1000;
+    uint32_t bambuStagingCheckMs_ = 0;
 #endif
     bool sendAssignSpool(const char* toolNumber);
     void finishPrint(float gramsUsed, bool canceled);

@@ -46,6 +46,7 @@ struct SpoolDetails {
     int16_t bed_temp;            // Spoolman settings_bed_temp (0 = not set)
     float density;               // g/cm³ from filament record (0 = not set)
     float diameter_mm;           // mm from filament record (0 = not set)
+    bool weight_known;           // Spoolman gave remaining_weight; else remaining_weight_g is a fallback
     bool valid;                  // indicates successful retrieval
 };
 

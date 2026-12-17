@@ -290,6 +290,7 @@ static void testReturn() {
         put(t, T1, UID_A, 7);
         t.onTrayEmptied(T1, 0);
         t.onScan(UID_B, 2, 10);
+        CHECK(!t.holds(UID_A, 10), "the scan ends the return at once, while its window is still open");
         CHECK(is(t.onTrayFilled(T1, 10 + BambuTrayLinks::STAGE_WINDOW_MS), BambuFillOutcome::UnknownSpool, false) &&
                   unlinked(t, T1),
               "a scan in between that ran out still ends the return");

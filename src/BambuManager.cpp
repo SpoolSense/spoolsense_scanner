@@ -13,6 +13,7 @@
 #include "DeductionManager.h"
 #include "LogBuffer.h"
 #include "TaskUtils.h"
+#include "WebServerManager.h"
 
 // A print that ended before its table arrived, kept when the next print
 // started: what settling and booking it needs, as it was at that moment.
@@ -259,6 +260,26 @@ void BambuManager::refreshScreen() {
     publishChanges();
 }
 
+void BambuManager::expireStaging() {
+    if (!work_) return;
+    {
+        Locked hold(lock_);
+        // Before the first report the printer view is not drawn yet.
+        if (!expireStagingLocked(millis()) || !reported_) return;
+    }
+    publishChanges();
+}
+
+// Caller holds lock_.
+bool BambuManager::expireStagingLocked(uint32_t now) {
+    if (!links_.expireStaging(now)) return false;
+    LogBuffer::getInstance().logPrintf("BambuManager: scanned spool %s was not put in a tray in time\n",
+                                       stagedNote_.uid);
+    stagedNote_ = {};
+    screenDirty_ = true;
+    return true;
+}
+
 // Caller holds lock_.
 void BambuManager::afterReport() {
     const BambuPrintMonitor& monitor = work_->monitor;
@@ -282,13 +303,14 @@ void BambuManager::afterReport() {
         }
         screenDirty_ = true;
     }
-    const uint32_t now = millis();
-    if (links_.expireStaging(now)) {
-        LogBuffer::getInstance().logPrintf("BambuManager: scanned spool %s was not put in a tray in time\n",
-                                           stagedNote_.uid);
-        stagedNote_ = {};
+    // A print the scanner did not see start raises no event.
+    const bool untracked = monitor.runningWithoutJob();
+    if (untracked != untrackedShown_) {
+        untrackedShown_ = untracked;
         screenDirty_ = true;
     }
+    const uint32_t now = millis();
+    expireStagingLocked(now);
     links_.expireRemovals(now);
 }
 
@@ -405,6 +427,15 @@ bool BambuManager::printerBusy() const {
            (report.hasGcodeState && busyState(report.gcodeState));
 }
 
+// Caller holds lock_. True while the report being applied ends the followed
+// print: the monitor raises its tray events before the end, so a spool taken
+// out in that report still printed every layer.
+bool BambuManager::reportEndsPrint() const {
+    const BambuReport& report = work_->report;
+    return work_->monitor.jobActive() && report.hasGcodeState && report.gcodeState != BambuGcodeState::Unknown &&
+           !busyState(report.gcodeState);
+}
+
 // Caller holds lock_. Call before the links change, then linksChanged().
 void BambuManager::linksChanging() {
     work_->linksBefore = links_;
@@ -415,10 +446,11 @@ void BambuManager::linksChanged() {
     // While a print is followed, the grams a tray used so far belong to the
     // spool that was linked until now.
     if (phase_ == Phase::Fetching || (phase_ == Phase::Tracking && !tracker_.closed())) {
-        const int32_t layer = finished_ || stopped_ ? BambuSpoolShares::AFTER_END : layer_;
+        const int32_t layer = finished_ || stopped_ || reportEndsPrint() ? BambuSpoolShares::AFTER_END : layer_;
         if (!work_->shares.noteChanges(work_->linksBefore, links_, layer)) {
             LogBuffer::getInstance().logPrintf(
-                "BambuManager: too many tray changes in this print to keep apart, some grams go to a later spool\n");
+                "BambuManager: too many tray changes in this print to keep apart, later grams of the changed tray "
+                "are not booked\n");
         }
     }
     // A spool that is out of its tray keeps its note while it may come back.
@@ -469,9 +501,7 @@ void BambuManager::onSpoolInfo(const char* uid, const char* type, int32_t gramsL
         const BambuSpoolNote* known = notes_.find(id);
         if (known) {
             bool changed = false;
-            if (known->type[0] == '\0' && type && type[0] != '\0') {
-                changed = notes_.set(id, type, known->gramsLeft);
-            }
+            if (known->type[0] == '\0' && type && type[0] != '\0') changed = notes_.setType(id, type);
             if (gramsLeft >= 0 && notes_.setGrams(id, gramsLeft)) changed = true;
             if (rgb && !notes_.find(id)->hasColor && notes_.setColor(id, rgb)) changed = true;
             if (changed) saveNotes_ = screenDirty_ = true;
@@ -527,7 +557,13 @@ void BambuManager::fetchTaskEntry(void* self) {
 
 void BambuManager::fetchLoop() {
     for (;;) {
-        xTaskNotifyWait(0, UINT32_MAX, nullptr, retryBookings_ ? pdMS_TO_TICKS(BOOKING_RETRY_MS) : portMAX_DELAY);
+        TickType_t wait = portMAX_DELAY;
+        if (waitForOta_) {
+            wait = pdMS_TO_TICKS(OTA_POLL_MS);
+        } else if (retryBookings_) {
+            wait = pdMS_TO_TICKS(BOOKING_RETRY_MS);
+        }
+        xTaskNotifyWait(0, UINT32_MAX, nullptr, wait);
         // A print that ended while its file was still being read is settled
         // by fetchNext itself; its bookings go out before the next download.
         while (fetchNext()) {
@@ -540,12 +576,17 @@ void BambuManager::fetchLoop() {
 }
 
 // Runs on the download task. Fetches one table: a kept ended print's first,
-// then the current print's. False when no print waits for one.
+// then the current print's. False when no print waits for one, or when a
+// firmware update has the network: the table is fetched after it.
 bool BambuManager::fetchNext() {
     uint32_t serial;
     {
         Locked hold(lock_);
         const EndedJob& ended = work_->ended;
+        const bool waiting = (ended.waiting && fetchSerial_ != ended.serial) ||
+                             (phase_ == Phase::Fetching && fetchSerial_ != jobSerial_);
+        waitForOta_ = waiting && WebServerManager::getInstance().otaExclusive();
+        if (waitForOta_) return false;
         if (ended.waiting && fetchSerial_ != ended.serial) {
             work_->fetchJob = ended.job;
             serial = ended.serial;
@@ -562,6 +603,13 @@ bool BambuManager::fetchNext() {
 
     Locked hold(lock_);
     screenDirty_ = true;
+    if (!ok && (fetch_->stoppedForOta() || WebServerManager::getInstance().otaExclusive())) {
+        // Not the file's fault: the same table is fetched again after the update.
+        fetchSerial_ = 0;
+        waitForOta_ = true;
+        LogBuffer::getInstance().logPrintf("BambuManager: usage table download paused for a firmware update\n");
+        return false;
+    }
     if (work_->ended.waiting && work_->ended.serial == serial) {
         settleEndedJob(ok);
         return true;
@@ -651,7 +699,7 @@ void BambuManager::prepareBookings(const BambuTrayLinks& links, const BambuSpool
         const float grams = tracker_.trayGrams(i);
         if (grams < MIN_BOOKED_GRAMS) continue;
         const BambuSpool last = links.spoolFor(slot);
-        shares.split(tracker_, slot, grams, last, [&](const BambuSpool& spool, float part) {
+        const float unknown = shares.split(tracker_, slot, grams, last, [&](const BambuSpool& spool, float part) {
             if (part < MIN_BOOKED_GRAMS) return;
             if (!spool.known()) {
                 log.logPrintf("BambuManager:   %.2f g of AMS %u slot %u came from a spool that was not scanned: not booked\n",
@@ -673,6 +721,11 @@ void BambuManager::prepareBookings(const BambuTrayLinks& links, const BambuSpool
             // does not jump back while Spoolman is being called.
             if (notes_.use(spool.uid, part)) saveNotes_ = true;
         });
+        if (unknown >= MIN_BOOKED_GRAMS) {
+            log.logPrintf("BambuManager:   %.2f g of AMS %u slot %u came after more tray changes than could be kept "
+                          "apart: not booked\n",
+                          static_cast<double>(unknown), slot.ams, slot.slot + 1);
+        }
     }
     if (queued) xTaskNotify(fetchTask_, NOTIFY_BOOK, eSetBits);
 }
@@ -743,7 +796,7 @@ size_t BambuManager::status(Snapshot& job, TrayView* out, size_t capacity, Stage
     if (!work_) return 0;
     Locked hold(lock_);
     snapshotLocked(job);
-    return trayViewsLocked(out, capacity, staged);
+    return trayViewsLocked(out, capacity, staged, &job.traysOmitted);
 }
 
 // Caller holds lock_.
@@ -766,6 +819,8 @@ void BambuManager::snapshotLocked(Snapshot& out) {
 BambuScreenState::Phase BambuManager::screenPhase(bool* usageKnown) {
     *usageKnown = false;
     if (!BambuLink::getInstance().stats().connected) return BambuScreenState::Phase::Offline;
+    // Ahead of the phase: it may still describe the print before this one.
+    if (work_->monitor.runningWithoutJob()) return BambuScreenState::Phase::Printing;
     switch (phase_) {
         case Phase::Fetching:
             return BambuScreenState::Phase::Preparing;
@@ -780,74 +835,110 @@ BambuScreenState::Phase BambuManager::screenPhase(bool* usageKnown) {
         case Phase::Idle:
             break;
     }
-    return work_->monitor.runningWithoutJob() ? BambuScreenState::Phase::Printing : BambuScreenState::Phase::Idle;
+    return BambuScreenState::Phase::Idle;
 }
 
-// Caller holds lock_. Trays come out in unit order, then slot order.
-size_t BambuManager::buildTrays(TrayView* out, size_t capacity) {
+// Caller holds lock_. What each linked spool has supplied to the print being
+// tracked so far, over every tray it was in, split as settlement splits it.
+// used[k] belongs to links_.link(k).
+void BambuManager::liveUse(float* used) const {
+    for (size_t k = 0; k < links_.count(); k++) used[k] = 0.0f;
+    if (!tableReady_ || tracker_.closed()) return;
+    for (size_t i = 0; i < tracker_.trayCount(); i++) {
+        const BambuSlot slot = tracker_.tray(i);
+        work_->shares.split(tracker_, slot, tracker_.trayGrams(i), links_.spoolFor(slot),
+                            [&](const BambuSpool& spool, float part) {
+                                for (size_t k = 0; k < links_.count(); k++) {
+                                    if (strcmp(links_.link(k).spool.uid, spool.uid) == 0) used[k] += part;
+                                }
+                            });
+    }
+}
+
+// Caller holds lock_. Trays come out in unit order, then slot order. When
+// there are more than capacity, the active tray and the linked ones are kept
+// first and *omitted counts the rest.
+size_t BambuManager::buildTrays(TrayView* out, size_t capacity, size_t* omitted) {
     const BambuPrintMonitor& monitor = work_->monitor;
     bool usageKnown;
     const BambuScreenState::Phase phase = screenPhase(&usageKnown);
     const bool feeding = phase == BambuScreenState::Phase::Printing || phase == BambuScreenState::Phase::Preparing;
     const BambuSlot source = feeding ? monitor.activeSource() : BambuTray::none();
+    float used[BambuTrayLinks::MAX_LINKS];
+    liveUse(used);
 
     size_t count = 0;
-    for (size_t i = 0; i < monitor.trayCount() && count < capacity; i++) {
-        const BambuTrayState& seen = *monitor.tray(i);
-        TrayView view = {};
-        BambuScreenTray& tray = view.tray;
-        tray.ams = seen.slot.ams;
-        tray.slot = seen.slot.slot;
-        tray.present = seen.present;
-        tray.described = seen.loaded;
-        tray.hasColor = seen.hasColor;
-        tray.color[0] = static_cast<uint8_t>(seen.color >> 24);
-        tray.color[1] = static_cast<uint8_t>(seen.color >> 16);
-        tray.color[2] = static_cast<uint8_t>(seen.color >> 8);
-        snprintf(tray.type, sizeof(tray.type), "%.*s", static_cast<int>(sizeof(seen.type)), seen.type);
-        tray.active = source.valid && source.ams == seen.slot.ams && source.slot == seen.slot.slot;
-        tray.gramsLeft = BambuScreenTray::GRAMS_UNKNOWN;
-        view.spoolmanId = BambuTrayLinks::NO_SPOOLMAN_ID;
+    size_t left = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < monitor.trayCount(); i++) {
+            const BambuTrayState& seen = *monitor.tray(i);
+            const BambuSpool spool = links_.spoolFor(seen.slot);
+            const bool active = BambuTray::same(source, seen.slot);
+            if ((pass == 0) != (active || spool.known())) continue;
+            if (count == capacity) {
+                left++;
+                continue;
+            }
+            TrayView view = {};
+            BambuScreenTray& tray = view.tray;
+            tray.ams = seen.slot.ams;
+            tray.slot = seen.slot.slot;
+            tray.present = seen.present;
+            tray.described = seen.loaded;
+            tray.hasColor = seen.hasColor;
+            tray.color[0] = static_cast<uint8_t>(seen.color >> 24);
+            tray.color[1] = static_cast<uint8_t>(seen.color >> 16);
+            tray.color[2] = static_cast<uint8_t>(seen.color >> 8);
+            snprintf(tray.type, sizeof(tray.type), "%.*s", static_cast<int>(sizeof(seen.type)), seen.type);
+            tray.active = active;
+            tray.gramsLeft = BambuScreenTray::GRAMS_UNKNOWN;
+            view.spoolmanId = BambuTrayLinks::NO_SPOOLMAN_ID;
 
-        const BambuSpool spool = links_.spoolFor(seen.slot);
-        if (spool.known()) {
-            tray.linked = true;
-            copyText(view.uid, sizeof(view.uid), spool.uid);
-            view.spoolmanId = spool.spoolmanId;
-            const BambuSpoolNote* note = notes_.find(spool.uid);
-            if (note) {
-                tray.gramsLeft = note->gramsLeft;
-                // While a print runs, count down with it: the grams this tray
-                // used so far, updated at every new layer. The note itself
-                // changes once, when the print is settled.
-                if (tray.gramsLeft != BambuScreenTray::GRAMS_UNKNOWN && tableReady_ && !tracker_.closed()) {
-                    const float left = static_cast<float>(tray.gramsLeft) - tracker_.gramsFor(seen.slot);
-                    tray.gramsLeft = left <= 0.0f ? 0 : static_cast<int32_t>(left + 0.5f);
-                }
-                copyText(tray.spoolType, sizeof(tray.spoolType), note->type);
-                tray.spoolHasColor = note->hasColor;
-                memcpy(tray.spoolColor, note->color, sizeof(tray.spoolColor));
-                // Only a tray with a spool in it can disagree with the spool.
-                if (tray.present) {
-                    tray.materialMismatch = BambuMatch::material(note->type, tray.type) == BambuMatch::Verdict::Different;
-                    tray.colorMismatch = BambuMatch::color(note->hasColor, note->color, tray.hasColor, tray.color) ==
-                                         BambuMatch::Verdict::Different;
+            if (spool.known()) {
+                tray.linked = true;
+                copyText(view.uid, sizeof(view.uid), spool.uid);
+                view.spoolmanId = spool.spoolmanId;
+                const BambuSpoolNote* note = notes_.find(spool.uid);
+                if (note) {
+                    tray.gramsLeft = note->gramsLeft;
+                    // While a print runs, count down with what this spool
+                    // supplied so far. The note itself changes once, when
+                    // the print is settled.
+                    if (tray.gramsLeft != BambuScreenTray::GRAMS_UNKNOWN) {
+                        float spoolUsed = 0.0f;
+                        for (size_t k = 0; k < links_.count(); k++) {
+                            if (strcmp(links_.link(k).spool.uid, spool.uid) == 0) spoolUsed = used[k];
+                        }
+                        const float remaining = static_cast<float>(tray.gramsLeft) - spoolUsed;
+                        tray.gramsLeft = remaining <= 0.0f ? 0 : static_cast<int32_t>(remaining + 0.5f);
+                    }
+                    copyText(tray.spoolType, sizeof(tray.spoolType), note->type);
+                    tray.spoolHasColor = note->hasColor;
+                    memcpy(tray.spoolColor, note->color, sizeof(tray.spoolColor));
+                    // Only a tray with a spool in it can disagree with the spool.
+                    if (tray.present) {
+                        tray.materialMismatch =
+                            BambuMatch::material(note->type, tray.type) == BambuMatch::Verdict::Different;
+                        tray.colorMismatch = BambuMatch::color(note->hasColor, note->color, tray.hasColor,
+                                                               tray.color) == BambuMatch::Verdict::Different;
+                    }
                 }
             }
-        }
 
-        size_t at = count++;
-        while (at > 0 && before(tray, out[at - 1].tray)) {
-            out[at] = out[at - 1];
-            at--;
+            size_t at = count++;
+            while (at > 0 && before(tray, out[at - 1].tray)) {
+                out[at] = out[at - 1];
+                at--;
+            }
+            out[at] = view;
         }
-        out[at] = view;
     }
+    if (omitted) *omitted = left;
     return count;
 }
 
 // Caller holds lock_.
-size_t BambuManager::trayViewsLocked(TrayView* out, size_t capacity, StagedView* staged) {
+size_t BambuManager::trayViewsLocked(TrayView* out, size_t capacity, StagedView* staged, size_t* omitted) {
     const uint32_t now = millis();
     if (staged && links_.staged(now)) {
         staged->staged = true;
@@ -856,7 +947,7 @@ size_t BambuManager::trayViewsLocked(TrayView* out, size_t capacity, StagedView*
         const uint32_t waited = now - stagedAtMs_;
         staged->secondsLeft = waited < BambuTrayLinks::STAGE_WINDOW_MS ? (BambuTrayLinks::STAGE_WINDOW_MS - waited) / 1000 : 0;
     }
-    return buildTrays(out, capacity);
+    return buildTrays(out, capacity, omitted);
 }
 
 void BambuManager::fillScreen(BambuScreenState& out) {
@@ -872,14 +963,14 @@ void BambuManager::fillScreen(BambuScreenState& out) {
     out.totalLayers = work_->monitor.totalLayers();
     copyText(out.job, sizeof(out.job), job_.subtaskName);
 
-    const size_t count = buildTrays(views_, BambuScreenState::MAX_TRAYS);
+    const size_t count = buildTrays(views_, BambuScreenState::MAX_TRAYS, nullptr);
     out.trayCount = static_cast<uint8_t>(count);
     for (size_t i = 0; i < count; i++) {
         out.trays[i] = views_[i].tray;
         if (!out.trays[i].active) continue;
         out.activeIndex = static_cast<int8_t>(i);
         const BambuSlot slot = {out.trays[i].ams, out.trays[i].slot, true};
-        if (tableReady_) out.activeUsedGrams = tracker_.gramsFor(slot);
+        if (out.usageKnown) out.activeUsedGrams = tracker_.gramsFor(slot);
     }
 }
 

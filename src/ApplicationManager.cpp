@@ -180,6 +180,13 @@ void ApplicationManager::processMessages() {
         }
     }
 
+#ifdef SPOOLSENSE_BAMBU
+    // A scan nobody put in a tray runs out without a printer report to notice.
+    if (static_cast<uint32_t>(millis() - bambuStagingCheckMs_) >= BAMBU_STAGING_CHECK_MS) {
+        bambuStagingCheckMs_ = millis();
+        BambuManager::getInstance().expireStaging();
+    }
+#endif
 }
 
 // ── Display ─────────────────────────────────────────────────────────────────
@@ -936,10 +943,13 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
             rgb[1] = static_cast<uint8_t>(v >> 8);
             rgb[2] = static_cast<uint8_t>(v);
         }
-        // A lookup's weight is Spoolman's own, so 0 g is an empty spool. A
-        // write sync echoes what was sent, and a nominal tag sends 0 for "none".
+        // A lookup's weight is Spoolman's own when it gave one, so 0 g is an
+        // empty spool. A write sync echoes what was sent, and a nominal tag
+        // sends 0 for "none".
         const float kg = msg.payload.spoolmanSynced.kg_remaining;
-        const bool weightKnown = msg.payload.spoolmanSynced.is_uid_lookup ? kg >= 0.0f : kg > 0.0f;
+        const bool weightKnown = msg.payload.spoolmanSynced.is_uid_lookup
+                                     ? msg.payload.spoolmanSynced.weight_known && kg >= 0.0f
+                                     : kg > 0.0f;
         BambuManager::getInstance().onSpoolInfo(msg.payload.spoolmanSynced.spool_id, materialName,
                                                 weightKnown ? static_cast<int32_t>(kg * 1000.0f + 0.5f) : -1,
                                                 hasColor ? rgb : nullptr);
@@ -1477,10 +1487,12 @@ void ApplicationManager::handleBambuScreen() {
     if (display_ && dashboardRevertAt_ == 0) display_->showBambuScreen(bambuScreen_);
 }
 
-// Also for a result that arrives late, after the last timer ran out: without
-// a fresh one the next printer update would draw over it at once.
+// Also for a result that arrives late, after the last timer ran out, and for
+// one shown before the printer's first report: without a fresh timer the next
+// printer update would draw over it at once. When the timer runs out the
+// printer view is drawn only if the printer has reported.
 void ApplicationManager::armBambuScreenReturn() {
-    if (bambuScreenReady_) dashboardRevertAt_ = millis();
+    dashboardRevertAt_ = millis();
 }
 
 void ApplicationManager::stageSpoolForBambu(const char* uid, int32_t spoolmanId, const char* type,

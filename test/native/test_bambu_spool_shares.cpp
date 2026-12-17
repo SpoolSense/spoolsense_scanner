@@ -180,8 +180,55 @@ static void testFull() {
     const BambuUsageTracker tracker = finished();
     float sum = 0.0f;
     shares.noteChanges(a, none, 3);
-    shares.split(tracker, T1, 5.0f, BambuTrayLinks::noSpool(), [&](const BambuSpool&, float grams) { sum += grams; });
-    CHECK(near(sum, 5), "the shares add up to the tray's total");
+    const float left =
+        shares.split(tracker, T1, 5.0f, BambuTrayLinks::noSpool(), [&](const BambuSpool&, float grams) { sum += grams; });
+    CHECK(near(sum, 5) && near(left, 0), "the shares add up to the tray's total");
+}
+
+// The history fills with T1 going out and back at layer 2. Then, at layer 4,
+// A is replaced by B, and that change finds no room.
+static void testOverflowLeavesRemainderUnbooked() {
+    const BambuUsageTracker tracker = finished();
+    BambuSpoolShares shares;
+    BambuTrayLinks links = linked(T1, "0A");
+    for (size_t i = 0; i < BambuSpoolShares::MAX_CHANGES / 2; i++) {
+        BambuTrayLinks before = links;
+        links.onTrayEmptied(T1, 100);
+        shares.noteChanges(before, links, 2);
+        before = links;
+        links.onTrayFilled(T1, 100);
+        shares.noteChanges(before, links, 2);
+    }
+    CHECK(shares.count() == BambuSpoolShares::MAX_CHANGES && !shares.dropped() && links.spoolFor(T1).known(),
+          "sixteen returns fill the history");
+    BambuTrayLinks before = links;
+    links.onTrayEmptied(T1, 200);
+    links.onScan("0B", 2, 210);
+    links.onTrayFilled(T1, 220);
+    CHECK(!shares.noteChanges(before, links, 4) && shares.uncertain(T1) && !shares.uncertain(T2),
+          "the swap finds no room and only that tray is uncertain");
+
+    std::vector<Share> got;
+    const float left = shares.split(tracker, T1, tracker.gramsFor(T1), links.spoolFor(T1),
+                                    [&](const BambuSpool& spool, float grams) { got.push_back({spool.uid, grams}); });
+    float forA = 0.0f;
+    float forB = 0.0f;
+    for (const Share& g : got) {
+        if (g.uid == "0A") forA += g.grams;
+        if (g.uid == "0B") forB += g.grams;
+    }
+    CHECK(near(forA, 1) && near(forB, 0), "the known share stays with A and B gets nothing it may not have used");
+    CHECK(near(left, 4) && near(forA + left, 5), "the rest is returned as unbooked, so the total still adds up");
+
+    const BambuTrayLinks other = linked(T2, "0C");
+    std::vector<Share> t2;
+    const float none = shares.split(tracker, T2, tracker.gramsFor(T2), other.spoolFor(T2),
+                                    [&](const BambuSpool& spool, float grams) { t2.push_back({spool.uid, grams}); });
+    CHECK(near(none, 0) && t2.size() == 1 && t2[0].uid == "0C" && near(t2[0].grams, 30),
+          "a tray without a lost change books as before");
+
+    shares.clear();
+    CHECK(!shares.uncertain(T1) && !shares.dropped(), "clear forgets the uncertainty");
 }
 
 int main() {
@@ -194,6 +241,7 @@ int main() {
     testAfterEnd();
     testStoppedPrint();
     testFull();
+    testOverflowLeavesRemainderUnbooked();
     printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;
 }

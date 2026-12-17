@@ -76,12 +76,23 @@ private:
     // NVS helpers — private so no caller can bypass claim/settlement.
     float readPendingLocked(const char* uid);
     bool writePendingLocked(const char* uid, float grams);  // grams <= 0 removes key; false when NVS refused
-    void clearPendingLocked(const char* uid);
 
     // Subtract the settled snapshot from the LATEST NVS total (which may have
     // grown while the write was in flight); remove the key only when nothing
     // remains.
     void settleSnapshotLocked(const char* uid, float snapshot);
+
+    // Grams already applied that NVS refused to take off a stored total.
+    // readPendingLocked() subtracts them, so the same grams are never applied
+    // twice; the next successful write of that key stores the true total and
+    // drops the entry. Kept in RAM only: a reboot before that write loses it.
+    struct Unsaved {
+        char key[16];
+        float grams;
+    };
+    static constexpr size_t MAX_UNSAVED = 4;
+    Unsaved* findUnsaved(const char* key);
+    bool rememberUnsaved(const char* key, float grams);
 
     // Read-modify-write NVS settlement with UNBOUNDED mutex wait. Used only
     // on lossless paths (definitive write result, post-Spoolman settle).
@@ -117,4 +128,5 @@ private:
 #endif
     SemaphoreHandle_t mutex_ = nullptr;
     DeductionTracker tracker_;
+    Unsaved unsaved_[MAX_UNSAVED] = {};  // under mutex_
 };

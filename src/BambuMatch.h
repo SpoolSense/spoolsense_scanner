@@ -41,6 +41,17 @@ inline bool separator(char c) {
     return c == '-' || c == '+' || c == ' ' || c == '/' || c == '_';
 }
 
+// "PET-G" is one base material, PETG, not a PET with a G added: the
+// separator at `in` (index i) is dropped when it splits "PET" from a lone "G".
+inline bool joinsBase(const Tokens& out, size_t t, const char* in, size_t i, bool inToken) {
+    if (!inToken || out.count == 0) return false;
+    const char* token = out.parts[out.count - 1];
+    const size_t length = static_cast<size_t>(&out.text[t] - token);
+    if (length != 3 || token[0] != 'P' || token[1] != 'E' || token[2] != 'T') return false;
+    if (toupper(static_cast<unsigned char>(in[i + 1])) != 'G') return false;
+    return in[i + 2] == '\0' || separator(in[i + 2]);
+}
+
 inline void split(const char* in, Tokens& out) {
     out.count = 0;
     size_t w = 0;
@@ -49,6 +60,7 @@ inline void split(const char* in, Tokens& out) {
     for (size_t i = 0; in[i] != '\0' && t < TEXT_MAX - 1; i++) {
         const char c = static_cast<char>(toupper(static_cast<unsigned char>(in[i])));
         if (separator(c)) {
+            if (joinsBase(out, t, in, i, inToken)) continue;
             out.text[t++] = '\0';
             inToken = false;
             continue;
@@ -123,7 +135,8 @@ inline void toLab(const uint8_t rgb[3], float& l, float& a, float& b) {
 // "PLA+" and "PLA", "PC-ABS" and "ABS", "PLA Silk" and "PLA", "PA6" and "PA" are the same:
 // the printer's list has no entry for every blend and finish, so one name
 // that is a whole part of the other counts. Case, spaces and separators do
-// not matter ("PET-G" is "PETG"). Unknown when either side has no name.
+// not matter ("PET-G" is "PETG", also next to a filler). Unknown when either
+// side has no name.
 inline Verdict material(const char* spool, const char* printer) {
     if (!spool || !printer) return Verdict::Unknown;
     detail::Tokens a;

@@ -239,7 +239,13 @@ class PageTrayCardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         trays = owner_trays()
+        untracked = answer(trays, "done", cls.PRINTING)
+        untracked["print"]["untracked"] = True
         cls.cards = run_page({
+            "noTable": [answer(trays, "no_table", cls.PRINTING)],
+            "untracked": [untracked],
+            "stagedNoTrays": [answer([], staged={"uid": "04A1", "type": "PLA", "seconds_left": 212})],
+            "omitted": [answer(trays, trays_omitted=1), answer(trays, trays_omitted=5), answer(trays)],
             "old": [{"level": "good", "text": "ok", "connected": True}],
             "emptyList": [answer([])],
             "owner": [answer(trays)],
@@ -337,6 +343,25 @@ class PageTrayCardTests(unittest.TestCase):
             for r in row_list(self.cards[phase][0]):
                 self.assertNotIn("badge", r, phase)
                 self.assertNotIn("used", r, phase)
+
+    def test_badge_without_grams_when_the_print_runs_uncounted(self):
+        for name in ("noTable", "untracked"):
+            got = row_list(self.cards[name][0])
+            self.assertEqual([i for i, r in enumerate(got) if "badge" in r], [7], name)
+            self.assertEqual([r for r in got if "used" in r], [], name)
+
+    def test_staged_spool_shows_before_the_printer_reports_trays(self):
+        card = self.cards["stagedNoTrays"][0]
+        self.assertFalse(card["hidden"])
+        self.assertEqual(card["staged"], "Scanned PLA spool: put it in a tray now (3:32 left)")
+        self.assertEqual(card["list"], [])
+
+    def test_trays_left_out_are_counted(self):
+        one, five, none = self.cards["omitted"]
+        self.assertEqual(one["omitted"], "1 more tray is not shown")
+        self.assertEqual(five["omitted"], "5 more trays are not shown")
+        self.assertIsNone(none["omitted"])
+        self.assertIsNone(self.cards["owner"][0]["omitted"])
 
     def test_grams_are_matched_on_unit_and_slot(self):
         got = row_list(self.cards["noGrams"][0])

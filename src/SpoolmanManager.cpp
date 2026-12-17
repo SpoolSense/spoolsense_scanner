@@ -1239,6 +1239,9 @@ bool SpoolmanManager::getSpoolDetails(int32_t spoolmanId, SpoolDetails& outDetai
 
     outDetails.spoolman_id = doc["id"] | -1;
     float usedWeight = doc["used_weight"] | 0.0f;
+    // Spoolman leaves remaining_weight out when no weight is known for the
+    // spool; the 1000 g fallback below is then not a measurement.
+    outDetails.weight_known = !doc["remaining_weight"].isNull();
     outDetails.remaining_weight_g = doc["remaining_weight"] | 0.0f;
     outDetails.initial_weight_g = doc["initial_weight"] | 0.0f;
 
@@ -1506,6 +1509,7 @@ void SpoolmanManager::processSyncRequest(const SpoolmanSyncRequest& req, AppMess
         msg.payload.spoolmanSynced.success = found;
         msg.payload.spoolmanSynced.spoolman_id = found ? details.spoolman_id : -1;
         msg.payload.spoolmanSynced.kg_remaining = found ? details.remaining_weight_g / 1000.0f : 0.0f;
+        msg.payload.spoolmanSynced.weight_known = found && details.weight_known;
         msg.payload.spoolmanSynced.initial_weight_g = found ? details.initial_weight_g : 0.0f;
         strncpy(msg.payload.spoolmanSynced.material_name,
                 found ? details.material_type : "",

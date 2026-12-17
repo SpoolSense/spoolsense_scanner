@@ -49,6 +49,7 @@ bool BambuJobFetch::begin() {
 bool BambuJobFetch::run(const char* url, const char* entryName) {
     const uint32_t started = millis();
     error_[0] = '\0';
+    otaStopped_ = false;
     if (!begin()) return false;
     counter_->reset();
     crc_.reset();
@@ -63,6 +64,7 @@ bool BambuJobFetch::run(const char* url, const char* entryName) {
         fail("%s", reader_.lastError());
     } else {
         ok = fetchAndCount(entryName);
+        otaStopped_ = !ok && reader_.stoppedForOta();
     }
     reader_.close();
     elapsedMs_ = millis() - started;

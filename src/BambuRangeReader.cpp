@@ -10,6 +10,7 @@
 
 bool BambuRangeReader::open(const char* url) {
     close();
+    otaStopped_ = false;
     if (!url || strlen(url) >= URL_MAX) {
         fail("link missing or longer than %u characters", static_cast<unsigned>(URL_MAX - 1));
         return false;
@@ -125,8 +126,7 @@ bool BambuRangeReader::fetchTail(uint32_t maxLen, const uint8_t** data, size_t* 
     size_t got = 0;
     requests_++;
     if (!request(lane, url_, 0, maxLen, true, &got)) {
-        fail("%s", lane.error);
-        failed_ = true;
+        laneFailed(lane);
         return false;
     }
     fileSize_ = lane.fileSize;
@@ -183,8 +183,7 @@ int BambuRangeReader::refill() {
     lane.busy = false;
     requests_++;
     if (!lane.ok) {
-        fail("%s", lane.error);
-        failed_ = true;
+        laneFailed(lane);
         return FAILED;
     }
     if (!sameFile(lane.fileSize)) return FAILED;
@@ -201,8 +200,7 @@ int BambuRangeReader::fetchSingle() {
     size_t got = 0;
     requests_++;
     if (!request(lane, url_, rangeOffset_, rangeLength_, false, &got)) {
-        fail("%s", lane.error);
-        failed_ = true;
+        laneFailed(lane);
         return FAILED;
     }
     if (!sameFile(lane.fileSize)) return FAILED;
@@ -226,7 +224,9 @@ bool BambuRangeReader::sameFile(uint32_t answeredSize) {
 bool BambuRangeReader::request(Lane& lane, const char* url, uint32_t offset, uint32_t length, bool tail,
                                size_t* got) {
     lane.fileSize = 0;
+    lane.otaStop = false;
     if (WebServerManager::getInstance().otaExclusive()) {
+        lane.otaStop = true;
         laneFail(lane, "stopped for a firmware update");
         return false;
     }
@@ -271,6 +271,7 @@ bool BambuRangeReader::request(Lane& lane, const char* url, uint32_t offset, uin
         const char* stopped = nullptr;
         while (done < static_cast<size_t>(size)) {
             if (WebServerManager::getInstance().otaExclusive()) {
+                lane.otaStop = true;
                 stopped = "stopped for a firmware update";
                 break;
             }
@@ -306,6 +307,12 @@ bool BambuRangeReader::request(Lane& lane, const char* url, uint32_t offset, uin
     // request, and one stopped for a firmware update must let go of its memory.
     if (!ok) lane.tls.stop();
     return ok;
+}
+
+void BambuRangeReader::laneFailed(const Lane& lane) {
+    fail("%s", lane.error);
+    failed_ = true;
+    if (lane.otaStop) otaStopped_ = true;
 }
 
 void BambuRangeReader::laneFail(Lane& lane, const char* format, ...) {

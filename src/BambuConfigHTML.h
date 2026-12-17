@@ -77,6 +77,7 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
         <div id="trayStaged" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;background:#78350f;color:#fde68a"></div>
         <div id="trayMismatch" class="hidden" role="status" style="padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:700;font-size:14px;border:2px solid #f59e0b;color:#fde68a"></div>
         <div id="trayList"></div>
+        <div id="trayOmitted" class="hidden" role="status" style="margin-top:12px;color:var(--muted);font-size:13px"></div>
       </div>
     </section>
 
@@ -184,14 +185,19 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
     }
 
     // What the printer is feeding from now, only while a print runs, and the
-    // grams that tray has used so far when the scanner has counted them.
+    // grams that tray has used so far when the scanner has counted them. A
+    // print with no usage table, or one the scanner did not see start, still
+    // runs: it gets the badge without grams.
     function trayUse(tray, print) {
-      var busy = print && (print.phase === 'fetching' || print.phase === 'tracking');
-      if (!busy || !tray.active) return null;
+      if (!print || !tray.active) return null;
+      var counted = print.phase === 'fetching' || print.phase === 'tracking';
+      if (!counted && print.phase !== 'no_table' && !print.untracked) return null;
       var used = null;
-      (print.trays || []).forEach(function(t) {
-        if (t.ams === tray.ams && t.slot === tray.slot && typeof t.grams === 'number') used = t.grams;
-      });
+      if (counted) {
+        (print.trays || []).forEach(function(t) {
+          if (t.ams === tray.ams && t.slot === tray.slot && typeof t.grams === 'number') used = t.grams;
+        });
+      }
       return { grams: used };
     }
 
@@ -271,8 +277,8 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
     // printer, so nothing from the answer is ever parsed as markup.
     function renderTrays(st) {
       var card = document.getElementById('trayCard');
-      var trays = st && st.printer_trays;
-      if (!trays || !trays.length) { card.classList.add('hidden'); return; }
+      var trays = (st && st.printer_trays) || [];
+      if (!trays.length && !(st && st.staged)) { card.classList.add('hidden'); return; }
 
       var staged = document.getElementById('trayStaged');
       if (st.staged) {
@@ -307,6 +313,14 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
         }
         list.appendChild(trayRow(tray, st.print));
       });
+      var omitted = document.getElementById('trayOmitted');
+      var more = Number(st.trays_omitted) || 0;
+      if (more > 0) {
+        omitted.textContent = more === 1 ? '1 more tray is not shown' : more + ' more trays are not shown';
+        omitted.classList.remove('hidden');
+      } else {
+        omitted.classList.add('hidden');
+      }
       card.classList.remove('hidden');
     }
 

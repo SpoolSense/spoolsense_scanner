@@ -30,7 +30,12 @@ def read_ppm(path):
     if fields[0] != b"P6" or fields[3] != b"255":
         raise ValueError(f"{path}: not an 8-bit P6 file")
     width, height = int(fields[1]), int(fields[2])
-    pixels = data[pos + 1:pos + 1 + width * height * 3]
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{path}: no pixels in a {width}x{height} frame")
+    want = width * height * 3
+    pixels = data[pos + 1:pos + 1 + want]
+    if len(pixels) != want:
+        raise ValueError(f"{path}: {len(pixels)} of {want} pixel bytes")
     return width, height, pixels
 
 

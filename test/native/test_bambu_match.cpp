@@ -35,12 +35,17 @@ static void testMaterial() {
     CHECK(same("PA6", "PA") && same("PA12-CF", "PA-CF") && same("PA6-CF", "PA"), "a grade number does not matter");
     CHECK(same("TPU 95A", "TPU"), "a hardness on the spool does not matter");
     CHECK(same("CF-PLA", "PLA-CF"), "the same parts in another order match");
+    CHECK(same("PET-G", "PETG-CF") && same("PETG-CF", "PET-G") && same("PET-G-CF", "PETG-CF") &&
+              same("PET G", "PETG CF"),
+          "PET-G is PETG also next to a filler");
 
     CHECK(different("PC-ABS", "PETG"), "PC-ABS in a PETG slot is flagged");
     CHECK(different("PLA", "PETG") && different("PETG", "PLA"), "PLA against PETG is flagged both ways");
     CHECK(different("ABS", "ASA"), "ABS against ASA is flagged");
     CHECK(different("HIPS", "PS"), "a name is not matched inside another name");
     CHECK(different("PLA-CF", "PETG-CF"), "a shared filler alone is not enough");
+    CHECK(different("PLA-CF", "PET-G-CF") && different("PET-G", "PLA-CF") && different("PET-GF", "PETG"),
+          "joining PET-G does not make other names match");
     CHECK(different("95A", "TPU"), "a lone number part does not match a material");
 
     CHECK(BambuMatch::material("", "PLA") == Verdict::Unknown, "no spool material is unknown");

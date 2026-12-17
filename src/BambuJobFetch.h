@@ -38,6 +38,9 @@ public:
     size_t rowCount() const { return counter_ ? counter_->rowCount() : 0; }
     const BambuGcodeUsage* counter() const { return counter_; }
     const char* error() const { return error_; }
+    // run() failed because a firmware update took the network: the same
+    // print can be fetched again once the update is over.
+    bool stoppedForOta() const { return otaStopped_; }
 
     uint32_t fileSize() const { return reader_.fileSize(); }
     uint32_t bytesFetched() const { return reader_.bytesFetched(); }
@@ -60,6 +63,7 @@ private:
     uint32_t expectedSize_ = 0;
     uint64_t written_ = 0;
     uint32_t elapsedMs_ = 0;
+    bool otaStopped_ = false;
     char error_[128] = {};
 };
 

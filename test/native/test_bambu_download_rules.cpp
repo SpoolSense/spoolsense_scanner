@@ -101,6 +101,9 @@ static void testMatches() {
     CHECK(!answersTail({3999, 4998, 5000}, 1000, 1000), "a tail that stops short of the end does not");
     CHECK(!answersTail(tail, 1000, 999), "a body that differs from the range does not");
     CHECK(!answersTail({3000, 4999, 5000}, 1000, 2000), "more than was asked for does not");
+    CHECK(!answersTail({4500, 4999, 5000}, 1000, 500), "less of the tail than was asked for does not");
+    CHECK(!answersTail({100, 299, 300}, 1000, 200), "part of a file shorter than the tail does not");
+    CHECK(answersTail({0, 999, 1000}, 1000, 1000), "a file exactly as long as the tail comes whole");
 }
 
 int main() {

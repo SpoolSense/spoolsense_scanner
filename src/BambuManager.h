@@ -60,6 +60,7 @@ public:
         TrayUse trays[BambuUsageTracker::MAX_TRAYS];
         float unmappedGrams;
         char error[128];
+        size_t traysOmitted;  // reported trays left out of the tray list for lack of room
     };
 
     // One tray as the printer reports it, with the spool linked to it.
@@ -103,6 +104,9 @@ public:
     // Asks for the printer view to be drawn again, after something else took
     // the screen. Does nothing until the printer has reported once.
     void refreshScreen();
+    // Drops a scan whose five minutes ran out, so the screen stops asking for
+    // a tray also when the printer sends nothing. Cheap; call now and then.
+    void expireStaging();
 
 private:
     static constexpr uint32_t FETCH_TASK_STACK = 12288;  // a TLS handshake runs on it
@@ -114,6 +118,7 @@ private:
     // an ended print can be settled while earlier bookings still wait.
     static constexpr size_t MAX_BOOKINGS = 2 * BambuUsageTracker::MAX_TRAYS;
     static constexpr uint32_t BOOKING_RETRY_MS = 60000;
+    static constexpr uint32_t OTA_POLL_MS = 5000;
     static constexpr uint32_t SAVE_FAIL_LOG_MS = 60000;
 
     struct Work;  // parser, report, monitor, ended print, bookings: about 14 KB, kept in PSRAM
@@ -147,6 +152,9 @@ private:
     void prepareBookings(const BambuTrayLinks& links, const BambuSpoolShares& shares);
     bool queueBooking(const char* uid, const BambuSlot& slot, float grams);
     void afterReport();
+    bool expireStagingLocked(uint32_t now);
+    bool reportEndsPrint() const;
+    void liveUse(float* used) const;
     void trayFilled(const BambuSlot& slot);
     void loadedOutsidePrint(const BambuSlot& slot);
     bool printerBusy() const;
@@ -156,9 +164,9 @@ private:
     void flushSaves();
     void publishChanges();
     void snapshotLocked(Snapshot& out);
-    size_t trayViewsLocked(TrayView* out, size_t capacity, StagedView* staged);
+    size_t trayViewsLocked(TrayView* out, size_t capacity, StagedView* staged, size_t* omitted);
     BambuScreenState::Phase screenPhase(bool* usageKnown);
-    size_t buildTrays(TrayView* out, size_t capacity);
+    size_t buildTrays(TrayView* out, size_t capacity, size_t* omitted);
 
     Work* work_ = nullptr;
     BambuJobFetch* fetch_ = nullptr;
@@ -185,6 +193,7 @@ private:
     BambuSpoolNote stagedNote_ = {};  // what the scan said about the staged spool
     uint32_t stagedAtMs_ = 0;
     bool reported_ = false;    // the printer has sent at least one report
+    bool untrackedShown_ = false;  // runningWithoutJob() as the screen last saw it
     bool reconciled_ = false;  // the stored links were checked against the printer's first report
     bool saveLinks_ = false;
     bool saveNotes_ = false;
@@ -192,6 +201,7 @@ private:
     TrayView views_[BambuScreenState::MAX_TRAYS] = {};  // scratch for fillScreen
 
     bool retryBookings_ = false;  // download task only: a booking waits for NVS
+    bool waitForOta_ = false;     // download task only: a table waits for a firmware update to end
     uint32_t saveFailLoggedMs_ = 0;  // under saveLock_
     bool saveFailLogged_ = false;    // under saveLock_
 
