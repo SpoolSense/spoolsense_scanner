@@ -1,0 +1,492 @@
+#ifndef BAMBU_REPORT_H
+#define BAMBU_REPORT_H
+
+#include "BambuJsonScan.h"
+#include "BambuTray.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+// BambuReport — the few fields the scanner needs out of one message a Bambu
+// printer publishes on its report topic (issue #387).
+//
+// Everything of interest sits under the top-level "print" object:
+//   command, gcode_state, layer_num, total_layer_num, mc_percent, subtask_name
+//   device.extruder.info[0].snow       what feeds the extruder now
+//   ams.ams[].id and .tray[]           the AMS units and their slots
+//   result, url, param, md5, plate_idx, use_ams, ams_mapping, ams_mapping2
+//                                      the project_file message that starts a print
+//
+// A P3C sends its whole status every second; a P1 or an A1 sends only what
+// changed. So every field has a flag saying whether this message carried it,
+// and only the units and slots that appeared are listed. A slot object without
+// a tray_type, or with an empty one, is an empty slot.
+//
+// The printer is not consistent about types: plate_idx is "1" in one message
+// and 1 in another, unit and slot ids are strings of digits. Whole numbers are
+// therefore read from either form. A field whose value is not what it should
+// be is left out and counted in fieldsRejected.
+//
+// ams_mapping2 gives the tray of each gcode filament and is preferred;
+// ams_mapping is used when a message has no ams_mapping2.
+//
+// Fixed capacity: units, slots and filaments past it are counted and dropped.
+// A message that did not scan as JSON, or whose url or param did not fit, is
+// not usable(): the rest of its fields may be half filled.
+//
+// Pure logic: no heap, no Arduino. All-zero is the empty state of every struct
+// here, so a report is cleared with memset.
+
+enum class BambuCommand : uint8_t { None, PushStatus, ProjectFile, AmsFilamentSetting, Other };
+
+// Unknown is a state this firmware has no name for; it is not an error.
+enum class BambuGcodeState : uint8_t { Unknown, Idle, Prepare, Running, Pause, Finish, Failed };
+
+struct BambuReportSlot {
+    static constexpr size_t TYPE_MAX = 16;
+    static constexpr size_t INFO_IDX_MAX = 12;
+
+    uint8_t index;  // 0-based within the unit
+    bool loaded;    // holds filament: tray_type is there and not empty
+    bool typeTruncated;
+    bool hasColor;
+    bool hasState;
+    bool hasRemain;
+    uint32_t color;  // 0xRRGGBBAA
+    int32_t state;
+    int32_t remain;  // percent left; the printer sends -1 when it cannot tell
+    char type[TYPE_MAX];
+    char infoIdx[INFO_IDX_MAX];
+};
+
+struct BambuReportUnit {
+    static constexpr size_t MAX_SLOTS = 9;
+
+    uint8_t id;  // the printer's unit id, as in BambuSlot::ams
+    uint8_t slotCount;
+    BambuReportSlot slots[MAX_SLOTS];
+};
+
+// What a project_file message says about the print it starts.
+struct BambuProject {
+    static constexpr size_t URL_MAX = 768;
+    static constexpr size_t PARAM_MAX = 128;
+    static constexpr size_t MD5_LEN = 32;
+    static constexpr size_t MAX_FILAMENTS = 32;
+
+    bool hasUrl;
+    bool hasParam;
+    bool hasMd5;
+    bool hasPlateIndex;
+    bool hasUseAms;
+    bool useAms;
+    uint8_t filamentCount;
+    int32_t plateIndex;
+    // filamentSlots[i] feeds gcode filament i; an unused filament is not valid.
+    BambuSlot filamentSlots[MAX_FILAMENTS];
+    char md5[MD5_LEN + 1];
+    char param[PARAM_MAX];  // the gcode's path inside the .3mf
+    char url[URL_MAX];
+};
+
+struct BambuReport {
+    static constexpr size_t MAX_UNITS = 6;
+    static constexpr size_t SUBTASK_NAME_MAX = 96;
+    static constexpr size_t RESULT_MAX = 16;
+
+    bool scanned;  // the message was one whole JSON document
+    BambuJsonError scanError;
+    bool urlTruncated;
+    bool paramTruncated;
+
+    bool hasCommand;
+    bool hasGcodeState;
+    bool hasLayerNum;
+    bool hasTotalLayers;
+    bool hasPercent;
+    bool hasSourceId;
+    bool hasSubtaskName;
+    bool subtaskNameTruncated;
+    bool hasResult;
+
+    BambuCommand command;
+    BambuGcodeState gcodeState;
+    int32_t layerNum;  // 1-based: the layer being printed now
+    int32_t totalLayers;
+    int32_t percent;
+    uint32_t sourceId;  // decode with BambuTray::fromSourceId()
+    char subtaskName[SUBTASK_NAME_MAX];
+    char result[RESULT_MAX];
+
+    uint8_t unitCount;
+    BambuReportUnit units[MAX_UNITS];
+    BambuProject project;
+
+    uint32_t unitsDropped;
+    uint32_t slotsDropped;
+    uint32_t filamentsDropped;
+    uint32_t fieldsRejected;
+
+    bool usable() const { return scanned && !urlTruncated && !paramTruncated; }
+};
+
+static_assert(std::is_trivial<BambuReport>::value, "BambuReport is cleared with memset");
+
+class BambuReportParser {
+public:
+    BambuReportParser() : scan_(KEYS, KEY_COUNT, value_, sizeof(value_), &BambuReportParser::onValue, this) {}
+
+    // The scanner keeps a pointer to this object.
+    BambuReportParser(const BambuReportParser&) = delete;
+    BambuReportParser& operator=(const BambuReportParser&) = delete;
+
+    // Starts a message. The report is cleared and filled while the bytes are
+    // fed; it must stay alive until finish().
+    void begin(BambuReport* report) {
+        report_ = report;
+        memset(static_cast<void*>(report_), 0, sizeof(*report_));
+        scan_.reset();
+        unitIndex_ = slotIndex_ = BambuJsonScan::NO_INDEX;
+        flatSeen_ = pairSeen_ = 0;
+        memset(flatSlots_, 0, sizeof(flatSlots_));
+        memset(pairAms_, -1, sizeof(pairAms_));
+        memset(pairSlot_, -1, sizeof(pairSlot_));
+    }
+
+    void feed(const char* data, size_t len) {
+        if (report_) scan_.feed(data, len);
+    }
+
+    // Call when the message has ended. True when the report is usable().
+    bool finish() {
+        if (!report_) return false;
+        BambuReport& r = *report_;
+        r.scanned = scan_.finish();
+        r.scanError = scan_.error();
+        closeUnit();
+        const bool pairs = pairSeen_ > 0;
+        const size_t seen = pairs ? pairSeen_ : flatSeen_;
+        const size_t kept = seen < BambuProject::MAX_FILAMENTS ? seen : BambuProject::MAX_FILAMENTS;
+        for (size_t i = 0; i < kept; i++) {
+            r.project.filamentSlots[i] =
+                pairs ? BambuTray::fromMapping2(pairAms_[i], pairSlot_[i]) : flatSlots_[i];
+        }
+        r.project.filamentCount = static_cast<uint8_t>(kept);
+        r.filamentsDropped = static_cast<uint32_t>(seen - kept);
+        report_ = nullptr;
+        return r.usable();
+    }
+
+private:
+    enum Key : uint16_t {
+        K_PRINT, K_COMMAND, K_GCODE_STATE, K_LAYER_NUM, K_TOTAL_LAYER_NUM, K_MC_PERCENT,
+        K_SUBTASK_NAME, K_DEVICE, K_EXTRUDER, K_INFO, K_SNOW, K_AMS, K_TRAY, K_ID,
+        K_TRAY_TYPE, K_TRAY_COLOR, K_TRAY_INFO_IDX, K_STATE, K_REMAIN, K_RESULT, K_URL,
+        K_PARAM, K_MD5, K_PLATE_IDX, K_USE_AMS, K_AMS_MAPPING, K_AMS_MAPPING2, K_AMS_ID,
+        K_SLOT_ID, KEY_COUNT
+    };
+
+    // Same order as Key.
+    static constexpr const char* KEYS[] = {
+        "print", "command", "gcode_state", "layer_num", "total_layer_num", "mc_percent",
+        "subtask_name", "device", "extruder", "info", "snow", "ams", "tray", "id",
+        "tray_type", "tray_color", "tray_info_idx", "state", "remain", "result", "url",
+        "param", "md5", "plate_idx", "use_ams", "ams_mapping", "ams_mapping2", "ams_id",
+        "slot_id",
+    };
+    static_assert(sizeof(KEYS) / sizeof(KEYS[0]) == KEY_COUNT, "KEYS and Key must match");
+
+    BambuJsonScan scan_;
+    BambuReport* report_ = nullptr;
+    char value_[BambuProject::URL_MAX];
+
+    // The unit and the slot being filled, by their place in the arrays; any
+    // value in a slot object opens the slot. A unit or slot is given up when
+    // its last field has gone by without a usable id.
+    uint16_t unitIndex_ = BambuJsonScan::NO_INDEX;
+    uint16_t slotIndex_ = BambuJsonScan::NO_INDEX;
+    bool unitKept_ = false;
+    bool unitIdSeen_ = false;
+    bool slotKept_ = false;
+    bool slotIdSeen_ = false;
+
+    size_t flatSeen_ = 0;
+    size_t pairSeen_ = 0;
+    BambuSlot flatSlots_[BambuProject::MAX_FILAMENTS] = {};
+    int16_t pairAms_[BambuProject::MAX_FILAMENTS] = {};
+    int16_t pairSlot_[BambuProject::MAX_FILAMENTS] = {};
+
+    static void onValue(void* context, const BambuJsonScan& scan, const BambuJsonValue& value) {
+        static_cast<BambuReportParser*>(context)->handle(scan, value);
+    }
+
+    static bool isString(const BambuJsonValue& v) { return v.type == BambuJsonType::String; }
+
+    // A whole number, written as a number or as a string of digits. Anything
+    // else, true and null included, has a character that is not a digit.
+    static bool parseInt(const BambuJsonValue& v, int32_t* out) {
+        if (v.truncated) return false;
+        const char* p = v.text;
+        const bool negative = *p == '-';
+        if (negative) p++;
+        if (*p == '\0') return false;
+        int64_t n = 0;
+        for (; *p != '\0'; p++) {
+            if (*p < '0' || *p > '9') return false;
+            n = n * 10 + (*p - '0');
+            if (n > int64_t{INT32_MAX} + 1) return false;
+        }
+        if (negative) n = -n;
+        if (n > INT32_MAX) return false;
+        *out = static_cast<int32_t>(n);
+        return true;
+    }
+
+    // Copies what fits, cut at a whole character. False when anything was lost.
+    static bool copyText(const BambuJsonValue& v, char* out, size_t capacity) {
+        size_t n = v.length;
+        if (n >= capacity) n = BambuJsonScan::utf8Whole(v.text, capacity - 1);
+        memcpy(out, v.text, n);
+        out[n] = '\0';
+        return n == v.length && !v.truncated;
+    }
+
+    // A string of exactly `digits` hex characters. A value the scanner had to
+    // cut is far longer than any length asked for here.
+    static bool parseHex(const BambuJsonValue& v, size_t digits) {
+        if (!isString(v) || v.length != digits) return false;
+        for (size_t i = 0; i < digits; i++) {
+            if (BambuJsonScan::hexValue(v.text[i]) < 0) return false;
+        }
+        return true;
+    }
+
+    static BambuCommand commandFrom(const char* text) {
+        if (strcmp(text, "push_status") == 0) return BambuCommand::PushStatus;
+        if (strcmp(text, "project_file") == 0) return BambuCommand::ProjectFile;
+        if (strcmp(text, "ams_filament_setting") == 0) return BambuCommand::AmsFilamentSetting;
+        return BambuCommand::Other;
+    }
+
+    static BambuGcodeState stateFrom(const char* text) {
+        if (strcmp(text, "IDLE") == 0) return BambuGcodeState::Idle;
+        if (strcmp(text, "PREPARE") == 0) return BambuGcodeState::Prepare;
+        if (strcmp(text, "RUNNING") == 0) return BambuGcodeState::Running;
+        if (strcmp(text, "PAUSE") == 0) return BambuGcodeState::Pause;
+        if (strcmp(text, "FINISH") == 0) return BambuGcodeState::Finish;
+        if (strcmp(text, "FAILED") == 0) return BambuGcodeState::Failed;
+        return BambuGcodeState::Unknown;
+    }
+
+    bool reject() {
+        report_->fieldsRejected++;
+        return false;
+    }
+
+    bool takeInt(const BambuJsonValue& v, int32_t* out) { return parseInt(v, out) || reject(); }
+
+    // False for anything but a string. `cut` learns whether the text was shortened.
+    bool takeText(const BambuJsonValue& v, char* out, size_t capacity, bool* cut = nullptr) {
+        if (!isString(v)) return reject();
+        const bool whole = copyText(v, out, capacity);
+        if (cut) *cut = !whole;
+        return true;
+    }
+
+    void handle(const BambuJsonScan& scan, const BambuJsonValue& v) {
+        const size_t depth = scan.depth();
+        if (scan.key(0) != K_PRINT) return;
+        const uint16_t field = scan.key(1);
+        if (depth == 2) {
+            if (!statusField(field, v)) projectField(field, v);
+        } else if (field == K_AMS) {
+            amsValue(scan, v);
+        } else if (field == K_DEVICE) {
+            deviceValue(scan, v);
+        } else if (field == K_AMS_MAPPING && depth == 3) {
+            flatValue(scan.index(2), v);
+        } else if (field == K_AMS_MAPPING2 && depth == 4) {
+            pairValue(scan.index(2), scan.key(3), v);
+        }
+    }
+
+    // False when the field is not one of these.
+    bool statusField(uint16_t field, const BambuJsonValue& v) {
+        BambuReport& r = *report_;
+        switch (field) {
+            case K_COMMAND:
+                r.hasCommand = isString(v) || reject();
+                if (r.hasCommand) r.command = commandFrom(v.text);
+                return true;
+            case K_GCODE_STATE:
+                r.hasGcodeState = isString(v) || reject();
+                if (r.hasGcodeState) r.gcodeState = stateFrom(v.text);
+                return true;
+            case K_LAYER_NUM:       r.hasLayerNum = takeInt(v, &r.layerNum); return true;
+            case K_TOTAL_LAYER_NUM: r.hasTotalLayers = takeInt(v, &r.totalLayers); return true;
+            case K_MC_PERCENT:      r.hasPercent = takeInt(v, &r.percent); return true;
+            case K_SUBTASK_NAME:
+                r.hasSubtaskName = takeText(v, r.subtaskName, sizeof(r.subtaskName), &r.subtaskNameTruncated);
+                return true;
+            default: return false;
+        }
+    }
+
+    void projectField(uint16_t field, const BambuJsonValue& v) {
+        BambuReport& r = *report_;
+        BambuProject& p = r.project;
+        switch (field) {
+            case K_RESULT: r.hasResult = takeText(v, r.result, sizeof(r.result)); break;
+            case K_URL:    p.hasUrl = takeText(v, p.url, sizeof(p.url), &r.urlTruncated); break;
+            case K_PARAM:  p.hasParam = takeText(v, p.param, sizeof(p.param), &r.paramTruncated); break;
+            case K_MD5:
+                p.hasMd5 = parseHex(v, BambuProject::MD5_LEN) || reject();
+                if (p.hasMd5) copyText(v, p.md5, sizeof(p.md5));
+                break;
+            case K_PLATE_IDX: p.hasPlateIndex = takeInt(v, &p.plateIndex); break;
+            case K_USE_AMS:
+                p.hasUseAms = v.type == BambuJsonType::True || v.type == BambuJsonType::False || reject();
+                p.useAms = v.type == BambuJsonType::True;
+                break;
+            default: break;
+        }
+    }
+
+    // print.device.extruder.info[0].snow
+    void deviceValue(const BambuJsonScan& scan, const BambuJsonValue& v) {
+        if (scan.depth() != 6 || scan.key(2) != K_EXTRUDER || scan.key(3) != K_INFO) return;
+        if (scan.index(4) != 0 || scan.key(5) != K_SNOW) return;
+        int32_t id = 0;
+        report_->hasSourceId = (parseInt(v, &id) && id >= 0) || reject();
+        if (report_->hasSourceId) report_->sourceId = static_cast<uint32_t>(id);
+    }
+
+    // print.ams.ams[u].id and print.ams.ams[u].tray[s].<field>
+    void amsValue(const BambuJsonScan& scan, const BambuJsonValue& v) {
+        const size_t depth = scan.depth();
+        const uint16_t unitIndex = scan.index(3);
+        if (scan.key(2) != K_AMS || unitIndex == BambuJsonScan::NO_INDEX) return;
+        if (depth == 5 && scan.key(4) == K_ID) unitId(unitIndex, v);
+        const uint16_t slotIndex = scan.index(5);
+        if (depth != 7 || scan.key(4) != K_TRAY || slotIndex == BambuJsonScan::NO_INDEX) return;
+        BambuReportSlot* slot = slotAt(unitIndex, slotIndex);
+        if (slot) slotField(slot, scan.key(6), v);
+    }
+
+    BambuReportUnit* unitAt(uint16_t index) {
+        BambuReport& r = *report_;
+        if (index != unitIndex_) {
+            closeUnit();
+            unitIndex_ = index;
+            unitIdSeen_ = false;
+            unitKept_ = r.unitCount < BambuReport::MAX_UNITS;
+            if (unitKept_) memset(&r.units[r.unitCount++], 0, sizeof(BambuReportUnit));
+            else r.unitsDropped++;
+        }
+        return unitKept_ ? &r.units[r.unitCount - 1] : nullptr;
+    }
+
+    BambuReportSlot* slotAt(uint16_t unitIndex, uint16_t index) {
+        BambuReportUnit* unit = unitAt(unitIndex);
+        if (!unit) return nullptr;
+        if (index != slotIndex_) {
+            closeSlot();
+            slotIndex_ = index;
+            slotIdSeen_ = false;
+            slotKept_ = unit->slotCount < BambuReportUnit::MAX_SLOTS;
+            if (slotKept_) memset(&unit->slots[unit->slotCount++], 0, sizeof(BambuReportSlot));
+            else report_->slotsDropped++;
+        }
+        return slotKept_ ? &unit->slots[unit->slotCount - 1] : nullptr;
+    }
+
+    void unitId(uint16_t unitIndex, const BambuJsonValue& v) {
+        BambuReportUnit* unit = unitAt(unitIndex);
+        if (!unit) return;
+        int32_t id = 0;
+        unitIdSeen_ = (parseInt(v, &id) && id >= 0 && id <= 255) || reject();
+        unit->id = static_cast<uint8_t>(id);
+    }
+
+    void slotField(BambuReportSlot* slot, uint16_t field, const BambuJsonValue& v) {
+        int32_t id = 0;
+        switch (field) {
+            case K_ID:
+                slotIdSeen_ = (parseInt(v, &id) && id >= 0 && id <= 255) || reject();
+                slot->index = static_cast<uint8_t>(id);
+                break;
+            case K_TRAY_TYPE:
+                slot->loaded = takeText(v, slot->type, sizeof(slot->type), &slot->typeTruncated) &&
+                               slot->type[0] != '\0';
+                break;
+            case K_TRAY_COLOR:
+                slot->hasColor = parseHex(v, 8) || reject();
+                if (slot->hasColor) slot->color = colorFrom(v.text);
+                break;
+            case K_TRAY_INFO_IDX: takeText(v, slot->infoIdx, sizeof(slot->infoIdx)); break;
+            case K_STATE:         slot->hasState = takeInt(v, &slot->state); break;
+            case K_REMAIN:        slot->hasRemain = takeInt(v, &slot->remain); break;
+            default: break;
+        }
+    }
+
+    static uint32_t colorFrom(const char* hex) {
+        uint32_t color = 0;
+        for (size_t i = 0; i < 8; i++) {
+            color = (color << 4) | static_cast<uint32_t>(BambuJsonScan::hexValue(hex[i]));
+        }
+        return color;
+    }
+
+    // A slot without an id, or with the id of an earlier slot of its unit,
+    // cannot be told apart from that slot and is dropped.
+    void closeSlot() {
+        if (slotIndex_ == BambuJsonScan::NO_INDEX) return;
+        slotIndex_ = BambuJsonScan::NO_INDEX;
+        if (!slotKept_) return;
+        BambuReportUnit& unit = report_->units[report_->unitCount - 1];
+        bool keep = slotIdSeen_;
+        for (size_t i = 0; keep && i + 1 < unit.slotCount; i++) {
+            keep = unit.slots[i].index != unit.slots[unit.slotCount - 1].index;
+        }
+        if (keep) return;
+        unit.slotCount--;
+        report_->slotsDropped++;
+    }
+
+    void closeUnit() {
+        closeSlot();
+        if (unitIndex_ == BambuJsonScan::NO_INDEX || !unitKept_) return;
+        BambuReport& r = *report_;
+        bool keep = unitIdSeen_;
+        for (size_t i = 0; keep && i + 1 < r.unitCount; i++) {
+            keep = r.units[i].id != r.units[r.unitCount - 1].id;
+        }
+        if (keep) return;
+        r.unitCount--;
+        r.unitsDropped++;
+    }
+
+    // print.ams_mapping[i]: a flat index, -1 for a filament the print does not use.
+    void flatValue(uint16_t index, const BambuJsonValue& v) {
+        if (index == BambuJsonScan::NO_INDEX) return;
+        if (flatSeen_ <= index) flatSeen_ = static_cast<size_t>(index) + 1;
+        if (index >= BambuProject::MAX_FILAMENTS) return;
+        int32_t flat = 0;
+        flatSlots_[index] = takeInt(v, &flat) ? BambuTray::fromFlatIndex(flat) : BambuTray::none();
+    }
+
+    // print.ams_mapping2[i].ams_id and .slot_id: 255 and 255 for an unused filament.
+    void pairValue(uint16_t index, uint16_t field, const BambuJsonValue& v) {
+        if (index == BambuJsonScan::NO_INDEX || (field != K_AMS_ID && field != K_SLOT_ID)) return;
+        if (pairSeen_ <= index) pairSeen_ = static_cast<size_t>(index) + 1;
+        if (index >= BambuProject::MAX_FILAMENTS) return;
+        int32_t n = 0;
+        const bool inRange = takeInt(v, &n) && n >= 0 && n <= 255;
+        (field == K_AMS_ID ? pairAms_ : pairSlot_)[index] = inRange ? static_cast<int16_t>(n) : int16_t{-1};
+    }
+};
+
+#endif // BAMBU_REPORT_H
