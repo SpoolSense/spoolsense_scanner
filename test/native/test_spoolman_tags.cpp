@@ -537,14 +537,6 @@ static void testLinkFlow() {
               "L25 target state unreadable: failed, holder untouched");
     }
     {
-        CHECK(pendingLinkProtectsSpool(R::Linked, false),
-              "L27 user pick: native tag landed, nfc_id PATCH failed -> spool still protected");
-        CHECK(pendingLinkProtectsSpool(R::Skipped, true) && pendingLinkProtectsSpool(R::Linked, true),
-              "L27 user pick: nfc_id PATCH done -> protected");
-        CHECK(!pendingLinkProtectsSpool(R::Skipped, false) && !pendingLinkProtectsSpool(R::LeftAlone, false),
-              "L27 user pick: nothing points at the spool -> not protected, as before");
-    }
-    {
         CHECK(nativeTagLinkSettled(R::Linked) && nativeTagLinkSettled(R::LeftAlone) &&
               !nativeTagLinkSettled(R::Failed), "L26 settled: linked and left alone yes, failed no");
     }
@@ -671,32 +663,64 @@ static void testBadUid() {
 }
 
 static void testSyncDecisions() {
-    printf("-- sync decisions around a pick and an archive\n");
-    using R = NativeTagResult;
-    using P = PendingLinkStep;
-    CHECK(pendingLinkStep(false, R::Skipped) == P::Discard, "S1 expired pick is discarded");
-    CHECK(pendingLinkStep(true, R::Linked) == P::Proceed && pendingLinkStep(true, R::Skipped) == P::Proceed &&
-          pendingLinkStep(true, R::LeftAlone) == P::Proceed, "S1 settled pick proceeds");
-    CHECK(pendingLinkStep(true, R::Failed) == P::Retry, "S2 failed pick stops the sync and stays armed");
-    CHECK(pendingLinkStep(true, R::NotChecked) == P::Retry, "S2 pick with unknown support stops the sync");
+    printf("-- pure helpers behind the user pick and the archive fallback\n");
     {
-        // L8's lost reply, seen from the sync: the POST landed but reads as
-        // Failed, so the sync must stop instead of resolving to the pick
-        FakeTagServer s; s.fail(FakeTagServer::Post, 20, -11, true);
-        R first = s.link(20, true);
-        CHECK(pendingLinkStep(true, first) == P::Retry && s.holderSpool == 20,
-              "S3 lost reply on the pick: sync stops though the tag landed");
-        CHECK(pendingLinkStep(true, s.link(20, true)) == P::Proceed, "S3 the retry sees it linked and proceeds");
+        PendingPick p;
+        int32_t id; uint32_t age;
+        CHECK(takePendingPick(p, 1000, 120000, id, age) == PickTake::None, "K1 takePendingPick: nothing armed");
+        p.spoolId = 20; p.setAt = 1000;
+        CHECK(takePendingPick(p, 5000, 120000, id, age) == PickTake::Take && id == 20 && age == 4000 &&
+              p.spoolId == -1, "K1 takePendingPick: fresh pick taken and cleared");
+        p.spoolId = 20; p.setAt = 1000;
+        CHECK(takePendingPick(p, 1000 + 120000, 120000, id, age) == PickTake::Expired && id == 20 &&
+              p.spoolId == -1, "K1 takePendingPick: expired pick cleared, not taken");
+        p.spoolId = 20; p.setAt = 1000;          // old pick
+        p.spoolId = 30; p.setAt = 200000;        // replaced as a unit
+        CHECK(takePendingPick(p, 200500, 120000, id, age) == PickTake::Take && id == 30 && age == 500,
+              "K1 takePendingPick: a new pick is judged by its own time");
+        p.spoolId = 20; p.setAt = 0xFFFFF000u;
+        CHECK(takePendingPick(p, 0x00000100u, 120000, id, age) == PickTake::Take,
+              "K1 takePendingPick: millis() wrap");
+    }
+    using U = UserPickResult;
+    {
+        FakeTagServer s; s.holderSpool = 8;
+        int stamps = 0; bool moved = false;
+        U r = applyUserPick([&]() { stamps++; return false; },
+                            [&]() { moved = true; return s.link(20, true); });
+        CHECK(r == U::StampFailed && stamps == 1 && !moved && s.requests() == 0 && s.holderSpool == 8,
+              "K2 applyUserPick + fake: stamp fails, native tag never touched");
     }
     {
-        FakeTagServer s; s.fail(FakeTagServer::Get, 20, -1);
-        CHECK(pendingLinkStep(true, s.link(20, true)) == P::Retry, "S4 unreadable pick: sync stops, nothing created");
+        FakeTagServer s; s.holderSpool = 8;
+        int stamps = 0, postsAtStamp = -1;
+        U r = applyUserPick([&]() { stamps++; postsAtStamp = s.posts; return true; },
+                            [&]() { return s.link(20, true); });
+        CHECK(r == U::Linked && stamps == 1 && postsAtStamp == 0 && s.holderSpool == 20,
+              "K3 applyUserPick + fake: stamp before the native move, then the move lands");
+    }
+    {
+        FakeTagServer s; s.holderSpool = 8; s.fail(FakeTagServer::Del, 8, 500);
+        U r = applyUserPick([]() { return true; }, [&]() { return s.link(20, true); });
+        CHECK(r == U::TagNotMoved && s.holderSpool == 8, "K4 applyUserPick + fake: move fails, holder keeps the tag");
+    }
+    {
+        FakeTagServer s; s.fail(FakeTagServer::Post, 20, -11, true);
+        U r = applyUserPick([]() { return true; }, [&]() { return s.link(20, true); });
+        CHECK(r == U::TagNotMoved && s.holderSpool == 20, "K5 applyUserPick + fake: lost reply reads as not moved");
+        r = applyUserPick([]() { return true; }, [&]() { return s.link(20, true); });
+        CHECK(r == U::Linked, "K5 applyUserPick + fake: picking again finds it linked");
+    }
+    {
+        FakeTagServer s; s.support = NativeTagSupport::No;
+        U r = applyUserPick([]() { return true; }, [&]() { return s.link(20, true); });
+        CHECK(r == U::Linked && s.requests() == 0, "K6 applyUserPick + fake: no native tags, the stamp is the link");
     }
     using A = ArchiveOutcome;
-    CHECK(archiveOutcome(true, -1) == A::Archived, "S5 archive PATCH ok -> archived");
-    CHECK(archiveOutcome(false, 1) == A::Archived, "S5 archive reply lost but applied -> archived, never reused");
-    CHECK(archiveOutcome(false, 0) == A::StillActive, "S6 archive truly failed -> reuse the active spool");
-    CHECK(archiveOutcome(false, -1) == A::Unknown, "S7 archive failed and unreadable -> sync fails");
+    CHECK(archiveOutcome(true, -1) == A::Archived, "K7 archiveOutcome: PATCH ok -> Archived");
+    CHECK(archiveOutcome(false, 1) == A::Archived, "K7 archiveOutcome: PATCH failed, re-read archived -> Archived");
+    CHECK(archiveOutcome(false, 0) == A::StillActive, "K7 archiveOutcome: PATCH failed, re-read active -> StillActive");
+    CHECK(archiveOutcome(false, -1) == A::Unknown, "K7 archiveOutcome: PATCH failed, unreadable -> Unknown");
 }
 
 int main() {

@@ -183,20 +183,36 @@ inline bool nativeTagLinkSettled(NativeTagResult r) {
     return r == NativeTagResult::Linked || r == NativeTagResult::LeftAlone || r == NativeTagResult::Skipped;
 }
 
-// A spool the user picked is shielded from archive and re-point for the rest
-// of the sync once the scan resolves to it: after the nfc_id PATCH, or as soon
-// as the native tag landed there, even if that PATCH then fails.
-inline bool pendingLinkProtectsSpool(NativeTagResult nativeRes, bool nfcIdPatched) {
-    return nfcIdPatched || nativeRes == NativeTagResult::Linked;
+// The user's pick for the next tag. Set and taken as one unit.
+struct PendingPick {
+    int32_t spoolId = -1;
+    uint32_t setAt = 0;
+};
+
+enum class PickTake : uint8_t { None, Expired, Take };
+
+// Takes the pick: clears it and reports its spool and age. Expired picks are
+// cleared too. Call with the pick's lock held.
+inline PickTake takePendingPick(PendingPick& p, uint32_t now, uint32_t timeoutMs, int32_t& spoolId,
+                                uint32_t& age) {
+    spoolId = p.spoolId;
+    age = now - p.setAt;
+    if (p.spoolId <= 0) return PickTake::None;
+    p = PendingPick();
+    return age < timeoutMs ? PickTake::Take : PickTake::Expired;
 }
 
-// What a sync does with the user's pending pick. Discard: expired. Retry: its
-// native link did not settle, so the sync stops before resolve, reconcile or
-// create, and the pick stays armed (same timestamp) for the next sync.
-enum class PendingLinkStep : uint8_t { Discard, Retry, Proceed };
-inline PendingLinkStep pendingLinkStep(bool fresh, NativeTagResult nativeRes) {
-    if (!fresh) return PendingLinkStep::Discard;
-    return nativeTagLinkSettled(nativeRes) ? PendingLinkStep::Proceed : PendingLinkStep::Retry;
+enum class UserPickResult : uint8_t { StampFailed, Linked, TagNotMoved };
+
+// A user pick: FIRST the durable stamp (extra.nfc_id plus nfc_link="user")
+// on the picked spool, THEN the native tag move. A failed stamp moves
+// nothing. If the move does not settle, the stamp keeps the pick from being
+// archived or re-pointed, but a native tag still on another active spool
+// wins the scan until the user picks again.
+template <typename Stamp, typename MoveTag>
+UserPickResult applyUserPick(Stamp stamp, MoveTag moveTag) {
+    if (!stamp()) return UserPickResult::StampFailed;
+    return nativeTagLinkSettled(moveTag()) ? UserPickResult::Linked : UserPickResult::TagNotMoved;
 }
 
 // Where an archive attempt left the spool. A failed PATCH may still have

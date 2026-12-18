@@ -1515,10 +1515,13 @@ bool SpoolmanManager::lookupSpoolByUid(const char* uid, SpoolDetails& outDetails
 }
 
 void SpoolmanManager::setPendingLink(int32_t spoolId) {
-    // Store timestamp before ID so that any reader seeing a valid ID is
-    // guaranteed the timestamp is already set (happens-before).
-    pendingLinkSetAt_.store(millis());
-    pendingLinkSpoolId_.store(spoolId);
+    // Id and time are set and taken as one unit, so a sync never judges a
+    // new pick by an old pick's time.
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&pendingPickMux_);
+    pendingPick_.spoolId = spoolId;
+    pendingPick_.setAt = now;
+    portEXIT_CRITICAL(&pendingPickMux_);
     Serial.printf("SpoolmanManager: Pending link set for spool %d\n", spoolId);
 }
 
@@ -1804,9 +1807,13 @@ void SpoolmanManager::requestSpoolCacheRefresh() {}
 
 SpoolmanManager::PendingLinkStatus SpoolmanManager::getPendingLinkStatus() {
     PendingLinkStatus st;
-    int32_t id = pendingLinkSpoolId_.load();
+    PendingPick pick;
+    portENTER_CRITICAL(&pendingPickMux_);
+    pick = pendingPick_;
+    portEXIT_CRITICAL(&pendingPickMux_);
+    int32_t id = pick.spoolId;
     if (id > 0) {
-        uint32_t age = millis() - pendingLinkSetAt_.load();
+        uint32_t age = millis() - pick.setAt;
         if (age < PENDING_LINK_TIMEOUT_MS) {
             st.state = PendingLinkState::Armed;
             st.spoolId = id;
@@ -2209,6 +2216,47 @@ float SpoolmanManager::deductFromSpoolman(const char* rawUid, float grams, bool*
     return 0.0f;
 }
 
+// The durable half of a user pick: extra.nfc_id plus nfc_link="user" on the
+// picked spool (#218). Read-merge-write, since PATCHing extra replaces the
+// whole map; idempotent, so a repeated pick just writes it again.
+bool SpoolmanManager::stampUserPickNoLock(int32_t spoolId, const char* uid) {
+    char patchPath[48];
+    snprintf(patchPath, sizeof(patchPath), "/api/v1/spool/%ld", (long)spoolId);
+
+    // ArduinoJson 7 documents grow on the heap, which protects SpoolmanSync's
+    // measured stack floor of under 2KB.
+    JsonDocument spoolDoc;
+    JsonDocument patchDoc;
+    JsonObject patchExtra = patchDoc["extra"].to<JsonObject>();
+    {
+        String spoolResp;
+        if (httpGet(patchPath, spoolResp) == 200) {
+            DeserializationError mergeErr = deserializeJson(spoolDoc, spoolResp);
+            if (mergeErr == DeserializationError::Ok) {
+                for (JsonPair kv : spoolDoc["extra"].as<JsonObject>()) {
+                    patchExtra[kv.key()] = kv.value();
+                }
+            } else {
+                Serial.printf("SpoolmanManager: Link merge parse failed (%s) — spool %ld extras may be replaced\n",
+                              mergeErr.c_str(), (long)spoolId);
+            }
+        }
+    }
+    char quotedUid[130];
+    snprintf(quotedUid, sizeof(quotedUid), "\"%s\"", uid);
+    patchExtra["nfc_id"] = quotedUid;
+    patchExtra["nfc_link"] = "\"user\"";
+
+    String patchBody;
+    serializeJson(patchDoc, patchBody);
+    String patchResp;
+    int patchCode = httpPatch(patchPath, patchBody.c_str(), patchResp);
+    if (patchCode != 200) {
+        Serial.printf("SpoolmanManager: Pending link PATCH failed (HTTP %d) for spool %ld\n", patchCode, (long)spoolId);
+    }
+    return patchCode == 200;
+}
+
 // Dual-write catch-up: a spool found only by extra.nfc_id gets its native
 // tag. False when that link did not settle, so the sync is not reported done
 // and the next one retries it.
@@ -2238,87 +2286,40 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
     resolvedSpoolmanId = -1;
     bool success = false;
 
-    // If the writer pre-registered a spool to link, consume it and patch nfc_id before syncing.
-    // This prevents auto-sync from creating a duplicate when a pre-selected spool exists.
-    // Read timestamp before exchange: setPendingLink stores time before ID, so a valid ID
-    // guarantees the timestamp is already set (no race window on the age check).
-    uint32_t linkSetAt = pendingLinkSetAt_.load();
-    int32_t linkSpoolId = pendingLinkSpoolId_.exchange(-1);
+    // If the user picked a spool for the next tag, link this tag to it
+    // before syncing, so the sync does not create a duplicate.
+    int32_t linkSpoolId = -1;
+    uint32_t linkAge = 0;
+    PickTake take;
+    portENTER_CRITICAL(&pendingPickMux_);
+    take = takePendingPick(pendingPick_, millis(), PENDING_LINK_TIMEOUT_MS, linkSpoolId, linkAge);
+    portEXIT_CRITICAL(&pendingPickMux_);
+    if (take == PickTake::Expired) {
+        Serial.printf("SpoolmanManager: Pending link for spool %d expired (%ums old), discarding\n",
+                      linkSpoolId, linkAge);
+    }
     int32_t justLinkedSpoolId = -1;  // explicit user pick this sync — never archive or re-point (#218)
-    if (linkSpoolId > 0) {
-        uint32_t age = millis() - linkSetAt;
-        const bool fresh = age < PENDING_LINK_TIMEOUT_MS;
-        // The user picked this spool: the native tag moves here even from
-        // another active spool. It moves first, so a failed move leaves the
-        // old link whole and the pick reports failure.
-        const NativeTagResult nativeRes =
-            fresh ? linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true) : NativeTagResult::Skipped;
-        const PendingLinkStep step = pendingLinkStep(fresh, nativeRes);
-        if (step == PendingLinkStep::Retry) {
-            // The tag may already sit on the pick (lost reply) or nowhere
-            // known: resolving now could archive the pick or create a spool.
-            // Stop here and re-arm the pick with its original timestamp, so
-            // the next sync retries it until PENDING_LINK_TIMEOUT_MS. A newer
-            // pick set meanwhile wins.
-            int32_t expected = -1;
-            pendingLinkSpoolId_.compare_exchange_strong(expected, linkSpoolId);
-            Serial.printf("SpoolmanManager: Pending link to spool %d not settled, sync stopped, retrying\n",
-                          linkSpoolId);
-            recordLinkResult(linkSpoolId, false, req.spool_id);
+    if (take == PickTake::Take) {
+        // The durable stamp goes first, the native tag move after it: a failed
+        // stamp moves nothing, and a stamped pick is never archived or
+        // re-pointed even if the move then fails.
+        const UserPickResult pick = applyUserPick(
+            [&]() { return stampUserPickNoLock(linkSpoolId, req.spool_id); },
+            [&]() { return linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true); });
+        recordLinkResult(linkSpoolId, pick == UserPickResult::Linked, req.spool_id);
+        if (pick != UserPickResult::Linked) {
+            // Nothing below may act on a half-done pick: the scan may still
+            // resolve to the old native holder. The UI reports the failure
+            // and the user picks again; stamp and move are both idempotent.
+            Serial.printf("SpoolmanManager: Pending link to spool %d failed (%s), sync stopped\n", linkSpoolId,
+                          pick == UserPickResult::StampFailed ? "nfc_id PATCH" : "native tag move");
             xSemaphoreGive(httpMutex_);
             return false;
         }
-        if (step == PendingLinkStep::Proceed) {
-            char patchPath[48];
-            snprintf(patchPath, sizeof(patchPath), "/api/v1/spool/%d", linkSpoolId);
-
-            // Read-merge-write: PATCHing extra replaces the whole map, so carry the
-            // spool's existing extras (tag_format, middleware fields) along with the
-            // new nfc_id and the durable user-link stamp. ArduinoJson 7 documents
-            // grow elastically on the heap, which protects SpoolmanSync's measured
-            // stack floor of under 2KB.
-            JsonDocument spoolDoc;
-            JsonDocument patchDoc;
-            JsonObject patchExtra = patchDoc["extra"].to<JsonObject>();
-            {
-                String spoolResp;
-                if (httpGet(patchPath, spoolResp) == 200) {
-                    DeserializationError mergeErr = deserializeJson(spoolDoc, spoolResp);
-                    if (mergeErr == DeserializationError::Ok) {
-                        for (JsonPair kv : spoolDoc["extra"].as<JsonObject>()) {
-                            patchExtra[kv.key()] = kv.value();
-                        }
-                    } else {
-                        Serial.printf("SpoolmanManager: Link merge parse failed (%s) — spool %d extras may be replaced\n",
-                                      mergeErr.c_str(), linkSpoolId);
-                    }
-                }
-            }
-            char quotedUid[130];
-            snprintf(quotedUid, sizeof(quotedUid), "\"%s\"", req.spool_id);
-            patchExtra["nfc_id"] = quotedUid;
-            // Durable link (#218): a user-linked spool is never auto-archived or
-            // re-pointed by sync; identity changes require another explicit link
-            patchExtra["nfc_link"] = "\"user\"";
-
-            String patchBody;
-            serializeJson(patchDoc, patchBody);
-            String patchResp;
-            int patchCode = httpPatch(patchPath, patchBody.c_str(), patchResp);
-            if (pendingLinkProtectsSpool(nativeRes, patchCode == 200)) {
-                storeCachedSpoolmanId(req.spool_id, linkSpoolId);
-                justLinkedSpoolId = linkSpoolId;
-            }
-            if (patchCode == 200) {
-                Serial.printf("SpoolmanManager: Linked nfc_id=%s to spool %d via pending link\n", req.spool_id, linkSpoolId);
-                clearNfcIdFromOtherSpools(req.spool_id, linkSpoolId);
-            } else {
-                Serial.printf("SpoolmanManager: Pending link PATCH failed (HTTP %d) for spool %d\n", patchCode, linkSpoolId);
-            }
-            recordLinkResult(linkSpoolId, patchCode == 200, req.spool_id);
-        } else {
-            Serial.printf("SpoolmanManager: Pending link for spool %d expired (%ums old), discarding\n", linkSpoolId, age);
-        }
+        storeCachedSpoolmanId(req.spool_id, linkSpoolId);
+        justLinkedSpoolId = linkSpoolId;
+        Serial.printf("SpoolmanManager: Linked nfc_id=%s to spool %d via pending link\n", req.spool_id, linkSpoolId);
+        clearNfcIdFromOtherSpools(req.spool_id, linkSpoolId);
     }
 
     // ── Identity resolution (#224) ──────────────────────────────────────

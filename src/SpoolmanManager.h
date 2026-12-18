@@ -193,6 +193,7 @@ private:
     int matchSpoolListNoLock(const char* uid, UidMatchSource* source);
     NativeTagSupport nativeTagSupportNoLock();
     bool nativeTagCatchUpNoLock(const SpoolResolution& r, const SpoolmanSyncRequest& req);
+    bool stampUserPickNoLock(int32_t spoolId, const char* uid);
     void noteSpoolList(bool complete, uint32_t spools, bool tagsKeySeen);
 
     int32_t lookupCachedSpoolmanId(const char* spoolId) const;
@@ -222,8 +223,8 @@ private:
 
     std::atomic<uint8_t> nativeTagSupport_{static_cast<uint8_t>(NativeTagSupport::Unknown)};
 
-    std::atomic<int32_t> pendingLinkSpoolId_{-1};
-    std::atomic<uint32_t> pendingLinkSetAt_{0};
+    PendingPick pendingPick_;
+    portMUX_TYPE pendingPickMux_ = portMUX_INITIALIZER_UNLOCKED;
 
     // Outcome of the most recent consumed link — written by the sync task,
     // read by the web task; guarded by cacheMutex_ (multi-field consistency)
