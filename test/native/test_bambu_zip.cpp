@@ -281,6 +281,15 @@ static void testEndRecordChoice() {
     CHECK(findsRealDirectory(file, v), "a record in an entry's bytes that stops short of the end of the file is passed over");
 
     put16(file, payloadAt + 20, static_cast<uint16_t>(file.size() - payloadAt - BambuZip::END_RECORD_SIZE));
+    // An empty directory at the record's own place: this one qualifies too.
+    put32(file, payloadAt + 16, static_cast<uint32_t>(payloadAt));
+    Bytes alone = file;
+    put32(alone, endRecordAt(v), 0);
+    BambuZipDirectory early = {};
+    CHECK(BambuZip::findDirectory(alone.data(), alone.size(), static_cast<uint32_t>(alone.size()), &early) ==
+                  Result::Ok &&
+              early.offset == payloadAt && early.size == 0,
+          "set-up: the record in the entry's bytes qualifies on its own");
     CHECK(findsRealDirectory(file, v), "of two records that end the file, the one nearer the end is taken");
     // A whole record at the very end of the comment, with an empty comment of
     // its own: it ends the file, but its directory does not end at it.
