@@ -281,6 +281,12 @@ inline const char* nativeTagFormat(const char* tagFormat) {
     return nullptr;
 }
 
+// A spool's tag row is tag `key` (already normalized).
+inline bool tagRowIsKey(const char* key, const char* rowUid) {
+    char norm[SPOOLMAN_UID_BUF];
+    return key != nullptr && spoolmanNormalizeUid(rowUid, norm, sizeof(norm)) && strcmp(norm, key) == 0;
+}
+
 constexpr size_t NATIVE_TAG_FORMAT_MAX = 32;                         // Spoolman Tag.format, characters
 constexpr size_t NATIVE_TAG_FORMAT_BUF = NATIVE_TAG_FORMAT_MAX * 4 + 1;  // as UTF-8
 

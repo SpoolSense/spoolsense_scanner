@@ -27,6 +27,7 @@
 #include "LogBuffer.h"
 #include "WebServerManager.h"
 #include "DeductionManager.h"
+#include "HomeAssistantManager.h"
 
 using namespace io;
 using namespace json;
@@ -1420,7 +1421,10 @@ void SpoolmanManager::taskLoop() {
     SpoolmanSyncRequest req;
     bool otaHoldLogged = false;
     while (true) {
-        if (xQueuePeek(syncQueue, &req, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        const bool haveRequest = xQueuePeek(syncQueue, &req, pdMS_TO_TICKS(1000)) == pdTRUE;
+        // Before the sync, so an open Spoolman page reacts to the scan at once
+        sendScanPings();
+        if (haveRequest) {
             MemoryDiagnostics::reportSelf(MemoryDiagnostics::Task::SpoolmanSync);
             if (WebServerManager::getInstance().otaExclusive()) {
                 // Leave the request queued: a stationary tag never re-enqueues
@@ -1469,6 +1473,8 @@ void SpoolmanManager::taskLoop() {
             }
 
             ApplicationManager::getInstance().sendMessage(msg);
+            // A re-report queued by this sync goes out now, not on the idle tick
+            sendScanPings();
         } else {
 #ifndef BOARD_NO_SPOOL_CACHE
             // Idle tick: refresh the picker cache when asked or stale. The
@@ -1483,6 +1489,99 @@ void SpoolmanManager::taskLoop() {
 #endif
         }
     }
+}
+
+void SpoolmanManager::reportScan(const char* uid, const char* tagFormat) {
+    switch (scanPings_.push(uid, tagFormat, millis())) {
+        case ScanPingPush::BadUid:
+            Serial.printf("SpoolmanManager: scan report skipped, UID '%s' is not hex\n", uid ? uid : "");
+            break;
+        case ScanPingPush::QueuedDroppedOldest:
+            Serial.println("SpoolmanManager: scan report mailbox full, oldest dropped");
+            break;
+        default:
+            break;
+    }
+}
+
+// One try per report, no retry: a failure is logged and dropped. Reports wait
+// out an OTA in the mailbox and are dropped once older than 10 s. A call sends
+// at most the reports present when it started, and takes httpMutex_ per report
+// so other HTTP users get in between.
+void SpoolmanManager::sendScanPings() {
+    const size_t present = scanPings_.size();
+    if (present == 0) return;
+    auto& web = WebServerManager::getInstance();
+    if (web.otaExclusive()) return;
+    if (!isConfigured()) {
+        scanPings_.clear();
+        return;
+    }
+
+    char deviceId[8];
+    HomeAssistantManager::getDeviceId(deviceId, sizeof(deviceId));
+    char readerId[SCAN_PING_READER_ID_MAX + 1];
+    char name[SCAN_PING_NAME_MAX + 1];
+    scanPingReaderId(deviceId, readerId, sizeof(readerId));
+    scanPingName(ConfigurationManager::getInstance().getHostname(), DEFAULT_HOSTNAME, deviceId, name,
+                 sizeof(name));
+    char body[SCAN_PING_BODY_BUF];
+
+    scanPingDrain(
+        scanPings_, present, [&]() { return !web.otaExclusive(); },
+        [&](const ScanPingEntry& e) {
+            const uint32_t now = millis();
+            if (!scanPingFresh(now, e.at, SCAN_PING_MAX_AGE_MS)) {
+                Serial.printf("SpoolmanManager: scan report %s dropped, %lu ms old\n", e.uid,
+                              (unsigned long)(now - e.at));
+                return true;
+            }
+            if (!scanPingBody(body, sizeof(body), e.uid, readerId, name, e.format)) {
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s, body too long\n", e.uid);
+                return true;
+            }
+            if (xSemaphoreTake(httpMutex_, SCAN_PING_MUTEX_TIMEOUT) != pdTRUE) {
+                if (web.otaExclusive()) {
+                    // OTA holds the lock: the report waits it out
+                    scanPings_.requeueFront(e);
+                    return false;
+                }
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s dropped, HTTP busy\n", e.uid);
+                return false;
+            }
+            if (web.otaExclusive()) {
+                // OTA began while this waited: the report waits it out too
+                xSemaphoreGive(httpMutex_);
+                scanPings_.requeueFront(e);
+                return false;
+            }
+            const NativeTagSupport support = nativeTagSupportNoLock();
+            if (support != NativeTagSupport::Yes) {
+                // Older Spoolman has no scan endpoint: skip quietly
+                xSemaphoreGive(httpMutex_);
+                const size_t n = scanPings_.clear() + 1;
+                if (support == NativeTagSupport::Unknown) {
+                    LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report dropped (%u), "
+                                                       "/api/v1/info failed\n", (unsigned)n);
+                }
+                return false;
+            }
+            const uint32_t sendAt = millis();
+            if (!scanPingFresh(sendAt, e.at, SCAN_PING_MAX_AGE_MS)) {
+                xSemaphoreGive(httpMutex_);
+                Serial.printf("SpoolmanManager: scan report %s dropped, %lu ms old\n", e.uid,
+                              (unsigned long)(sendAt - e.at));
+                return true;
+            }
+            const int code = httpTagRequest("POST", "/api/v1/tag/scan", body, nullptr, 0);
+            xSemaphoreGive(httpMutex_);
+            Serial.printf("SpoolmanManager: scan report %s -> HTTP %d\n", e.uid, code);
+            if (!scanPingStatusOk(code)) {
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s failed, HTTP %d\n", e.uid,
+                                                   code);
+            }
+            return true;
+        });
 }
 
 bool SpoolmanManager::lookupSpoolByUid(const char* uid, SpoolDetails& outDetails) {
@@ -1871,8 +1970,9 @@ int SpoolmanManager::findVendorNoLock(const char* name, char* outName, size_t ou
 }
 
 bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char* tagKey, char* tagFormat,
-                                     size_t tagFormatSize) {
+                                     size_t tagFormatSize, bool* holdsTag) {
     if (tagFormat != nullptr && tagFormatSize > 0) tagFormat[0] = '\0';
+    if (holdsTag != nullptr) *holdsTag = false;
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/spool/%ld", (long)spoolId);
     String resp;
@@ -1895,9 +1995,14 @@ bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char
     out.userLinked = (strstr(link, "user") != nullptr);
     JsonArrayConst tags = doc["tags"].as<JsonArrayConst>();
     out.nativeTagCount = tags.isNull() ? 0 : (tags.size() > 255 ? 255 : (uint8_t)tags.size());
-    if (tagKey != nullptr && tagFormat != nullptr && !tags.isNull()) {
+    if (tagKey != nullptr && !tags.isNull()) {
         for (JsonObjectConst tag : tags) {
-            if (storedTagFormatFor(tagKey, tag["uid"] | "", tag["format"] | "", tagFormat, tagFormatSize)) break;
+            if (!tagRowIsKey(tagKey, tag["uid"] | "")) continue;
+            if (holdsTag != nullptr) *holdsTag = true;
+            if (tagFormat != nullptr) {
+                storedTagFormatFor(tagKey, tag["uid"] | "", tag["format"] | "", tagFormat, tagFormatSize);
+            }
+            break;
         }
     }
     const char* nfc = doc["extra"]["nfc_id"] | "";
@@ -1968,12 +2073,19 @@ SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t sp
             snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag/%s", (long)spool, k);
             return httpTagRequest("DELETE", path, nullptr, nullptr, 0);
         },
-        [this](int32_t spool, const char* k, char* fmt, size_t fmtSize) {
+        [this](int32_t spool, const char* k, char* fmt, size_t fmtSize, bool* holds) {
             SpoolCore core;
-            if (!fetchSpoolCore(spool, core, k, fmt, fmtSize)) return -1;
+            if (!fetchSpoolCore(spool, core, k, fmt, fmtSize, holds)) return -1;
             return core.archived ? 1 : 0;
         },
         t);
+    if (result == NativeTagResult::Linked && t.changed) {
+        // Spoolman never de-duplicates a scan whose answer changed: re-report
+        // it so an open page sees the new link at once
+        if (scanPings_.push(key, tagFormat, millis(), true) == ScanPingPush::BadUid) {
+            Serial.printf("SpoolmanManager: scan re-report for %s skipped, UID longer than 16 hex\n", key);
+        }
+    }
     if (result == NativeTagResult::Skipped) return result;
     if (result == NativeTagResult::NotChecked) {
         LogBuffer::getInstance().logPrintf("Spoolman: tag %s not linked to spool %ld, native tag support unknown "

@@ -10,6 +10,7 @@
 
 #include "SpoolCacheJson.h"
 #include "SpoolmanTags.h"
+#include "SpoolmanScanPing.h"
 
 struct AppMessage;
 
@@ -166,6 +167,11 @@ public:
     void spoolCacheUnlockRead();
     void requestSpoolCacheRefresh();  // safe from any task
 
+    // Tells Spoolman 0.27+ a tag was scanned (POST /api/v1/tag/scan, #402).
+    // Any task, never blocks: the UID waits in a small mailbox for the sync
+    // task. Same UID within 2 s is skipped; a UID that is not hex is dropped.
+    void reportScan(const char* uid, const char* tagFormat);
+
 private:
     struct SpoolIdCacheEntry {
         char spool_id[17];
@@ -190,9 +196,10 @@ private:
     bool lookupSpoolByUid(const char* uid, SpoolDetails& outDetails);
     // Bounded single-spool GET filling SpoolCore. Returns false on HTTP/parse failure.
     // With tagKey set, also copies that tag's stored format into tagFormat
-    // ("" when the spool has no such tag or the format is not a safe token).
+    // ("" when the spool has no such tag or the format is not a safe token),
+    // and sets holdsTag when the spool has that tag.
     bool fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char* tagKey = nullptr,
-                        char* tagFormat = nullptr, size_t tagFormatSize = 0);
+                        char* tagFormat = nullptr, size_t tagFormatSize = 0, bool* holdsTag = nullptr);
     static bool spoolUsableForUid(const SpoolCore& core, const char* uid);
     // Tier-1 match over the streamed spool list. Returns id >= 0, -1 not found,
     // -2 lookup failed; source reports which tier matched.
@@ -245,6 +252,16 @@ private:
     };
     LinkResult lastLinkResult_;
     void recordLinkResult(int32_t spoolId, bool ok, const char* uid, uint32_t gen);
+
+    struct ScanPingMuxLock {
+        portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+        void lock() { portENTER_CRITICAL(&mux); }
+        void unlock() { portEXIT_CRITICAL(&mux); }
+    };
+    ScanPingMailbox<ScanPingMuxLock> scanPings_;
+    static constexpr TickType_t SCAN_PING_MUTEX_TIMEOUT = pdMS_TO_TICKS(2000);
+    // noinline: its ~700 B of buffers must not sit in taskLoop's frame under the sync call tree
+    __attribute__((noinline)) void sendScanPings();
 
     bool spoolCacheEnsureAllocated();
     bool parseSpoolCacheStream();  // caller holds httpMutex_ and cacheMutex_
