@@ -22,7 +22,8 @@ inline bool parseTagConflictBody(const char* body, int32_t& spoolId, int32_t& fi
     return readTagConflict(reader, spoolId, filamentId);
 }
 
-// Links the native tag `key` (already normalized) to spoolId. Callables:
+// Links the native tag `key` (already normalized) to spoolId. A null format
+// is left out of the POST. Callables:
 //   support()                            -> NativeTagSupport; No skips, Unknown
 //                                           returns NotChecked, both without a request
 //   post(spool, body, conflict, size)    -> HTTP code; fills conflict on 409
@@ -52,7 +53,9 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
     }
 
     char body[128];
-    const int bodyLen = snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format);
+    const int bodyLen = format != nullptr
+        ? snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format)
+        : snprintf(body, sizeof(body), "{\"uid\":\"%s\"}", key);
     if (bodyLen < 0 || static_cast<size_t>(bodyLen) >= sizeof(body)) {
         t.step = "body too long";
         return NativeTagResult::Failed;

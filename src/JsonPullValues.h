@@ -33,7 +33,11 @@ inline bool readFloatValue(json::json_reader& reader, float& outValue) {
     return false;
 }
 
-inline bool readStringValue(json::json_reader& reader, char* out, size_t outSize) {
+// Copies the string at the reader into out. *truncated, when given, is set
+// when characters did not fit.
+inline bool readStringValue(json::json_reader& reader, char* out, size_t outSize,
+                            bool* truncated = nullptr) {
+    if (truncated != nullptr) *truncated = false;
     if (out == nullptr || outSize == 0) {
         return false;
     }
@@ -53,6 +57,7 @@ inline bool readStringValue(json::json_reader& reader, char* out, size_t outSize
             out[written++] = *v++;
         }
         out[written] = '\0';
+        if (*v != '\0' && truncated != nullptr) *truncated = true;
     };
 
     append();

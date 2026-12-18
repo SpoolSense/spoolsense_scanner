@@ -93,6 +93,7 @@ public:
         int32_t filamentId = -1;
         float remainingWeight = -1.0f;
         char nfcId[40] = {0};            // stored double-quoted in Spoolman
+        bool nfcIdTruncated = false;     // stored nfc_id longer than nfcId
         uint8_t nativeTagCount = 0;      // Spoolman v0.27+ tags[] on this spool (#334)
         char filamentMaterial[32] = {0};
         char filamentColor[16] = {0};
@@ -151,7 +152,6 @@ public:
     using NativeTagResult = ::NativeTagResult;
     NativeTagResult linkNativeTagNoLock(int32_t spoolId, const char* uid, const char* tagFormat,
                                         bool allowMoveFromActive);
-    bool unlinkNativeTagNoLock(int32_t spoolId, const char* uid);
 
     // Deduct weight directly in Spoolman for non-writable tags.
     // Returns grams actually deducted. `success` (optional) reports whether

@@ -773,11 +773,11 @@ void WebServerManager::handleApiSpoolmanLink() {
     }
 
     // Explicit re-assign: the native tag follows, even off another active
-    // spool (#334). It moves first: a failed move changes nothing, so the
-    // user can simply try again.
+    // spool (#334). It moves first; if it fails, nfc_id is not touched and
+    // the user can try again. A failed move may have left the tag on no spool.
     if (!nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true))) {
         xSemaphoreGive(g_httpMutex);
-        sendError(502, "Spoolman tag move failed, nothing changed");
+        sendError(502, "Spoolman tag link failed, check the spool's tags and try again");
         return;
     }
 

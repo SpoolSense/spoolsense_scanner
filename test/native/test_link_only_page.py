@@ -1,7 +1,9 @@
 """The spool picker's "Link tag (no write)" flow (linkTagOnly in SharedJS.h):
 a second click supersedes the first, and a late answer to the first attempt
-never overwrites what the second one showed. Runs the shared script under
-node with a stand-in for the browser; skipped where node is not installed."""
+never overwrites what the second one showed. Every request carries a timeout
+signal: a timed-out arm re-enables the button, a timed-out poll keeps polling.
+Runs the shared script under node with a stand-in for the browser; skipped
+where node is not installed."""
 
 import gzip
 import importlib.util
@@ -45,8 +47,11 @@ const ctx = {
   },
   window: {}, location: { pathname: '/' }, navigator: {}, console,
   setTimeout: fn => { Promise.resolve().then(fn); return 0; }, setInterval() { return 0; }, clearTimeout() {},
-  fetch: (url, options) => new Promise(resolve => pending.push({ url, method: (options && options.method) || 'GET',
-    answer: body => resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }) })),
+  AbortSignal: { timeout: ms => ({ timeoutMs: ms }) },
+  fetch: (url, options) => new Promise((resolve, reject) => pending.push({ url,
+    method: (options && options.method) || 'GET', signal: options && options.signal,
+    answer: body => resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }),
+    abort: () => reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })) })),
 };
 vm.createContext(ctx);
 vm.runInContext(src, ctx);
@@ -72,8 +77,38 @@ const next = method => { const i = pending.findIndex(p => p.method === method); 
 
   lateA.answer({ state: 'consumed', spool_id: 20, gen: 1, link_ok: true, uid: '04A2B3C4' });
   await tick();
-  console.log(JSON.stringify({ aDisabledWhileRunning, afterB, final: status.textContent,
-                               bEnabled: !btnB.disabled, leftOpen: pending.length }));
+  const final = status.textContent, bEnabled = !btnB.disabled, leftOpen = pending.length;
+
+  // The arm request times out
+  const btnC = { disabled: false };
+  ctx.linkTagOnly(30, btnC);
+  await tick();
+  const armC = next('POST');
+  const armTimeoutMs = armC.signal && armC.signal.timeoutMs;
+  armC.abort();
+  await tick();
+  const armAbort = { text: status.textContent, enabled: !btnC.disabled, leftOpen: pending.length };
+
+  // A poll times out, the next one answers
+  const btnD = { disabled: false };
+  ctx.linkTagOnly(31, btnD);
+  await tick();
+  next('POST').answer({ success: true, gen: 7 });
+  await tick();
+  const pollD = next('GET');
+  const pollTimeoutMs = pollD.signal && pollD.signal.timeoutMs;
+  pollD.abort();
+  await tick();
+  const pollAbort = { polledAgain: pending.some(p => p.method === 'GET'), stillDisabled: btnD.disabled,
+                      text: status.textContent };
+  next('GET').answer({ state: 'consumed', spool_id: 31, gen: 7, link_ok: true, uid: '04A2B3C4' });
+  await tick();
+  pollAbort.final = status.textContent;
+  pollAbort.enabled = !btnD.disabled;
+  pollAbort.leftOpen = pending.length;
+
+  console.log(JSON.stringify({ aDisabledWhileRunning, afterB, final, bEnabled, leftOpen,
+                               armTimeoutMs, armAbort, pollTimeoutMs, pollAbort }));
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
@@ -98,6 +133,24 @@ class LinkOnlyAttemptTests(unittest.TestCase):
     def test_late_success_of_the_older_attempt_does_not_overwrite_it(self):
         self.assertEqual(self.got["final"], self.got["afterB"])
         self.assertEqual(self.got["leftOpen"], 0)
+
+    def test_arm_and_poll_requests_carry_a_timeout(self):
+        self.assertEqual(self.got["armTimeoutMs"], 8000)
+        self.assertEqual(self.got["pollTimeoutMs"], 8000)
+
+    def test_timed_out_arm_shows_an_error_and_re_enables_the_button(self):
+        self.assertIn("Could not arm", self.got["armAbort"]["text"])
+        self.assertTrue(self.got["armAbort"]["enabled"])
+        self.assertEqual(self.got["armAbort"]["leftOpen"], 0)
+
+    def test_timed_out_poll_keeps_polling(self):
+        got = self.got["pollAbort"]
+        self.assertTrue(got["polledAgain"])
+        self.assertTrue(got["stillDisabled"])
+        self.assertIn("Place the tag", got["text"])
+        self.assertIn("linked to spool #31", got["final"])
+        self.assertTrue(got["enabled"])
+        self.assertEqual(got["leftOpen"], 0)
 
 
 if __name__ == "__main__":

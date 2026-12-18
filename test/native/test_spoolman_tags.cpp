@@ -253,9 +253,11 @@ static void testLinkDecisions() {
     CHECK(strcmp(nativeTagFormat("TigerTag"), "tigertag") == 0, "format TigerTag");
     CHECK(strcmp(nativeTagFormat("bambu"), "bambu") == 0, "format bambu");
     CHECK(strcmp(nativeTagFormat("OpenSpool"), "openspool") == 0, "format OpenSpool");
-    CHECK(strcmp(nativeTagFormat(""), "ntag") == 0, "empty format -> ntag");
-    CHECK(strcmp(nativeTagFormat("NFC+"), "ntag") == 0, "NFC+ -> ntag");
-    CHECK(strcmp(nativeTagFormat(nullptr), "ntag") == 0, "null format -> ntag");
+    CHECK(nativeTagFormat("") == nullptr, "F1 empty format -> none, POST keeps the stored one");
+    CHECK(nativeTagFormat("NFC+") == nullptr, "F1 NFC+ -> none");
+    CHECK(nativeTagFormat("uid_only") == nullptr, "F1 uid_only -> none");
+    CHECK(nativeTagFormat("unknown") == nullptr, "F1 unknown -> none");
+    CHECK(nativeTagFormat(nullptr) == nullptr, "F1 null format -> none");
 }
 
 static void testCandidate() {
@@ -270,6 +272,76 @@ static void testCandidate() {
     CHECK(spoolCandidateUsable(false, " \" \" ", 0, "AABBCCDD"), "quotes and spaces only -> empty, usable");
     CHECK(!spoolCandidateUsable(false, "\"11223344\"", 0, "AABBCCDD"), "other nfc_id -> stale");
     CHECK(!spoolCandidateUsable(false, "", 1, "AABBCCDD"), "R12 native tag for another UID -> stale");
+    CHECK(!spoolCandidateUsable(false, "\"      ", 0, "AABBCCDD", true),
+          "T2 cut nfc_id that reads blank -> claimed, stale");
+    CHECK(!spoolCandidateUsable(false, "\"AABBCCDD      ", 0, "AABBCCDD", true),
+          "T2 cut nfc_id that reads as this tag -> claimed, stale");
+    CHECK(spoolCandidateUsable(false, "\"\"", 0, "AABBCCDD", false), "T2 whole blank nfc_id -> still usable");
+}
+
+// Spoolman list of one spool whose extra.nfc_id (or tags[0].uid) is `pad`
+// spaces between AABBCCDD and "11": whole it is AABBCCDD11, cut at the
+// walker's buffer only AABBCCDD is left.
+static WalkResult walkPadded(bool nativeTag, size_t pad, const char* uid) {
+    static char json[512];
+    char val[300];
+    size_t n = (size_t)snprintf(val, sizeof(val), "AABBCCDD");
+    memset(val + n, ' ', pad);
+    snprintf(val + n + pad, sizeof(val) - n - pad, "11");
+    if (nativeTag) {
+        snprintf(json, sizeof(json), "[{\"id\":7,\"archived\":false,\"tags\":[{\"uid\":\"%s\"}]}]", val);
+    } else {
+        snprintf(json, sizeof(json), "[{\"id\":7,\"archived\":false,\"extra\":{\"nfc_id\":\"%s\"}}]", val);
+    }
+    return walk(json, uid);
+}
+
+static void testTruncatedValues() {
+    printf("-- values longer than the walker's buffer (T1)\n");
+    char json[400];
+    char val[300];
+    memset(val, 'A', 200);
+    val[200] = '\0';
+    snprintf(json, sizeof(json), "\"%s\"", val);
+    char out[16];
+    bool cut = false;
+    {
+        const_buffer_stream stm((const uint8_t*)json, strlen(json));
+        json_reader reader(stm);
+        reader.read();
+        CHECK(readStringValue(reader, out, sizeof(out), &cut) && cut && strlen(out) == 15,
+              "T1 readStringValue reports a cut value");
+    }
+    {
+        const char* fits = "\"AABBCCDD\"";
+        const_buffer_stream stm((const uint8_t*)fits, strlen(fits));
+        json_reader reader(stm);
+        reader.read();
+        cut = true;
+        CHECK(readStringValue(reader, out, sizeof(out), &cut) && !cut && strcmp(out, "AABBCCDD") == 0,
+              "T1 readStringValue leaves a whole value uncut");
+    }
+    {
+        const char* exact = "\"AABBCCDDEEFF001\"";  // 15 chars, buffer 16
+        const_buffer_stream stm((const uint8_t*)exact, strlen(exact));
+        json_reader reader(stm);
+        reader.read();
+        cut = true;
+        CHECK(readStringValue(reader, out, sizeof(out), &cut) && !cut, "T1 a value that just fits is not cut");
+    }
+
+    WalkResult r = walkPadded(false, 119, "AABBCCDD");
+    CHECK(r.ok && r.id == -1, "T1 nfc_id that fits whole (AABBCCDD11) does not match AABBCCDD");
+    r = walkPadded(false, 119, "AABBCCDD11");
+    CHECK(r.ok && r.id == 7 && r.source == UidMatchSource::NfcId, "T1 nfc_id that fits whole still matches");
+    r = walkPadded(false, 200, "AABBCCDD");
+    CHECK(r.ok && r.id == -1, "T1 cut nfc_id never matches the prefix it was cut to");
+    r = walkPadded(false, 200, "AABBCCDD11");
+    CHECK(r.ok && r.id == -1, "T1 cut nfc_id never matches the whole value either");
+    r = walkPadded(true, 200, "AABBCCDD");
+    CHECK(r.ok && r.id == -1, "T1 cut tags[].uid never matches");
+    r = walkPadded(true, 119, "AABBCCDD11");
+    CHECK(r.ok && r.id == 7 && r.source == UidMatchSource::Native, "T1 tags[].uid that fits whole still matches");
 }
 
 static void testSmallBodies() {
@@ -761,6 +833,28 @@ static void testClockAndBody() {
         [](int32_t, const char*) { return 204; }, [](int32_t) { return 0; }, t);
     CHECK(r == NativeTagResult::Failed && posts == 0 && strcmp(t.step, "body too long") == 0,
           "C2 a link body that does not fit is never sent cut short");
+
+    // F2: a known format is sent; an unknown one is left out of every POST,
+    // the move and the restore included, so Spoolman keeps the stored one
+    char bodies[4][128] = {};
+    int n = 0;
+    auto record = [&](int32_t sp, const char* body, char* conflict, size_t size) {
+        if (n < 4) snprintf(bodies[n++], sizeof(bodies[0]), "%s", body);
+        if (sp == 20) { snprintf(conflict, size, "{\"spool_id\":8,\"filament_id\":null}"); return 409; }
+        return 500;
+    };
+    r = linkNativeTag(20, "DEADBEEF0001", nativeTagFormat("OpenPrintTag"), true,
+                      []() { return NativeTagSupport::Yes; }, record,
+                      [](int32_t, const char*) { return 204; }, [](int32_t) { return 0; }, t);
+    CHECK(n >= 1 && strcmp(bodies[0], "{\"uid\":\"DEADBEEF0001\",\"format\":\"openprinttag\"}") == 0,
+          "F2 known format is sent");
+    n = 0;
+    r = linkNativeTag(20, "DEADBEEF0001", nativeTagFormat(""), true,
+                      []() { return NativeTagSupport::Yes; }, record,
+                      [](int32_t, const char*) { return 204; }, [](int32_t) { return 0; }, t);
+    bool allBare = n == 3;
+    for (int i = 0; i < n; i++) allBare = allBare && strcmp(bodies[i], "{\"uid\":\"DEADBEEF0001\"}") == 0;
+    CHECK(allBare, "F2 unknown format: link, move and restore POSTs all carry no format");
 }
 
 int main() {
@@ -770,6 +864,7 @@ int main() {
     testSupport();
     testLinkDecisions();
     testCandidate();
+    testTruncatedValues();
     testSmallBodies();
     testLinkFlow();
     testPre027Server();

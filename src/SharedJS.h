@@ -23,6 +23,15 @@ function api(url, options) {
   });
 }
 
+// An abort signal that fires after ms, so a hung request fails instead of waiting forever
+function timeoutSignal(ms) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+  if (typeof AbortController === 'undefined') return undefined;
+  var c = new AbortController();
+  setTimeout(function(){ c.abort(); }, ms);
+  return c.signal;
+}
+
 function sleep(ms) {
   return new Promise(function(resolve){ setTimeout(resolve, ms); });
 }
@@ -482,7 +491,8 @@ async function linkTagOnly(spoolId, btn) {
       armed = await api('/api/spoolman/pending-link', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({spool_id: spoolId})
+        body: JSON.stringify({spool_id: spoolId}),
+        signal: timeoutSignal(8000)
       });
     } catch (e) {
       show('Could not arm the link \u2014 is the scanner reachable?');
@@ -495,7 +505,8 @@ async function linkTagOnly(spoolId, btn) {
     var deadline = Date.now() + 135000;
     while (Date.now() < deadline) {
       var st = null;
-      try { st = await api('/api/spoolman/pending-link'); } catch (e) {}
+      // A failed or timed-out poll is transient: keep polling until the deadline
+      try { st = await api('/api/spoolman/pending-link', {signal: timeoutSignal(8000)}); } catch (e) {}
       if (!current()) return;
       if (st && st.state === 'consumed' && st.spool_id === spoolId && (gen === undefined || st.gen === gen)) {
         show(st.link_ok

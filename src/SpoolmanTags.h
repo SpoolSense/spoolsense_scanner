@@ -268,6 +268,8 @@ inline TagConflictAction tagConflictAction(int32_t holderSpoolId, int32_t holder
     return A::LeaveAndWarn;
 }
 
+// Spoolman's format for a native tag, or nullptr when the scanner does not
+// know it. A link POST without a format keeps the one Spoolman already has.
 inline const char* nativeTagFormat(const char* tagFormat) {
     if (tagFormat != nullptr) {
         if (strcasecmp(tagFormat, "OpenPrintTag") == 0) return "openprinttag";
@@ -276,15 +278,18 @@ inline const char* nativeTagFormat(const char* tagFormat) {
         if (strcasecmp(tagFormat, "bambu") == 0) return "bambu";
         if (strcasecmp(tagFormat, "OpenSpool") == 0) return "openspool";
     }
-    return "ntag";
+    return nullptr;
 }
 
+// nfcIdTruncated: the stored nfc_id did not fit the caller's buffer. What is
+// left of it may read as blank or as this tag, so it counts as another tag's.
 inline bool spoolCandidateUsable(bool archived, const char* nfcIdRaw, uint8_t nativeTagCount,
-                                 const char* uid) {
+                                 const char* uid, bool nfcIdTruncated = false) {
     char key[SPOOLMAN_UID_BUF];
     if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return false;
     if (archived) return false;
     if (nativeTagCount > 0) return false;
+    if (nfcIdTruncated) return false;
     char nfc[SPOOLMAN_UID_BUF];
     if (!spoolmanNormalizeUid(nfcIdRaw, nfc, sizeof(nfc))) {
         // Only a blank field (nothing but quotes, spaces, separators) is

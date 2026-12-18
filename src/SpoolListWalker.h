@@ -88,15 +88,19 @@ inline bool walkSpoolListForUid(::json::json_reader& reader, SpoolUidMatcher& m)
                     m.tagsKey();  // any value type, including null or a string
                 }
             } else if (fieldInExtra && strcmp(fieldName, "nfc_id") == 0) {
+                // The matcher only records a match, so skipping a cut value
+                // keeps it from matching while it stays another tag's claim
                 char buf[130];
-                readStringValue(reader, buf, sizeof(buf));
-                m.nfcId(buf);
+                bool cut = false;
+                readStringValue(reader, buf, sizeof(buf), &cut);
+                if (!cut) m.nfcId(buf);
             } else if (fieldUidInTags && strcmp(fieldName, "uid") == 0 &&
                        reader.value_type() == json::json_value_type::none) {
                 // htcw_json types numbers, booleans and null; a string is "none".
                 // A numeric uid is malformed — its digits must not pass as hex.
                 char buf[130];
-                if (readStringValue(reader, buf, sizeof(buf))) m.nativeTag(buf);
+                bool cut = false;
+                if (readStringValue(reader, buf, sizeof(buf), &cut) && !cut) m.nativeTag(buf);
             }
         }
     }
