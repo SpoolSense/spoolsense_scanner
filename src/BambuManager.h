@@ -7,6 +7,7 @@
 #include <atomic>
 
 #include "BambuFeedSwaps.h"
+#include "BambuLinkStore.h"
 #include "BambuPrintMonitor.h"
 #include "BambuReport.h"
 #include "BambuScreenTypes.h"
@@ -26,8 +27,9 @@ class BambuJobFetch;
 // its own (it takes tens of seconds); the grams-per-layer table it yields is
 // then walked as the printer reports each new layer. A print that ends or is
 // stopped before the table is ready is settled as soon as the table arrives,
-// also when the next print has started by then: one such ended print is kept
-// with the tray links it needs, and its table is fetched before the new one.
+// also when the next print has started by then: two such ended prints are kept
+// with the tray links they need, and their tables are fetched, oldest first,
+// before the new one's. A third is logged and its grams are not booked.
 //
 // A scanner that boots while a print is already running never saw the print
 // start, so it has no file link and does not track that print.
@@ -83,10 +85,10 @@ public:
 
     static BambuManager& getInstance();
 
-    // Allocates the working memory in PSRAM, loads the tray links, hooks into
-    // the printer link and starts the download task. Call before the link's
-    // task starts.
-    bool begin();
+    // Allocates the working memory in PSRAM, loads the tray links saved for
+    // this printer, hooks into the printer link and starts the download task.
+    // Call before the link's task starts.
+    bool begin(const char* printerSerial);
     // begin() failed this boot: prints are not followed.
     bool startFailed() const { return startFailed_; }
 
@@ -123,6 +125,8 @@ private:
     // an ended print can be settled while earlier bookings still wait.
     static constexpr size_t MAX_BOOKINGS = 2 * BambuUsageTracker::MAX_TRAYS;
     static constexpr uint32_t BOOKING_RETRY_MS = 60000;
+    // Prints that ended before their table arrived, kept to be settled later.
+    static constexpr size_t MAX_ENDED = 2;
     // Grams stored for a spool Spoolman did not take are offered again this
     // often, this many times; after that the next scan of the spool books them.
     static constexpr uint32_t SPOOLMAN_RETRY_MS = 60000;
@@ -130,7 +134,7 @@ private:
     static constexpr uint32_t OTA_POLL_MS = 5000;
     static constexpr uint32_t SAVE_FAIL_LOG_MS = 60000;
 
-    struct Work;  // parser, report, monitor, ended print, bookings: about 15 KB, kept in PSRAM
+    struct Work;  // parser, report, monitor, ended prints, bookings: about 18 KB, kept in PSRAM
     struct EndedJob;
 
     struct Booking {
@@ -159,7 +163,7 @@ private:
     void keepEndedJob();
     void fetchLoop();
     bool fetchNext();
-    void settleEndedJob(bool ok);
+    void settleEndedJob(EndedJob& ended, bool ok);
     void runBookings();
     void awaitSpoolman(const char* uid);
     void retryUnbooked();
@@ -218,6 +222,7 @@ private:
     bool screenDirty_ = false;
     TrayView views_[BambuScreenState::MAX_TRAYS] = {};  // scratch for fillScreen
 
+    char printerSerial_[BambuLinkStore::SERIAL_MAX + 1] = {};  // set in begin(), read-only after
     bool retryBookings_ = false;  // download task only: a booking waits for NVS
     size_t unbookedCount_ = 0;     // download task only: entries of Work::unbooked
     uint32_t unbookedTriedMs_ = 0;

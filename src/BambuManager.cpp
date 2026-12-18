@@ -9,6 +9,7 @@
 #include "ApplicationManager.h"
 #include "BambuJobFetch.h"
 #include "BambuLink.h"
+#include "BambuLinkStore.h"
 #include "BambuMatch.h"
 #include "BambuScreenLayout.h"
 #include "DeductionManager.h"
@@ -39,7 +40,7 @@ struct BambuManager::Work {
     BambuSpoolShares shares;      // link changes during the current print
     BambuFeedSwaps swaps;         // backup trays that took over a filament during the current print
     BambuTrayLinks linksBefore;   // the links just before a change
-    EndedJob ended;
+    EndedJob ended[MAX_ENDED];    // settled oldest first
     Booking bookings[MAX_BOOKINGS] = {};  // settled, for the download task to book
     size_t bookingCount = 0;
     Unbooked unbooked[MAX_BOOKINGS] = {};  // download task only: stored, Spoolman did not take them
@@ -99,8 +100,14 @@ BambuManager& BambuManager::getInstance() {
     return instance;
 }
 
-bool BambuManager::begin() {
+bool BambuManager::begin(const char* printerSerial) {
     if (work_) return true;
+    if (!printerSerial || printerSerial[0] == '\0' || strlen(printerSerial) > BambuLinkStore::SERIAL_MAX) {
+        LogBuffer::getInstance().logPrintf("BambuManager: no usable printer serial, print tracking is off\n");
+        startFailed_ = true;
+        return false;
+    }
+    copyText(printerSerial_, sizeof(printerSerial_), printerSerial);
     lock_ = xSemaphoreCreateRecursiveMutex();
     saveLock_ = xSemaphoreCreateMutex();
     void* workMem = psramAlloc(sizeof(Work));
@@ -148,10 +155,26 @@ void BambuManager::loadLinks() {
     Preferences prefs;
     if (!prefs.begin(NVS_NAMESPACE, true)) return;  // nothing was ever saved
     uint8_t blob[BambuSpoolNotes::MAX_BLOB_SIZE];
-    static_assert(sizeof(blob) >= BambuTrayLinks::MAX_BLOB_SIZE, "one buffer serves both tables");
+    static_assert(sizeof(blob) >= BambuLinkStore::MAX_BLOB_SIZE, "one buffer serves both tables");
     size_t size = prefs.getBytes(NVS_LINKS, blob, sizeof(blob));
-    if (size > 0 && !links_.load(blob, size)) {
-        LogBuffer::getInstance().logPrintf("BambuManager: stored tray links were not readable, starting empty\n");
+    if (size > 0) {
+        LogBuffer& log = LogBuffer::getInstance();
+        const BambuLinkStore::Loaded loaded = BambuLinkStore::load(blob, size, printerSerial_, &links_);
+        switch (loaded) {
+            case BambuLinkStore::Loaded::Links:
+                break;
+            case BambuLinkStore::Loaded::OtherPrinter:
+                log.logPrintf("BambuManager: stored tray links are for another printer, starting empty\n");
+                break;
+            case BambuLinkStore::Loaded::NoPrinter:
+                log.logPrintf("BambuManager: stored tray links name no printer, starting empty\n");
+                break;
+            case BambuLinkStore::Loaded::Unreadable:
+                log.logPrintf("BambuManager: stored tray links were not readable, starting empty\n");
+                break;
+        }
+        // Written again for this printer, with the notes pruned below.
+        if (loaded != BambuLinkStore::Loaded::Links) saveLinks_ = saveNotes_ = true;
     }
     size = prefs.getBytes(NVS_NOTES, blob, sizeof(blob));
     if (size > 0) notes_.load(blob, size);
@@ -163,7 +186,7 @@ void BambuManager::loadLinks() {
 // Writes what changed since the last call. Never called with lock_ held: an
 // NVS write takes milliseconds and the web server waits on lock_.
 void BambuManager::flushSaves() {
-    uint8_t linkBlob[BambuTrayLinks::MAX_BLOB_SIZE];
+    uint8_t linkBlob[BambuLinkStore::MAX_BLOB_SIZE];
     uint8_t noteBlob[BambuSpoolNotes::MAX_BLOB_SIZE];
     xSemaphoreTake(saveLock_, portMAX_DELAY);
     size_t linkSize = 0;
@@ -175,7 +198,7 @@ void BambuManager::flushSaves() {
         links = saveLinks_;
         notes = saveNotes_;
         saveLinks_ = saveNotes_ = false;
-        if (links) linkSize = links_.save(linkBlob, sizeof(linkBlob));
+        if (links) linkSize = BambuLinkStore::save(links_, printerSerial_, linkBlob, sizeof(linkBlob));
         if (notes) noteSize = notes_.save(noteBlob, sizeof(noteBlob));
     }
     if (links || notes) {
@@ -183,7 +206,7 @@ void BambuManager::flushSaves() {
         bool notesSaved = !notes;
         Preferences prefs;
         if (prefs.begin(NVS_NAMESPACE, false)) {
-            if (links) linksSaved = prefs.putBytes(NVS_LINKS, linkBlob, linkSize) == linkSize;
+            if (links) linksSaved = linkSize > 0 && prefs.putBytes(NVS_LINKS, linkBlob, linkSize) == linkSize;
             if (notes) notesSaved = prefs.putBytes(NVS_NOTES, noteBlob, noteSize) == noteSize;
             prefs.end();
         }
@@ -567,17 +590,21 @@ void BambuManager::startJob(const BambuJob& job) {
 
 // Caller holds lock_. The print being replaced ended while its table was
 // still on its way: it is kept, with the links as they are now, so it can be
-// settled when the table comes. Only one is kept.
+// settled when the table comes. MAX_ENDED are kept.
 void BambuManager::keepEndedJob() {
     if (phase_ != Phase::Fetching || !(finished_ || stopped_)) return;
     LogBuffer& log = LogBuffer::getInstance();
-    EndedJob& ended = work_->ended;
-    if (ended.waiting) {
-        log.logPrintf("BambuManager: print '%s' ended before its usage table arrived, and print '%s' still waits for "
-                      "its own: the grams of '%s' are lost\n",
-                      job_.subtaskName, ended.job.subtaskName, job_.subtaskName);
+    EndedJob* slot = nullptr;
+    for (EndedJob& kept : work_->ended) {
+        if (!kept.waiting) slot = &kept;
+    }
+    if (!slot) {
+        log.logPrintf("BambuManager: print '%s' ended before its usage table arrived, and %u earlier prints still "
+                      "wait for theirs: its grams are not booked\n",
+                      job_.subtaskName, static_cast<unsigned>(MAX_ENDED));
         return;
     }
+    EndedJob& ended = *slot;
     ended.waiting = true;
     ended.serial = jobSerial_;
     ended.finished = finished_;
@@ -623,14 +650,16 @@ bool BambuManager::fetchNext() {
     uint32_t serial;
     {
         Locked hold(lock_);
-        const EndedJob& ended = work_->ended;
-        const bool waiting = (ended.waiting && fetchSerial_ != ended.serial) ||
-                             (phase_ == Phase::Fetching && fetchSerial_ != jobSerial_);
+        const EndedJob* ended = nullptr;
+        for (const EndedJob& kept : work_->ended) {
+            if (kept.waiting && fetchSerial_ != kept.serial && (!ended || kept.serial < ended->serial)) ended = &kept;
+        }
+        const bool waiting = ended || (phase_ == Phase::Fetching && fetchSerial_ != jobSerial_);
         waitForOta_ = waiting && WebServerManager::getInstance().otaExclusive();
         if (waitForOta_) return false;
-        if (ended.waiting && fetchSerial_ != ended.serial) {
-            work_->fetchJob = ended.job;
-            serial = ended.serial;
+        if (ended) {
+            work_->fetchJob = ended->job;
+            serial = ended->serial;
         } else if (phase_ == Phase::Fetching && fetchSerial_ != jobSerial_) {
             work_->fetchJob = job_;
             serial = jobSerial_;
@@ -651,9 +680,11 @@ bool BambuManager::fetchNext() {
         LogBuffer::getInstance().logPrintf("BambuManager: usage table download paused for a firmware update\n");
         return false;
     }
-    if (work_->ended.waiting && work_->ended.serial == serial) {
-        settleEndedJob(ok);
-        return true;
+    for (EndedJob& ended : work_->ended) {
+        if (ended.waiting && ended.serial == serial) {
+            settleEndedJob(ended, ok);
+            return true;
+        }
     }
     if (serial != jobSerial_) return true;  // replaced, and could not be kept: logged then
     if (!ok) {
@@ -677,8 +708,7 @@ bool BambuManager::fetchNext() {
 
 // Caller holds lock_. The current print is still fetching its own table, so
 // the tracker is free until that comes; nothing shows it meanwhile.
-void BambuManager::settleEndedJob(bool ok) {
-    EndedJob& ended = work_->ended;
+void BambuManager::settleEndedJob(EndedJob& ended, bool ok) {
     ended.waiting = false;
     LogBuffer& log = LogBuffer::getInstance();
     if (!ok) {

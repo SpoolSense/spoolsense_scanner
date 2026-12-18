@@ -37,6 +37,13 @@
 //     believed until it moves (so a print whose first layer has the number
 //     the one before ended on reports that layer one layer late);
 //   - subtask_name in a status report is never used.
+// A job also ends when a status report names another task than its
+// project_file did (task_id, when both carry one that is not 0): the printer
+// is on another print, as after a reconnect that missed a cancel and a print
+// started without the scanner. The job is stopped at the last layer seen for
+// it, the report counts for no job, and the other print is untracked. A job
+// not yet seen busy ignores another task's report that is not busy either:
+// that is the print before it, repeated after project_file.
 // A print that was already under way when the monitor started has no job: it
 // raises no job or layer events and runningWithoutJob() says so.
 //
@@ -94,6 +101,7 @@ struct BambuTrayState {
 struct BambuJob {
     BambuProject project;
     char subtaskName[BambuReport::SUBTASK_NAME_MAX];
+    char taskId[BambuReport::TASK_ID_MAX];  // empty when project_file had none
 };
 
 enum class BambuPrintEventType : uint8_t {
@@ -150,6 +158,7 @@ public:
         if (!report.usable()) return false;
         const bool projectFile = report.hasCommand && report.command == BambuCommand::ProjectFile;
         if (projectFile && report.hasResult && isSuccess(report.result)) startJob(report);
+        if (!projectFile) endIfOtherTask(report);
         printingNow_ = printingAfter(report);
         layerNow_ = layerAfter(report);
         updateTrays(report);
@@ -267,12 +276,26 @@ private:
         job_.project = report.project;
         memset(job_.subtaskName, 0, sizeof(job_.subtaskName));
         if (report.hasSubtaskName) memcpy(job_.subtaskName, report.subtaskName, sizeof(job_.subtaskName));
+        memset(job_.taskId, 0, sizeof(job_.taskId));
+        if (report.hasTaskId) memcpy(job_.taskId, report.taskId, sizeof(job_.taskId));
         hasJob_ = true;
         phase_ = Phase::Pending;
         jobLayer_ = 0;
         layerNow_ = 0;
         printingNow_ = false;
         emit(BambuPrintEventType::JobStarted);
+    }
+
+    // "0" is what a print without a cloud task may carry: it names nothing.
+    static bool namesTask(const char* id) { return id[0] != '\0' && strcmp(id, "0") != 0; }
+
+    void endIfOtherTask(const BambuReport& report) {
+        if (phase_ == Phase::None || !report.hasTaskId || !namesTask(report.taskId) || !namesTask(job_.taskId)) return;
+        if (strcmp(report.taskId, job_.taskId) == 0) return;
+        const bool busy = report.hasGcodeState && isBusy(report.gcodeState);
+        if (phase_ == Phase::Pending && !busy) return;
+        phase_ = Phase::None;
+        emit(BambuPrintEventType::JobStopped, jobLayer_);
     }
 
     // The bits cover every slot, also those this report does not list, so

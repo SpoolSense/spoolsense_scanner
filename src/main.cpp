@@ -440,7 +440,7 @@ void setup() {
       // The link works without the manager; the page reports either failure.
       bool bambuStarted =
           bambu.begin(config.getBambuHost(), config.getBambuSerial(), config.getBambuAccessCode());
-      if (bambuStarted && !BambuManager::getInstance().begin()) {
+      if (bambuStarted && !BambuManager::getInstance().begin(config.getBambuSerial())) {
         Serial.println("Setup: Bambu print tracking not running this boot");
       }
       if (bambuStarted) bambuStarted = bambu.startTask();

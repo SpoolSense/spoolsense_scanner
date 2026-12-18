@@ -50,6 +50,7 @@ public:
     Grams settle() {
         if (!tableAtStart_) beginTable();
         if (finished_) tracker_.onFinished();
+        if (stopped_) tracker_.onStopped(stopLayer_);
         Grams out;
         for (size_t i = 0; i < tracker_.trayCount(); i++) {
             const BambuSlot slot = tracker_.tray(i);
@@ -63,6 +64,8 @@ public:
     }
 
     const BambuFeedSwaps& swaps() const { return swaps_; }
+    // The layer the job was stopped at, -1 when it was not stopped.
+    int32_t stoppedAt() const { return stopped_ ? stopLayer_ : -1; }
 
 private:
     BambuReportParser parser_;
@@ -76,6 +79,8 @@ private:
     BambuProject project_ = {};
     std::vector<BambuUsageRow> rows_;
     bool finished_ = false;
+    bool stopped_ = false;
+    int32_t stopLayer_ = 0;
     bool following_ = false;
 
     void beginTable() {
@@ -94,7 +99,8 @@ private:
 
     void linksChanged(const BambuTrayLinks& before) {
         if (!following_) return;
-        const int32_t layer = finished_ || reportEndsPrint() ? BambuSpoolShares::AFTER_END : monitor_.layerNow();
+        const int32_t layer =
+            finished_ || stopped_ || reportEndsPrint() ? BambuSpoolShares::AFTER_END : monitor_.layerNow();
         shares_.noteChanges(before, links_, layer);
     }
 
@@ -113,7 +119,13 @@ private:
                 if (tableAtStart_) tracker_.onLayer(e.layer);
                 break;
             case BambuPrintEventType::JobFinished:
-                finished_ = true;
+                if (!stopped_) finished_ = true;
+                break;
+            case BambuPrintEventType::JobStopped:
+                if (!finished_ && !stopped_) {
+                    stopped_ = true;
+                    stopLayer_ = e.layer;
+                }
                 break;
             case BambuPrintEventType::SpoolRemoved: {
                 const BambuTrayLinks before = links_;
@@ -128,7 +140,7 @@ private:
                 break;
             }
             case BambuPrintEventType::ActiveSourceChanged:
-                if (following_ && !finished_ && monitor_.printingNow()) {
+                if (following_ && !finished_ && !stopped_ && monitor_.printingNow()) {
                     swaps_.onFeed(project_.filamentSlots, project_.filamentCount, e.from, e.slot, monitor_.layerNow());
                 }
                 break;
@@ -153,9 +165,14 @@ static std::string trays(const char* bits) {
                            "{\"id\":\"1\",\"tray_type\":\"PLA\"},{\"id\":\"2\",\"tray_type\":\"PLA\"}]}],"
                            "\"tray_exist_bits\":\"") + bits + "\"}");
 }
-static std::string project(const char* mapping) {
+static std::string project(const char* mapping, const char* taskId = nullptr) {
     return msg(std::string("\"command\":\"project_file\",\"result\":\"SUCCESS\",\"url\":\"ftp://a/b.3mf\","
-                           "\"param\":\"Metadata/plate_1.gcode\",\"subtask_name\":\"Cube\",\"ams_mapping\":") + mapping);
+                           "\"param\":\"Metadata/plate_1.gcode\",\"subtask_name\":\"Cube\",") +
+               (taskId ? std::string("\"task_id\":\"") + taskId + "\"," : std::string()) + "\"ams_mapping\":" + mapping);
+}
+static std::string task(const char* id, const char* s, int n) {
+    return msg(std::string("\"task_id\":\"") + id + "\",\"gcode_state\":\"" + s + "\",\"layer_num\":" +
+               std::to_string(n));
 }
 
 static std::string show(const Grams& g) {
@@ -508,6 +525,71 @@ static void testFrozenThenReturn(bool tableAtStart, const char* what) {
           "the swap before the freeze stands, everything after the cut goes to nobody");
 }
 
+// Review: the scanner loses the printer during print A (task 111) at layer 2;
+// A is cancelled and print B (task 222) runs and finishes meanwhile. The first
+// report after the reconnect is B's FINISH: A is stopped at its last layer
+// seen, nothing of B is booked.
+static void testOtherTaskAfterReconnect(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.link(T1, "0A");
+    f.send(task("110", "FINISH", 40));
+    f.send(project("[0]", "111"));
+    f.send(task("110", "FINISH", 40));  // the print before, repeated after project_file
+    f.send(task("111", "PREPARE", 40));
+    f.send(task("111", "RUNNING", 1));
+    f.send(task("111", "RUNNING", 2));
+    f.send(task("222", "FINISH", 7));
+    f.send(task("222", "FINISH", 7));
+    f.send(task("333", "RUNNING", 3));
+    f.send(task("333", "FINISH", 9));
+    CHECK(f.stoppedAt() == 2, what);
+    CHECK(is(f.settle(), {{"0A", 2.0}}), "A books its layers 1 and 2, B and later prints nothing");
+}
+
+static void testSameTaskOrNone() {
+    Follow same;
+    same.setRows(oneFilament());
+    same.send(trays("7"));
+    same.link(T1, "0A");
+    same.send(project("[0]", "111"));
+    same.send(task("111", "RUNNING", 1));
+    same.send(task("111", "RUNNING", 3));
+    same.send(task("111", "FINISH", 5));
+    CHECK(is(same.settle(), {{"0A", 5.0}}), "reports of the job's own task finish it as before");
+
+    Follow none;
+    none.setRows(oneFilament());
+    none.send(trays("7"));
+    none.link(T1, "0A");
+    none.send(project("[0]"));
+    none.send(task("222", "RUNNING", 1));
+    none.send(task("222", "RUNNING", 3));
+    none.send(task("222", "FINISH", 5));
+    CHECK(is(none.settle(), {{"0A", 5.0}}), "a job whose project_file named no task keeps the old behaviour");
+
+    Follow zero;
+    zero.setRows(oneFilament());
+    zero.send(trays("7"));
+    zero.link(T1, "0A");
+    zero.send(project("[0]", "111"));
+    zero.send(task("111", "RUNNING", 2));
+    zero.send(task("0", "RUNNING", 4));
+    zero.send(task("111", "FINISH", 5));
+    CHECK(is(zero.settle(), {{"0A", 5.0}}), "a report with task 0 names no task");
+
+    Follow neverBusy;
+    neverBusy.setRows(oneFilament());
+    neverBusy.send(trays("7"));
+    neverBusy.link(T1, "0A");
+    neverBusy.send(project("[0]", "111"));
+    neverBusy.send(task("222", "RUNNING", 30));
+    neverBusy.send(task("222", "FINISH", 40));
+    CHECK(neverBusy.stoppedAt() == 0 && is(neverBusy.settle(), {}),
+          "a job not seen busy is stopped by another task running, with nothing booked");
+}
+
 static void testNoSwapOutsidePrinting() {
     Follow f;
     f.setRows(oneFilament());
@@ -600,6 +682,9 @@ int main() {
     testFrozenThenBackup(false, "also when the table comes after the print");
     testFrozenThenReturn(true, "no return is followed after the freeze");
     testFrozenThenReturn(false, "also when the table comes after the print");
+    testOtherTaskAfterReconnect(true, "a report of another task stops the job at its last layer seen");
+    testOtherTaskAfterReconnect(false, "also when the table comes after the print");
+    testSameTaskOrNone();
     testNoSwapOutsidePrinting();
     testSwapRules();
     testTrackerWithSwaps();
