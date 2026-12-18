@@ -103,6 +103,7 @@ Studio Code status bar.
 | ESP32-WROOM / ESP32 DevKit | `esp32dev` |
 | ESP32-S3-Zero / S3-Zero-M | `esp32s3zero` |
 | ESP32-S3-DevKitC-1-N16R8 | `esp32s3devkitc` |
+| ESP32-S3-DevKitC-1-N16R8, Bambu direct mode | `esp32s3devkitc_bambu` |
 | ESP32-C3 SuperMini | `esp32c3` |
 | ESP32-C6-DevKitC-1 | `esp32c6` |
 | Seeed Studio XIAO ESP32-C6 | `seeed_xiao_esp32c6` |
@@ -239,7 +240,7 @@ container sizing, and OpenTag3D parsing.
 
 At minimum, compile the environment affected by a change. Before submitting a
 pull request, compile all supported environments with `pio run`; CI performs
-the same seven-environment matrix.
+the same eight-environment matrix.
 
 Compilation proves that each target builds, but it does not validate NFC timing,
 SPI wiring, RF reliability, display behavior, or flash operations.

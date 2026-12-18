@@ -2,6 +2,10 @@
 
 // Landing page served at GET /
 // Shows SpoolSense logo and links to all tools.
+//
+// The #ifdef SPOOLSENSE_BAMBU card is left out of LANDING_HTML_GZ and present
+// in LANDING_HTML_BAMBU_GZ, which only the Bambu direct mode build serves
+// (see scripts/gen_gzip_assets.py). The other builds' page must not change.
 
 const char LANDING_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -106,7 +110,17 @@ const char LANDING_HTML[] PROGMEM = R"rawliteral(
         <div class="tool-icon">&#9881;</div>
         <div class="tool-name">Configuration</div>
         <div class="tool-desc">Change WiFi, MQTT, Spoolman, and hardware settings.</div>
-      </a>
+      </a>)rawliteral"
+#ifdef SPOOLSENSE_BAMBU
+R"rawliteral(
+
+      <a href="/bambu" class="tool-card">
+        <div class="tool-icon">&#128424;</div>
+        <div class="tool-name">Bambu Printer</div>
+        <div class="tool-desc">Connect this scanner to a Bambu Lab printer on your network.</div>
+      </a>)rawliteral"
+#endif
+R"rawliteral(
     </div>
 
     <div class="card" style="margin-top:24px;padding:16px 20px">

@@ -256,6 +256,11 @@ bool WebServerManager::begin(bool apMode, uint16_t port) {
     _server.on("/api/ota-status",      HTTP_GET,  [this]() { handleApiOtaStatus(); });
     _server.on("/api/config",          HTTP_GET,  [this]() { handleApiGetConfig(); });
     registerJsonPost("/api/config", [this]() { handleApiPostConfig(); });
+#ifdef SPOOLSENSE_BAMBU
+    _server.on("/bambu",               HTTP_GET,  [this]() { handleBambuConfigPage(); });
+    _server.on("/api/bambu/config",    HTTP_GET,  [this]() { handleApiGetBambuConfig(); });
+    registerJsonPost("/api/bambu/config", [this]() { handleApiPostBambuConfig(); });
+#endif
     _server.on("/api/status",          HTTP_GET,  [this]() { handleApiStatus(); });
     _server.on("/api/diagnostics",     HTTP_GET,  [this]() { handleApiDiagnostics(); });
     registerJsonPost("/api/diagnostics/session", [this]() { handleApiSelfTestStart(); });
@@ -319,6 +324,10 @@ bool WebServerManager::begin(bool apMode, uint16_t port) {
 }
 
 void WebServerManager::handleClient() {
+    if (_restartPending) {
+        delay(200);
+        ESP.restart();
+    }
     if (_initialized) {
         _server.handleClient();
     }
@@ -335,7 +344,12 @@ void WebServerManager::sendGzip(int code, const char* contentType,
 }
 
 void WebServerManager::handleLanding() {
+#ifdef SPOOLSENSE_BAMBU
+    // Same page plus the Bambu card; see the #ifdef in LandingHTML.h.
+    sendGzip(200, "text/html", LANDING_HTML_BAMBU_GZ, LANDING_HTML_BAMBU_GZ_LEN);
+#else
     sendGzip(200, "text/html", LANDING_HTML_GZ, LANDING_HTML_GZ_LEN);
+#endif
 }
 
 void WebServerManager::handleReader() {
@@ -1153,7 +1167,7 @@ void WebServerManager::handleApiPostConfig() {
     strncpy(update.nfc_reader, nfcVal, sizeof(update.nfc_reader) - 1);
 
     // Hostname: sanitize via shared helper (lowercase alphanum + hyphens, 1-32 chars)
-    strncpy(update.hostname, doc["hostname"] | "spoolsense", sizeof(update.hostname) - 1);
+    strncpy(update.hostname, doc["hostname"] | DEFAULT_HOSTNAME, sizeof(update.hostname) - 1);
     update.hostname[sizeof(update.hostname) - 1] = '\0';
     sanitizeHostname(update.hostname, sizeof(update.hostname));
     update.low_spool_threshold_g = doc["low_spool_threshold_g"] | (uint16_t)100;

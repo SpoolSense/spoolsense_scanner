@@ -1,0 +1,13 @@
+# Bambu direct mode build only (esp32s3devkitc_bambu, 16MB flash): 6MB OTA slots.
+# nvs and otadata sit where partitions.csv puts them, so a scanner reflashed
+# over USB from the plain S3 build keeps its saved settings. The space after
+# app1 is declared now because a partition table can never change via OTA:
+# coredump is where the framework stores a crash dump (without it every boot
+# logs "No core dump partition found!"); nothing mounts spiffs yet.
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,   0x5000
+otadata,  data, ota,      0xe000,   0x2000
+app0,     app,  ota_0,    0x10000,  0x600000
+app1,     app,  ota_1,    0x610000, 0x600000
+coredump, data, coredump, 0xC10000, 0x10000
+spiffs,   data, spiffs,   0xC20000, 0x3E0000

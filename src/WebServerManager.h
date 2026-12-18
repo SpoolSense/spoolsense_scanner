@@ -99,6 +99,12 @@ private:
     void handleOpenSpoolLogo();
     void handleUpdatePage();
     void handleConfigPage();
+#ifdef SPOOLSENSE_BAMBU
+    // Bambu direct mode settings (#387), defined in BambuConfigWeb.cpp
+    void handleBambuConfigPage();
+    void handleApiGetBambuConfig();
+    void handleApiPostBambuConfig();
+#endif
 
     // API handlers
     void handleApiStatus();
@@ -149,6 +155,9 @@ private:
     std::atomic<OtaState> _otaState{OtaState::IDLE};
     char _otaUrl[512] = {0};
     char _otaError[64] = {0};
+    // Set by a handler that must restart; done at the start of the next
+    // handleClient(), after the main loop has run processMessages() once more.
+    bool _restartPending = false;
     volatile uint8_t _otaProgress = 0;
 
     DisplayI* _display = nullptr;

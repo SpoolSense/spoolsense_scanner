@@ -9,6 +9,10 @@
 #include <Preferences.h>
 #endif
 
+#ifdef SPOOLSENSE_BAMBU
+#include "BambuConfigRules.h"
+#endif
+
 // ConfigurationManager — Singleton that loads compile-time and runtime (NVS) configuration.
 // Boot sequence: loadFromDeviceConfig() first, then loadFromNVS() overrides per-key where present.
 // NVS namespace and key names — must match spoolsense-installer nvs_keys.csv
@@ -42,6 +46,17 @@ static const char* NVS_KEY_U1_CHANNEL    = "u1_channel";
 static const char* NVS_KEY_U1_MODE       = "u1_mode";
 static const char* NVS_KEY_U1_AUTOPICK   = "u1_autopick";
 static const char* NVS_KEY_LED_PIN       = "led_pin";
+#ifdef SPOOLSENSE_BAMBU
+// Bambu direct mode printer link (#387). bambu_dash above is the unrelated
+// Home Assistant dashboard switch that every build has.
+static const char* NVS_KEY_BAMBU_ON      = "bambu_on";
+static const char* NVS_KEY_BAMBU_HOST    = "bambu_host";
+static const char* NVS_KEY_BAMBU_SERIAL  = "bambu_serial";
+static const char* NVS_KEY_BAMBU_CODE    = "bambu_code";
+// All four settings in one blob, so one write changes them together. The
+// four keys above are read only when the blob is missing (older saves).
+static const char* NVS_KEY_BAMBU_CFG     = "bambu_cfg";
+#endif
 // NfcPinId order: rst, nss, busy, sck, mosi, miso
 static const char* NVS_KEYS_NFC_PIN[6] = {
     "pin_nfc_rst", "pin_nfc_nss", "pin_nfc_busy",
@@ -69,7 +84,7 @@ void sanitizeHostname(char* buf, size_t cap) {
     while (n > 0 && out[0] == '-') { memmove(out, out + 1, n); n--; }
     while (n > 0 && out[n - 1] == '-') { out[--n] = '\0'; }
     if (n == 0) {
-        strncpy(out, "spoolsense", sizeof(out) - 1);  // fallback for empty hostname
+        strncpy(out, DEFAULT_HOSTNAME, sizeof(out) - 1);  // fallback for empty hostname
     }
     strncpy(buf, out, cap - 1);
     buf[cap - 1] = '\0';
@@ -375,7 +390,7 @@ void ConfigurationManager::loadFromDeviceConfig() {
     strncpy(_nfcReader, "pn5180", sizeof(_nfcReader) - 1);
 
     // Hostname default
-    strncpy(_hostname, "spoolsense", sizeof(_hostname) - 1);
+    strncpy(_hostname, DEFAULT_HOSTNAME, sizeof(_hostname) - 1);
     _hostname[sizeof(_hostname) - 1] = '\0';
 
     // Optional hardware feature defaults from compile-time flags
@@ -384,12 +399,82 @@ void ConfigurationManager::loadFromDeviceConfig() {
     _keypadEnabled = cfg.peripherals.keypad_enabled;
 }
 
+#if defined(SPOOLSENSE_BAMBU) && !defined(NATIVE_TEST)
+// A stored value that breaks the rules is dropped, which leaves the printer
+// link off. The log names the key only: one of these values is a secret.
+static void loadBambuString(Preferences& prefs, const char* key, char* out, size_t cap,
+                            bool (*valid)(const char*)) {
+    out[0] = '\0';
+    if (!prefs.isKey(key)) return;
+    prefs.getString(key, out, cap);
+    if (out[0] != '\0' && !valid(out)) {
+        Serial.printf("ConfigurationManager: stored %s is not valid, ignoring it\n", key);
+        out[0] = '\0';
+    }
+}
+#endif
+
+#if defined(SPOOLSENSE_BAMBU) && !defined(NATIVE_TEST)
+struct BambuStored {
+    uint8_t version;
+    BambuConfigUpdate cfg;
+};
+static constexpr uint8_t BAMBU_STORED_VERSION = 1;
+
+static void takeBambuField(char* field, size_t cap, bool (*valid)(const char*), const char* name) {
+    field[cap - 1] = '\0';
+    if (field[0] != '\0' && !valid(field)) {
+        Serial.printf("ConfigurationManager: stored Bambu %s is not valid, ignoring it\n", name);
+        field[0] = '\0';
+    }
+}
+
+// False when there is no usable blob, so the caller reads the older keys.
+static bool loadBambuBlob(Preferences& prefs, BambuConfigUpdate& out) {
+    if (!prefs.isKey(NVS_KEY_BAMBU_CFG)) return false;
+    BambuStored stored;
+    if (prefs.getBytesLength(NVS_KEY_BAMBU_CFG) != sizeof(stored) ||
+        prefs.getBytes(NVS_KEY_BAMBU_CFG, &stored, sizeof(stored)) != sizeof(stored) ||
+        stored.version != BAMBU_STORED_VERSION) {
+        Serial.println("ConfigurationManager: stored Bambu settings are not readable, ignoring them");
+        memset(&out, 0, sizeof(out));
+        return true;  // a broken blob leaves the link off rather than reviving older keys
+    }
+    out = stored.cfg;
+    takeBambuField(out.host, sizeof(out.host), BambuConfigRules::hostValid, "host");
+    takeBambuField(out.serial, sizeof(out.serial), BambuConfigRules::serialValid, "serial");
+    takeBambuField(out.access_code, sizeof(out.access_code), BambuConfigRules::accessCodeValid, "access code");
+    return true;
+}
+#endif
+
 #ifndef NATIVE_TEST
 bool ConfigurationManager::loadFromNVS() {
     Preferences prefs;
     if (!prefs.begin(NVS_NAMESPACE, true)) {  // read-only
         return false;
     }
+
+#ifdef SPOOLSENSE_BAMBU
+    // Ahead of the wifi_ssid gate below: the Bambu page saves on its own, and
+    // in setup mode that can happen before any WiFi settings exist.
+    BambuConfigUpdate bambu;
+    if (loadBambuBlob(prefs, bambu)) {
+        _bambuEnabled = bambu.enabled != 0;
+        snprintf(_bambuHost, sizeof(_bambuHost), "%s", bambu.host);
+        snprintf(_bambuSerial, sizeof(_bambuSerial), "%s", bambu.serial);
+        snprintf(_bambuAccessCode, sizeof(_bambuAccessCode), "%s", bambu.access_code);
+        memset(&bambu, 0, sizeof(bambu));
+    } else {
+        _bambuEnabled = prefs.isKey(NVS_KEY_BAMBU_ON) && prefs.getBool(NVS_KEY_BAMBU_ON, false);
+        loadBambuString(prefs, NVS_KEY_BAMBU_HOST, _bambuHost, sizeof(_bambuHost),
+                        BambuConfigRules::hostValid);
+        loadBambuString(prefs, NVS_KEY_BAMBU_SERIAL, _bambuSerial, sizeof(_bambuSerial),
+                        BambuConfigRules::serialValid);
+        loadBambuString(prefs, NVS_KEY_BAMBU_CODE, _bambuAccessCode, sizeof(_bambuAccessCode),
+                        BambuConfigRules::accessCodeValid);
+    }
+#endif
 
     // Check if NVS has any SpoolSense config at all
     if (!prefs.isKey(NVS_KEY_WIFI_SSID)) {
@@ -801,3 +886,99 @@ bool ConfigurationManager::saveToNVS(const ConfigUpdate&) {
     return true;  // No-op in native tests
 }
 #endif
+
+#ifdef SPOOLSENSE_BAMBU
+bool ConfigurationManager::isBambuEnabled() const {
+    return _bambuEnabled && _bambuHost[0] != '\0' && _bambuSerial[0] != '\0' &&
+           _bambuAccessCode[0] != '\0';
+}
+
+const char* ConfigurationManager::getBambuHost() const {
+    return _bambuHost;
+}
+
+const char* ConfigurationManager::getBambuSerial() const {
+    return _bambuSerial;
+}
+
+const char* ConfigurationManager::getBambuAccessCode() const {
+    return _bambuAccessCode;
+}
+
+bool ConfigurationManager::hasBambuAccessCode() const {
+    return _bambuAccessCode[0] != '\0';
+}
+
+void ConfigurationManager::getBambuConfig(BambuConfigUpdate& out) const {
+    memset(&out, 0, sizeof(out));
+    out.enabled = _bambuEnabled ? 1 : 0;
+    strncpy(out.host, _bambuHost, sizeof(out.host) - 1);
+    strncpy(out.serial, _bambuSerial, sizeof(out.serial) - 1);
+}
+
+#ifndef NATIVE_TEST
+bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate& update) {
+    // The rules stop at each field's limit, so a field that arrived full and
+    // unterminated is refused here instead of being read past its end.
+    const char* error = BambuConfigRules::updateError(
+        update.enabled != 0, update.host, update.serial, update.access_code,
+        hasBambuAccessCode());
+    if (error) {
+        Serial.printf("ConfigurationManager: Bambu settings refused: %s\n", error);
+        return false;
+    }
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {  // read-write
+        Serial.println("ConfigurationManager: Failed to open NVS for writing");
+        return false;
+    }
+
+    // One blob, one write: either all four values change or none do.
+    BambuStored stored;
+    memset(&stored, 0, sizeof(stored));
+    stored.version = BAMBU_STORED_VERSION;
+    stored.cfg.enabled = update.enabled != 0 ? 1 : 0;
+    snprintf(stored.cfg.host, sizeof(stored.cfg.host), "%s", update.host);
+    snprintf(stored.cfg.serial, sizeof(stored.cfg.serial), "%s", update.serial);
+    // An empty access code keeps the stored one: the page leaves it blank.
+    // Read it from NVS, not from RAM: an earlier save that did not restart
+    // may have stored a newer code than the one loaded at boot.
+    if (update.access_code[0] != '\0') {
+        snprintf(stored.cfg.access_code, sizeof(stored.cfg.access_code), "%s", update.access_code);
+    } else {
+        BambuConfigUpdate saved;
+        if (loadBambuBlob(prefs, saved)) {
+            snprintf(stored.cfg.access_code, sizeof(stored.cfg.access_code), "%s", saved.access_code);
+        } else {
+            loadBambuString(prefs, NVS_KEY_BAMBU_CODE, stored.cfg.access_code,
+                            sizeof(stored.cfg.access_code), BambuConfigRules::accessCodeValid);
+        }
+        memset(&saved, 0, sizeof(saved));
+        if (stored.cfg.access_code[0] == '\0' && update.enabled != 0) {
+            prefs.end();
+            memset(&stored, 0, sizeof(stored));
+            Serial.println("ConfigurationManager: Bambu settings refused: no stored access code");
+            return false;
+        }
+    }
+    const bool ok = prefs.putBytes(NVS_KEY_BAMBU_CFG, &stored, sizeof(stored)) == sizeof(stored);
+    memset(&stored, 0, sizeof(stored));
+    if (ok) {
+        // The blob wins on load, so a key that fails to go only wastes space.
+        for (const char* key : {NVS_KEY_BAMBU_ON, NVS_KEY_BAMBU_HOST, NVS_KEY_BAMBU_SERIAL, NVS_KEY_BAMBU_CODE}) {
+            if (prefs.isKey(key)) prefs.remove(key);
+        }
+    }
+    prefs.end();
+
+    Serial.println(ok ? "ConfigurationManager: Bambu settings saved to NVS"
+                      : "ConfigurationManager: Failed to write Bambu settings to NVS");
+    return ok;
+}
+#else
+bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate&) {
+    return true;  // No-op in native tests
+}
+#endif
+#endif  // SPOOLSENSE_BAMBU

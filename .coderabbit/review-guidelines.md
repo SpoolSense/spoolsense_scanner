@@ -106,7 +106,8 @@ The `lib/htcw_*` libraries are vendored dependencies of that streaming path.
 `scripts/check_flash_budget.py` compares `firmware.bin` with the environment's
 `app0` partition and fails above 97 percent by default. CI runs this for every
 firmware environment. `partitions.csv` provides two `0x1E0000`-byte OTA slots;
-`partitions_8mb.csv` provides two `0x300000`-byte slots for C5 and C6 DevKit builds.
+`partitions_8mb.csv` provides two `0x300000`-byte slots for C5 and C6 DevKit builds;
+`partitions_16mb_bambu.csv` provides two `0x600000`-byte slots for the Bambu direct mode build.
 Physical flash capacity alone is not the application-image budget.
 
 C3 uses the smaller slots and disables TFT, keypad, and the spool picker RAM
@@ -118,13 +119,14 @@ table through the normal firmware OTA path.
 ## Build environments
 
 The pioarduino platform is pinned in `platformio.ini` for Arduino-ESP32 3.x.
-There are seven environments; keep board guards and CI aligned with all seven.
+There are eight environments; keep board guards and CI aligned with all eight.
 
 | Environment | Board / build distinction |
 | --- | --- |
 | `esp32dev` | ESP32-WROOM / DevKit |
 | `esp32s3zero` | S3-Zero, 4 MB flash |
 | `esp32s3devkitc` | S3 DevKitC, 16 MB flash, PSRAM enabled |
+| `esp32s3devkitc_bambu` | Same board plus `SPOOLSENSE_BAMBU` (Bambu direct mode), own board id and partition table |
 | `esp32c3` | C3 SuperMini, no TFT, keypad, or spool cache |
 | `esp32c6` | C6 DevKitC, 8 MB flash, shared SPI, no keypad |
 | `seeed_xiao_esp32c6` | XIAO C6, 4 MB flash, no TFT or keypad |
@@ -179,7 +181,7 @@ Coverage includes parsers, printer behavior, deduction tracking, write guards,
 raw-write ownership, NDEF bounds, spool-cache JSON, diagnostics, and display layout.
 Do not change an assertion merely to make a regression pass.
 
-Build an affected target with `pio run -e <environment>` and all seven with
+Build an affected target with `pio run -e <environment>` and all eight with
 `pio run`. After building, run `python3 scripts/check_flash_budget.py <environment>`.
 Native tests and compilation do not establish NFC timing, wiring, actual task
 scheduling, display behavior, or successful OTA on hardware. Report exactly what

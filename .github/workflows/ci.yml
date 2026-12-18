@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        env: [esp32dev, esp32s3zero, esp32c3, esp32s3devkitc, esp32c6, esp32c5, seeed_xiao_esp32c6]
+        env: [esp32dev, esp32s3zero, esp32c3, esp32s3devkitc, esp32s3devkitc_bambu, esp32c6, esp32c5, seeed_xiao_esp32c6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,3 +42,11 @@ jobs:
         run: pio run -e ${{ matrix.env }}
       - name: Flash budget
         run: python scripts/check_flash_budget.py ${{ matrix.env }}
+      # Needs the ArduinoJson that the build above fetched, so it runs here
+      # and not in the native job, where it would be skipped.
+      - name: Bambu settings request tests
+        if: matrix.env == 'esp32s3devkitc_bambu'
+        run: |
+          set -o pipefail
+          make -C test/native test_bambu_config_request | tee request-tests.log
+          if grep -q "SKIPPED" request-tests.log; then exit 1; fi
