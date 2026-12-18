@@ -44,6 +44,7 @@ public:
         bool     stability_ran;
     };
     void getSnapshot(Snapshot& out);
+    bool isActive() const { return active_; }
 
     // Render the sanitized text support report. Returns bytes written (excl NUL).
     size_t buildReport(char* buf, size_t buflen);

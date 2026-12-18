@@ -9,6 +9,7 @@
   #include <freertos/semphr.h>
   #include <esp_task_wdt.h>
 #endif
+#include <atomic>
 #include "NFCTypes.h"
 #include "NFCConnectionI.h"
 #include "TigerTagParser.h"
@@ -94,8 +95,13 @@ public:
     // boundary (no SPI transaction in flight), so the wizard can take exclusive
     // ownership of the reader. Usage: requestScanPause(); waitForScanPaused();
     // ... drive getDiagConnection() ...; resumeScan();
-    void requestScanPause() { diagPauseRequested_ = true; }
-    void resumeScan()       { diagPauseRequested_ = false; }
+    // Counted: the scan stays paused until every caller that asked has
+    // resumed, so one holder cannot release another's pause.
+    void requestScanPause() { pauseHolders_.fetch_add(1); }
+    void resumeScan() {
+        uint8_t held = pauseHolders_.load();
+        while (held > 0 && !pauseHolders_.compare_exchange_weak(held, held - 1)) {}
+    }
     bool isScanPaused() const { return scanPaused_; }
     // Block until the scan task acknowledges the pause. Returns false on timeout.
     bool waitForScanPaused(uint32_t timeoutMs);
@@ -141,7 +147,7 @@ private:
     bool ownsConnection_ = false;
 
     // Cooperative diagnostic pause handshake (self-test wizard, #253)
-    volatile bool diagPauseRequested_ = false;
+    std::atomic<uint8_t> pauseHolders_{0};
     volatile bool scanPaused_ = false;
 
     // Scan task

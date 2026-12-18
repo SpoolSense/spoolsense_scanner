@@ -942,8 +942,26 @@ bool ConfigurationManager::saveBambuToNVS(const BambuConfigUpdate& update) {
     snprintf(stored.cfg.host, sizeof(stored.cfg.host), "%s", update.host);
     snprintf(stored.cfg.serial, sizeof(stored.cfg.serial), "%s", update.serial);
     // An empty access code keeps the stored one: the page leaves it blank.
-    snprintf(stored.cfg.access_code, sizeof(stored.cfg.access_code), "%s",
-             update.access_code[0] != '\0' ? update.access_code : _bambuAccessCode);
+    // Read it from NVS, not from RAM: an earlier save that did not restart
+    // may have stored a newer code than the one loaded at boot.
+    if (update.access_code[0] != '\0') {
+        snprintf(stored.cfg.access_code, sizeof(stored.cfg.access_code), "%s", update.access_code);
+    } else {
+        BambuConfigUpdate saved;
+        if (loadBambuBlob(prefs, saved)) {
+            snprintf(stored.cfg.access_code, sizeof(stored.cfg.access_code), "%s", saved.access_code);
+        } else {
+            loadBambuString(prefs, NVS_KEY_BAMBU_CODE, stored.cfg.access_code,
+                            sizeof(stored.cfg.access_code), BambuConfigRules::accessCodeValid);
+        }
+        memset(&saved, 0, sizeof(saved));
+        if (stored.cfg.access_code[0] == '\0' && update.enabled != 0) {
+            prefs.end();
+            memset(&stored, 0, sizeof(stored));
+            Serial.println("ConfigurationManager: Bambu settings refused: no stored access code");
+            return false;
+        }
+    }
     const bool ok = prefs.putBytes(NVS_KEY_BAMBU_CFG, &stored, sizeof(stored)) == sizeof(stored);
     memset(&stored, 0, sizeof(stored));
     if (ok) {

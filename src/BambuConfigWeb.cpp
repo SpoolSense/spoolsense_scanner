@@ -15,6 +15,7 @@
 #include "BambuConfigRequest.h"
 #include "BambuConfigRules.h"
 #include "ConfigurationManager.h"
+#include "DiagnosticsManager.h"
 #include "NFCManager.h"
 #include "TaskUtils.h"
 
@@ -192,6 +193,11 @@ void WebServerManager::handleApiPostBambuConfig() {
     // A save reboots the scanner, and the check below opens a socket: neither
     // belongs in the middle of a firmware download.
     if (otaStandDown503()) return;
+    // The self-test holds the reader; a save restarts the scanner under it.
+    if (DiagnosticsManager::getInstance().isActive()) {
+        sendError(409, "A self-test is running. Finish or cancel it, then save again.");
+        return;
+    }
 
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, jsonBody());

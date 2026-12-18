@@ -834,10 +834,10 @@ void NFCManager::scanLoop() {
         // session or SPI transaction is in flight — so the self-test wizard
         // can take exclusive ownership of the reader without a mid-transaction
         // suspend. We keep feeding the watchdog while idle.
-        if (diagPauseRequested_) {
+        if (pauseHolders_.load() > 0) {
             connection_->endTagSession();
             scanPaused_ = true;
-            while (diagPauseRequested_) {
+            while (pauseHolders_.load() > 0) {
 #ifndef NATIVE_TEST
                 esp_task_wdt_reset();
 #endif
