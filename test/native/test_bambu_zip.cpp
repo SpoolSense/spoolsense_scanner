@@ -104,10 +104,8 @@ static bool extract(const Bytes& file, const char* name, size_t tailLen, Bytes* 
     uint32_t dataOffset = 0;
     const uint8_t* local = file.data() + entry.localHeaderOffset;
     if (BambuZip::localDataOffset(local, BambuZip::LOCAL_HEADER_SIZE, &dataOffset) != Result::Ok) return false;
-    // In 64 bits: a 32-bit sum can wrap and point back into the file.
-    const uint64_t dataAt64 = static_cast<uint64_t>(entry.localHeaderOffset) + dataOffset;
-    if (dataAt64 + entry.compressedSize > where.offset) return false;
-    const size_t dataAt = static_cast<size_t>(dataAt64);
+    uint32_t dataAt = 0;
+    if (BambuZip::dataStart(entry, where, dataOffset, &dataAt) != Result::Ok) return false;
 
     out->clear();
     if (entry.method == BambuZip::METHOD_STORED) {
@@ -205,10 +203,9 @@ static void testEndRecord() {
         {12, 4, 0xFFFFFFFFu, Result::Unsupported, "zip64 mark in the directory size"},
         {16, 4, 0xFFFFFFFFu, Result::Unsupported, "zip64 mark in the directory offset"},
         {16, 4, v.directoryOffset + 1, Result::BadData, "a directory that runs into the end record is refused"},
-        {16, 4, v.directoryOffset - 1, Result::Ok, "a directory that ends before the end record is accepted"},
+        {16, 4, v.directoryOffset - 1, Result::BadData, "a directory that ends before the end record is refused"},
         {16, 4, 0xFFFFFF00u, Result::BadData, "offset plus size past 4 GB does not wrap into range"},
         {12, 4, v.entryCount * 46u - 1, Result::BadData, "a directory too small for its entry count is refused"},
-        {12, 4, v.entryCount * 46u, Result::Ok, "a directory just large enough for its entry count is accepted"},
     };
     for (const Patch& p : patches) {
         file = fileOf(v);
@@ -233,11 +230,19 @@ static void testEndRecord() {
     put16(file, at + 8, 0);
     put16(file, at + 10, 0);
     put32(file, at + 12, 0);
+    put32(file, at + 16, static_cast<uint32_t>(at));
     CHECK(BambuZip::findDirectory(file.data(), file.size(), size, &where) == Result::Ok &&
           where.entryCount == 0 && where.size == 0, "an archive with no entries is read");
+
     BambuZipEntry entry = {};
     CHECK(BambuZip::findEntry(file.data(), 0, where, GCODE_NAME, &entry) == Result::NotFound,
           "nothing is found in an empty directory");
+    // Smallest size for the count, moved so it still ends at the record.
+    file = fileOf(v);
+    put32(file, at + 12, v.entryCount * 46u);
+    put32(file, at + 16, static_cast<uint32_t>(at - v.entryCount * 46u));
+    CHECK(BambuZip::findDirectory(file.data(), file.size(), size, &where) == Result::Ok &&
+          where.size == v.entryCount * 46u, "a directory just large enough for its entry count is accepted");
 }
 
 static bool findsRealDirectory(const Bytes& file, const BambuZipVector& v) {
@@ -277,6 +282,18 @@ static void testEndRecordChoice() {
 
     put16(file, payloadAt + 20, static_cast<uint16_t>(file.size() - payloadAt - BambuZip::END_RECORD_SIZE));
     CHECK(findsRealDirectory(file, v), "of two records that end the file, the one nearer the end is taken");
+    // A whole record at the very end of the comment, with an empty comment of
+    // its own: it ends the file, but its directory does not end at it.
+    file = fileOf(v);
+    const size_t fakeAt = file.size() - BambuZip::END_RECORD_SIZE;
+    put32(file, fakeAt, BambuZip::END_SIGNATURE);
+    std::fill(file.begin() + fakeAt + 4, file.end(), 0);
+    CHECK(findsRealDirectory(file, v), "a record in the comment that ends the file but not its directory is passed over");
+    BambuZipDirectory where = {};
+    const size_t tail = file.size() - endRecordAt(v) - 1;
+    CHECK(BambuZip::findDirectory(file.data() + file.size() - tail, tail, static_cast<uint32_t>(file.size()), &where) ==
+              Result::NotFound,
+          "with only the comment's record in the tail, a longer tail is asked for");
 }
 
 static void testNames() {
@@ -515,6 +532,21 @@ static void testLocalHeader() {
     put16(header, 28, 0x0002);
     CHECK(BambuZip::localDataOffset(header.data(), 30, &dataOffset) == Result::Ok && dataOffset == 30 + 256 + 2,
           "both lengths are read as 16-bit little-endian fields");
+
+    BambuZipEntry entry = {};
+    entry.localHeaderOffset = 100;
+    entry.compressedSize = 50;
+    BambuZipDirectory where = {};
+    where.offset = 200;
+    uint32_t start = 0;
+    CHECK(BambuZip::dataStart(entry, where, 50, &start) == Result::Ok && start == 150,
+          "bytes that end where the directory starts are usable");
+    CHECK(BambuZip::dataStart(entry, where, 51, &start) == Result::BadData,
+          "bytes that run into the directory are refused");
+    entry.localHeaderOffset = 0xFFFFFF00u;
+    where.offset = 0xFFFFFFF0u;
+    CHECK(BambuZip::dataStart(entry, where, 256, &start) == Result::BadData,
+          "a start past 4 GB does not wrap back into the file");
 }
 
 struct FileSource {

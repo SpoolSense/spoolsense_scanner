@@ -12,7 +12,10 @@
 //                          directory is
 //   2. findEntry()         on the central directory: the entry's method, sizes,
 //                          CRC and where its local header is
-//   3. localDataOffset()   on the local header: where the entry's bytes start
+//   3. localDataOffset()   on the local header: where the entry's bytes start,
+//                          counted from that header
+//   4. dataStart()         where the entry's bytes start in the file, after
+//                          checking they end before the central directory
 //
 // Sizes and CRC are taken from the central directory only. Bambu's files set
 // flag bit 3 (data descriptor), so the local header holds zeros for them. The
@@ -61,6 +64,8 @@ constexpr uint32_t END_SIGNATURE = 0x06054b50;
 constexpr uint32_t CENTRAL_SIGNATURE = 0x02014b50;
 constexpr uint32_t LOCAL_SIGNATURE = 0x04034b50;
 constexpr uint32_t DIGITAL_SIGNATURE = 0x05054b50;
+constexpr uint32_t ZIP64_LOCATOR_SIGNATURE = 0x07064b50;
+constexpr size_t ZIP64_LOCATOR_SIZE = 20;
 // Signature and a 16-bit size, then that many bytes.
 constexpr size_t DIGITAL_SIGNATURE_HEADER_SIZE = 6;
 
@@ -99,24 +104,43 @@ inline Result readEndRecord(const uint8_t* record, uint32_t recordOffset, BambuZ
 }
 
 // tail holds the last tailLen bytes of a file of fileSize bytes. An end record
-// is a signature whose comment ends exactly at the end of the file. A comment
-// or an entry's bytes may hold the signature too, and "the comment fits" would
-// take such a place for the record; bytes after the comment are therefore not
-// tolerated. The search runs backwards: of two places that qualify, the one
-// nearer the end of the file is taken. NotFound means there is none in this
-// tail; a longer tail, up to MAX_TAIL_SIZE, may still hold one.
+// is a signature whose comment ends exactly at the end of the file and whose
+// central directory ends exactly where the record starts. A comment or an
+// entry's bytes may hold the signature too, so both are required; bytes after
+// the comment are not tolerated. The search runs backwards: of two places
+// that qualify, the one nearer the end of the file is taken.
+//
+// NotFound means no place in this tail qualifies; a longer tail, up to
+// MAX_TAIL_SIZE, may still hold the record. Once the tail covers the whole
+// file, a place that looked like a record but did not qualify makes the
+// result BadData, or Unsupported when it described a zip64 or split archive.
 inline Result findDirectory(const uint8_t* tail, size_t tailLen, uint32_t fileSize,
                             BambuZipDirectory* out) {
     if (tailLen > fileSize) return Result::BadData;
     if (tailLen < END_RECORD_SIZE) return Result::NotFound;
+    Result rejected = Result::NotFound;
     for (size_t at = tailLen - END_RECORD_SIZE + 1; at-- > 0;) {
         const uint8_t* record = tail + at;
         if (le32(record) != END_SIGNATURE) continue;
         const size_t after = tailLen - at - END_RECORD_SIZE;
         if (le16(record + 20) != after) continue;
-        return readEndRecord(record, fileSize - static_cast<uint32_t>(tailLen - at), out);
+        const uint32_t recordOffset = fileSize - static_cast<uint32_t>(tailLen - at);
+        BambuZipDirectory candidate;
+        const Result r = readEndRecord(record, recordOffset, &candidate);
+        if (r == Result::Ok && static_cast<uint64_t>(candidate.offset) + candidate.size == recordOffset) {
+            *out = candidate;
+            return Result::Ok;
+        }
+        // A zip64 locator right before the record backs up its zip64 marks.
+        if (r == Result::Unsupported && at >= ZIP64_LOCATOR_SIZE &&
+            le32(record - ZIP64_LOCATOR_SIZE) == ZIP64_LOCATOR_SIGNATURE) {
+            return Result::Unsupported;
+        }
+        if (r == Result::Unsupported) rejected = Result::Unsupported;
+        else if (rejected == Result::NotFound) rejected = Result::BadData;
     }
-    return Result::NotFound;
+    if (tailLen < fileSize && tailLen < MAX_TAIL_SIZE) return Result::NotFound;
+    return rejected;
 }
 
 // header points at a whole central header that matched the name.
@@ -191,6 +215,17 @@ inline Result localDataOffset(const uint8_t* header, size_t len, uint32_t* dataO
     if (len < LOCAL_HEADER_SIZE) return Result::BadData;
     if (le32(header) != LOCAL_SIGNATURE) return Result::BadData;
     *dataOffset = static_cast<uint32_t>(LOCAL_HEADER_SIZE + le16(header + 26) + le16(header + 28));
+    return Result::Ok;
+}
+
+// dataOffset from localDataOffset(). The local name and extra lengths can
+// differ from the central ones, so the end of the bytes is checked here, in
+// 64 bits, against the start of the central directory.
+inline Result dataStart(const BambuZipEntry& entry, const BambuZipDirectory& where, uint32_t dataOffset,
+                        uint32_t* start) {
+    const uint64_t begin = static_cast<uint64_t>(entry.localHeaderOffset) + dataOffset;
+    if (begin + entry.compressedSize > where.offset) return Result::BadData;
+    *start = static_cast<uint32_t>(begin);
     return Result::Ok;
 }
 
