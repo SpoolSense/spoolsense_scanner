@@ -13,6 +13,7 @@
 #include "BambuScreenLayout.h"
 #include "DeductionManager.h"
 #include "LogBuffer.h"
+#include "SpoolmanManager.h"
 #include "TaskUtils.h"
 #include "WebServerManager.h"
 
@@ -27,6 +28,7 @@ struct BambuManager::EndedJob {
     BambuJob job = {};
     BambuTrayLinks links;
     BambuSpoolShares shares;
+    BambuFeedSwaps swaps;
 };
 
 struct BambuManager::Work {
@@ -35,10 +37,12 @@ struct BambuManager::Work {
     BambuPrintMonitor monitor;
     BambuJob fetchJob;            // the download task's own copy of the job it is fetching
     BambuSpoolShares shares;      // link changes during the current print
+    BambuFeedSwaps swaps;         // backup trays that took over a filament during the current print
     BambuTrayLinks linksBefore;   // the links just before a change
     EndedJob ended;
     Booking bookings[MAX_BOOKINGS] = {};  // settled, for the download task to book
     size_t bookingCount = 0;
+    Unbooked unbooked[MAX_BOOKINGS] = {};  // download task only: stored, Spoolman did not take them
 
     Work(BambuPrintMonitor::EventFn onEvent, void* context) : monitor(onEvent, context) {}
 };
@@ -361,6 +365,7 @@ void BambuManager::handleEvent(const BambuPrintEvent& event) {
             if (event.slot.valid) {
                 log.logPrintf("BambuManager: printer now feeds from AMS %u slot %u\n", event.slot.ams,
                               event.slot.slot + 1);
+                feedChanged(event);
                 loadedOutsidePrint(event.slot);
             }
             break;
@@ -419,6 +424,40 @@ void BambuManager::loadedOutsidePrint(const BambuSlot& slot) {
     trayFilled(slot);
 }
 
+// Caller holds lock_. A followed print that goes on from a tray no filament
+// was planned on has switched to a backup tray: from this layer on, the
+// filament's grams belong to that tray (BambuFeedSwaps).
+void BambuManager::feedChanged(const BambuPrintEvent& event) {
+    if (!following() || !printingNow() || reportEndsPrint()) return;
+    const BambuProject& project = job_.project;
+    const int32_t layer = work_->monitor.layerNow();
+    const bool dropped = work_->swaps.dropped();
+    const size_t moved = work_->swaps.onFeed(project.filamentSlots, project.filamentCount, event.from, event.slot, layer);
+    LogBuffer& log = LogBuffer::getInstance();
+    if (moved > 0) {
+        log.logPrintf("BambuManager: AMS %u slot %u took over from AMS %u slot %u at layer %ld\n", event.slot.ams,
+                      event.slot.slot + 1, event.from.ams, event.from.slot + 1, static_cast<long>(layer));
+    }
+    if (!dropped && work_->swaps.dropped()) {
+        log.logPrintf("BambuManager: too many tray switches in this print, later grams stay with the tray before\n");
+    }
+}
+
+// Caller holds lock_. The followed print is running or paused; the report
+// being applied counts, as its source change comes before its state.
+bool BambuManager::printingNow() const {
+    const BambuPrintMonitor& monitor = work_->monitor;
+    const BambuReport& report = work_->report;
+    const bool fresh = report.hasGcodeState && report.gcodeState != BambuGcodeState::Unknown;
+    const BambuGcodeState state = fresh ? report.gcodeState : monitor.state();
+    return monitor.jobActive() && (state == BambuGcodeState::Running || state == BambuGcodeState::Pause);
+}
+
+// Caller holds lock_. A print is followed and its usage is not settled yet.
+bool BambuManager::following() const {
+    return phase_ == Phase::Fetching || (phase_ == Phase::Tracking && !tracker_.closed());
+}
+
 // Caller holds lock_. Asks the printer, not this manager's phase: a print
 // with no file link, also one right after a tracked print, has no phase here.
 // The report being applied counts too: a source change is raised before the
@@ -447,9 +486,11 @@ void BambuManager::linksChanging() {
 // Caller holds lock_.
 void BambuManager::linksChanged() {
     // While a print is followed, the grams a tray used so far belong to the
-    // spool that was linked until now.
-    if (phase_ == Phase::Fetching || (phase_ == Phase::Tracking && !tracker_.closed())) {
-        const int32_t layer = finished_ || stopped_ || reportEndsPrint() ? BambuSpoolShares::AFTER_END : layer_;
+    // spool that was linked until now. The layer is the one the report being
+    // applied carries: its tray events come before its LayerChanged.
+    if (following()) {
+        const int32_t layer =
+            finished_ || stopped_ || reportEndsPrint() ? BambuSpoolShares::AFTER_END : work_->monitor.layerNow();
         if (!work_->shares.noteChanges(work_->linksBefore, links_, layer)) {
             LogBuffer::getInstance().logPrintf(
                 "BambuManager: too many tray changes in this print to keep apart, later grams of the changed tray "
@@ -524,6 +565,7 @@ void BambuManager::startJob(const BambuJob& job) {
     stopLayer_ = layer_ = 0;
     error_[0] = '\0';
     work_->shares.clear();
+    work_->swaps.clear();
     LogBuffer::getInstance().logPrintf("BambuManager: print '%s' started, %u filaments, fetching %s\n",
                                        job.subtaskName, job.project.filamentCount, job.project.param);
     xTaskNotify(fetchTask_, NOTIFY_FETCH, eSetBits);
@@ -550,6 +592,7 @@ void BambuManager::keepEndedJob() {
     ended.job = job_;
     ended.links = links_;
     ended.shares = work_->shares;
+    ended.swaps = work_->swaps;
     log.logPrintf("BambuManager: print '%s' ended before its usage table arrived; it is settled when the table comes\n",
                   job_.subtaskName);
 }
@@ -563,7 +606,7 @@ void BambuManager::fetchLoop() {
         TickType_t wait = portMAX_DELAY;
         if (waitForOta_) {
             wait = pdMS_TO_TICKS(OTA_POLL_MS);
-        } else if (retryBookings_) {
+        } else if (retryBookings_ || unbookedCount_ > 0) {
             wait = pdMS_TO_TICKS(BOOKING_RETRY_MS);
         }
         xTaskNotifyWait(0, UINT32_MAX, nullptr, wait);
@@ -574,6 +617,7 @@ void BambuManager::fetchLoop() {
             publishChanges();
         }
         runBookings();
+        retryUnbooked();
         publishChanges();
     }
 }
@@ -629,7 +673,7 @@ bool BambuManager::fetchNext() {
         static_cast<unsigned long>(fetch_->elapsedMs()), fetch_->counter()->layerCount(),
         static_cast<unsigned>(fetch_->rowCount()), static_cast<unsigned long>(fetch_->bytesFetched()),
         static_cast<unsigned long>(fetch_->requests()));
-    tracker_.begin(fetch_->rows(), fetch_->rowCount(), project.filamentSlots, project.filamentCount);
+    tracker_.begin(fetch_->rows(), fetch_->rowCount(), project.filamentSlots, project.filamentCount, &work_->swaps);
     tableReady_ = true;
     phase_ = Phase::Tracking;
     tracker_.onLayer(layer_);
@@ -650,7 +694,7 @@ void BambuManager::settleEndedJob(bool ok) {
     }
     log.logPrintf("BambuManager: usage table of the ended print '%s' is in, settling it\n", ended.job.subtaskName);
     const BambuProject& project = ended.job.project;
-    tracker_.begin(fetch_->rows(), fetch_->rowCount(), project.filamentSlots, project.filamentCount);
+    tracker_.begin(fetch_->rows(), fetch_->rowCount(), project.filamentSlots, project.filamentCount, &ended.swaps);
     if (ended.finished) {
         tracker_.onFinished();
     } else {
@@ -787,10 +831,55 @@ void BambuManager::runBookings() {
         } else {
             log.logPrintf("BambuManager: %.2f g for spool %s (AMS %u slot %u) are stored and booked later\n",
                           static_cast<double>(booking.grams), booking.uid, booking.slot.ams, booking.slot.slot + 1);
+            awaitSpoolman(booking.uid);
         }
         Locked hold(lock_);
         screenDirty_ = true;
     }
+}
+
+// Runs on the download task.
+void BambuManager::awaitSpoolman(const char* uid) {
+    Unbooked* unbooked = work_->unbooked;
+    for (size_t i = 0; i < unbookedCount_; i++) {
+        if (strcmp(unbooked[i].uid, uid) == 0) {
+            unbooked[i].tries = 0;
+            return;
+        }
+    }
+    if (unbookedCount_ >= MAX_BOOKINGS) return;  // still stored: the next scan books them
+    if (unbookedCount_ == 0) unbookedTriedMs_ = millis();
+    Unbooked& entry = unbooked[unbookedCount_++];
+    copyText(entry.uid, sizeof(entry.uid), uid);
+    entry.tries = 0;
+}
+
+// Runs on the download task. Offers stored grams to Spoolman again, so they
+// do not wait for a scan once Spoolman is back. A spool whose grams are gone
+// (booked through a scan, or here) leaves the list.
+void BambuManager::retryUnbooked() {
+    if (unbookedCount_ == 0 || millis() - unbookedTriedMs_ < SPOOLMAN_RETRY_MS) return;
+    unbookedTriedMs_ = millis();
+    if (WebServerManager::getInstance().otaExclusive()) return;
+    if (!SpoolmanManager::getInstance().isConfigured()) {
+        unbookedCount_ = 0;  // they wait for a scan of the spool
+        return;
+    }
+    DeductionManager& deductions = DeductionManager::getInstance();
+    Unbooked* unbooked = work_->unbooked;
+    size_t kept = 0;
+    for (size_t i = 0; i < unbookedCount_; i++) {
+        Unbooked entry = unbooked[i];
+        if (deductions.getPending(entry.uid) > 0.0f) {
+            const float applied = deductions.applyViaSpoolmanIfPending(entry.uid);
+            if (applied > 0.0f) {
+                LogBuffer::getInstance().logPrintf("BambuManager: booked %.2f g on spool %s that waited for Spoolman\n",
+                                                   static_cast<double>(applied), entry.uid);
+            }
+        }
+        if (deductions.getPending(entry.uid) > 0.0f && ++entry.tries < SPOOLMAN_RETRY_TRIES) unbooked[kept++] = entry;
+    }
+    unbookedCount_ = kept;
 }
 
 size_t BambuManager::status(Snapshot& job, TrayView* out, size_t capacity, StagedView* staged) {

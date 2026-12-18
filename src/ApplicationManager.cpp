@@ -865,6 +865,7 @@ void ApplicationManager::handleGenericTagDetected(const AppMessage& msg) {
         SpoolmanSyncRequest req = {};
         strncpy(req.spool_id, msg.payload.genericTag.spool_id, sizeof(req.spool_id) - 1);
         req.lookup_only = true;  // Read-only: enrich display, don't write back
+        req.apply_pending = true;
         SpoolmanManager::getInstance().enqueueSync(req);
     }
 #endif

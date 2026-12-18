@@ -38,6 +38,9 @@ public:
         return false;
     }
     void leaveUnlockedRequest() { _unlockedRequests.fetch_sub(1); }
+    // How long an update waits for them: covers a request caught in its
+    // connect, handshake and header wait.
+    static constexpr uint32_t OTA_UNLOCKED_WAIT_MS = 40000;
 
     // Call once in setup() after WiFi is connected or AP mode started.
     // Registers routes, starts mDNS as "spoolsense" (STA only).
@@ -167,8 +170,6 @@ private:
     enum class OtaState : uint8_t { IDLE, DOWNLOADING, FLASHING, SUCCESS, FAILED };
     std::atomic<OtaState> _otaState{OtaState::IDLE};
     std::atomic<uint8_t> _unlockedRequests{0};
-    // Covers a request caught in its connect, handshake and header wait.
-    static constexpr uint32_t OTA_UNLOCKED_WAIT_MS = 40000;
     char _otaUrl[512] = {0};
     char _otaError[64] = {0};
     // Set by a handler that must restart; done at the start of the next

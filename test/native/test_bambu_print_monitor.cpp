@@ -767,6 +767,75 @@ static void testResetAndNoCallback() {
           "without a callback the monitor still keeps track");
 }
 
+// What a callback sees of the monitor's layer, and where a source came from.
+struct LayerProbe {
+    BambuPrintMonitor* monitor = nullptr;
+    std::vector<std::string> seen;
+};
+
+static void onProbe(void* context, const BambuPrintEvent& e) {
+    LayerProbe& probe = *static_cast<LayerProbe*>(context);
+    const int32_t now = probe.monitor->layerNow();
+    switch (e.type) {
+        case BambuPrintEventType::SpoolRemoved: probe.seen.push_back("Out@" + std::to_string(now)); break;
+        case BambuPrintEventType::SpoolInserted: probe.seen.push_back("In@" + std::to_string(now)); break;
+        case BambuPrintEventType::LayerChanged: probe.seen.push_back("Layer" + std::to_string(e.layer)); break;
+        case BambuPrintEventType::ActiveSourceChanged:
+            probe.seen.push_back("Source@" + std::to_string(now) + " from " +
+                                 (e.from.valid ? std::to_string(e.from.ams) + "," + std::to_string(e.from.slot) : "none") +
+                                 " to " + (e.slot.valid ? std::to_string(e.slot.ams) + "," + std::to_string(e.slot.slot) : "none"));
+            break;
+        case BambuPrintEventType::JobStopped: probe.seen.push_back("Stopped@" + std::to_string(now)); break;
+        default: break;
+    }
+}
+
+static Events probeSend(BambuPrintMonitor& m, LayerProbe& probe, const std::string& json) {
+    static BambuReport report;
+    static BambuReportParser parser;
+    parser.begin(&report);
+    parser.feed(json.data(), json.size());
+    parser.finish();
+    probe.seen.clear();
+    m.update(report);
+    return probe.seen;
+}
+
+static void testLayerNowInCallbacks() {
+    LayerProbe probe;
+    BambuPrintMonitor m(&onProbe, &probe);
+    probe.monitor = &m;
+    probeSend(m, probe, trayWithBits(0, "\"id\":\"0\",\"tray_type\":\"PLA\"", "1"));
+    probeSend(m, probe, source(0xFFFF));
+    probeSend(m, probe, project());
+    probeSend(m, probe, stateLayer("RUNNING", 1));
+    CHECK(is(probeSend(m, probe, layer(2)), {"Layer2"}) && m.layerNow() == 2 && m.jobLayer() == 2, "a print at layer 2");
+    CHECK(is(probeSend(m, probe, msg("\"gcode_state\":\"PAUSE\",\"layer_num\":3,\"ams\":{\"tray_exist_bits\":\"0\"}")),
+             {"Out@3", "Layer3"}),
+          "a spool taken out in the report that reaches layer 3 sees layer 3, before LayerChanged");
+    CHECK(is(probeSend(m, probe, trayWithBits(0, "\"id\":\"0\",\"tray_type\":\"PLA\"", "1")), {"In@3"}),
+          "a report without a layer keeps it");
+    CHECK(is(probeSend(m, probe, msg("\"layer_num\":4,\"device\":{\"extruder\":{\"info\":[{\"snow\":1}]}}")),
+             {"Source@4 from none to 0,1", "Layer4"}),
+          "a source change sees the layer of its report too");
+    CHECK(is(probeSend(m, probe, source(0xFFFF)), {"Source@4 from 0,1 to none"}) &&
+              is(probeSend(m, probe, source(2)), {"Source@4 from 0,1 to 0,2"}),
+          "the source it came from skips 'nothing loaded'");
+    CHECK(is(probeSend(m, probe, stateLayer("FAILED", 9)), {"Stopped@4"}) && m.layerNow() == 4,
+          "the layer in the report that ends the print is not counted");
+
+    LayerProbe pending;
+    BambuPrintMonitor p(&onProbe, &pending);
+    pending.monitor = &p;
+    probeSend(p, pending, stateLayer("RUNNING", 40));
+    probeSend(p, pending, project());
+    CHECK(is(probeSend(p, pending, msg("\"layer_num\":41,\"ams\":{\"tray_exist_bits\":\"0\"}")), NOTHING) &&
+              p.layerNow() == 0,
+          "a job not yet seen busy has no layer");
+    CHECK(is(probeSend(p, pending, stateLayer("RUNNING", 1)), {"Layer1"}) && p.layerNow() == 1,
+          "its first busy report counts its layer");
+}
+
 int main() {
     printf("=== Bambu print monitor tests ===\n");
     testRealPrint();
@@ -784,6 +853,7 @@ int main() {
     testRejectedFields();
     testJobPayload();
     testResetAndNoCallback();
+    testLayerNowInCallbacks();
     CHECK(eventFaults == 0, "every event carried the fields of its kind and no others");
     printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;

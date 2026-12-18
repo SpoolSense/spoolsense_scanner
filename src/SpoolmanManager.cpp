@@ -22,6 +22,7 @@
 #include "openprinttag_lib.h"
 #include "LogBuffer.h"
 #include "WebServerManager.h"
+#include "DeductionManager.h"
 
 using namespace io;
 using namespace json;
@@ -1502,6 +1503,16 @@ void SpoolmanManager::taskFunc(void* param) {
 
 void SpoolmanManager::processSyncRequest(const SpoolmanSyncRequest& req, AppMessage& msg) {
     if (req.lookup_only) {
+        if (req.apply_pending) {
+            // A UID-only tag has nowhere else to take grams that waited in
+            // NVS for Spoolman. Booked before the lookup, so the weight it
+            // reads already counts them. Runs with no lock held.
+            const float applied = DeductionManager::getInstance().applyViaSpoolmanIfPending(req.spool_id);
+            if (applied > 0.0f) {
+                LogBuffer::getInstance().logPrintf("Spoolman: booked %.1fg that waited for %s\n", applied,
+                                                   req.spool_id);
+            }
+        }
         Serial.printf("SpoolmanManager: lookup %s\n", req.spool_id);
         SpoolDetails details = {};
         bool found = lookupSpoolByUid(req.spool_id, details);

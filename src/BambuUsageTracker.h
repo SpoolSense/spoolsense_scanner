@@ -1,6 +1,7 @@
 #ifndef BAMBU_USAGE_TRACKER_H
 #define BAMBU_USAGE_TRACKER_H
 
+#include "BambuFeedSwaps.h"
 #include "BambuGcodeUsage.h"
 #include "BambuTray.h"
 
@@ -18,18 +19,22 @@
 // that runs out early.
 //
 // Grams of a filament with no known tray go to unmappedGrams() and are never
-// booked on a tray. Pure logic: no heap, no Arduino. The caller keeps the row
-// buffer alive while the tracker is in use.
+// booked on a tray. A filament whose tray was swapped for a backup tray
+// (BambuFeedSwaps) is booked on the tray that fed each row. Pure logic: no
+// heap, no Arduino. The caller keeps the row buffer and the swaps alive while
+// the tracker is in use; swaps noted later count for the rows not yet booked.
 
 class BambuUsageTracker {
 public:
     static constexpr size_t MAX_FILAMENTS = BambuGcodeUsage::MAX_FILAMENTS;
     static constexpr size_t MAX_TRAYS = 16;
 
-    // filamentSlots[i] is the tray that feeds gcode filament i.
+    // filamentSlots[i] is the tray planned for gcode filament i; swaps, when
+    // given, are the trays that took over since.
     void begin(const BambuUsageRow* rows, size_t rowCount,
-               const BambuSlot* filamentSlots, size_t filamentCount) {
+               const BambuSlot* filamentSlots, size_t filamentCount, const BambuFeedSwaps* swaps = nullptr) {
         rows_ = rows;
+        swaps_ = swaps;
         rowCount_ = rowCount;
         next_ = 0;
         trayCount_ = 0;
@@ -80,10 +85,7 @@ public:
         const uint32_t limit = static_cast<uint32_t>(layerNum - 1);
         double grams = 0.0;
         for (size_t i = 0; i < rowCount_ && rows_[i].layer < limit; i++) {
-            const BambuUsageRow& row = rows_[i];
-            if (row.filament < filamentCount_ && BambuTray::same(filamentSlots_[row.filament], slot)) {
-                grams += row.grams;
-            }
+            if (BambuTray::same(trayOf(rows_[i]), slot)) grams += rows_[i].grams;
         }
         return static_cast<float>(grams);
     }
@@ -95,6 +97,7 @@ private:
     };
 
     const BambuUsageRow* rows_ = nullptr;
+    const BambuFeedSwaps* swaps_ = nullptr;
     size_t rowCount_ = 0;
     size_t next_ = 0;
 
@@ -113,12 +116,18 @@ private:
         }
     }
 
+    BambuSlot trayOf(const BambuUsageRow& row) const {
+        if (row.filament >= filamentCount_) return BambuTray::none();
+        const BambuSlot& planned = filamentSlots_[row.filament];
+        return swaps_ ? swaps_->trayFor(row.filament, planned, row.layer) : planned;
+    }
+
     void book(const BambuUsageRow& row) {
-        if (row.filament >= filamentCount_ || !filamentSlots_[row.filament].valid) {
+        const BambuSlot slot = trayOf(row);
+        if (!slot.valid) {
             unmapped_ += row.grams;
             return;
         }
-        const BambuSlot& slot = filamentSlots_[row.filament];
         for (size_t i = 0; i < trayCount_; i++) {
             if (BambuTray::same(trays_[i].slot, slot)) {
                 trays_[i].grams += row.grams;

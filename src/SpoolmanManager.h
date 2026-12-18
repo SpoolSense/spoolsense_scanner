@@ -33,6 +33,9 @@ struct SpoolmanSyncRequest {
     uint8_t dry_time_hours;      // Drying time hours (0 = not set)
     char tag_format[16];         // "OpenPrintTag", "TigerTag"
     bool lookup_only;            // True = UID lookup only, do not sync/write
+    // Lookup of a UID-only tag: first book a deduction stored for this UID
+    // that Spoolman could not take before (does nothing when none is stored).
+    bool apply_pending;
 };
 
 struct SpoolDetails {

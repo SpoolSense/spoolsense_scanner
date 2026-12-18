@@ -1,0 +1,402 @@
+// Print follow tests — #389. The monitor, the tray links, the share history,
+// the feed swaps and the usage tracker wired the way BambuManager wires them,
+// fed with printer messages, settled into grams per spool.
+#include "BambuFeedSwaps.h"
+#include "BambuPrintMonitor.h"
+#include "BambuSpoolShares.h"
+#include "BambuTrayLinks.h"
+#include "BambuUsageTracker.h"
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { printf("  FAIL %s\n", msg); failures++; } \
+                              else { printf("  PASS %s\n", msg); } } while (0)
+
+static bool near(double a, double b) { return std::fabs(a - b) <= 1e-4; }
+
+static const BambuSlot T1 = BambuTray::fromMapping2(0, 0);
+static const BambuSlot T2 = BambuTray::fromMapping2(0, 1);
+static const BambuSlot T3 = BambuTray::fromMapping2(0, 2);
+
+using Grams = std::map<std::string, double>;
+
+// BambuManager's handling of the events, without the tasks, the lock and NVS.
+class Follow {
+public:
+    explicit Follow(bool tableAtStart = true) : monitor_(&onEvent, this), tableAtStart_(tableAtStart) {}
+
+    void link(const BambuSlot& slot, const char* uid) {
+        links_.onScan(uid, 1, 0);
+        links_.onTrayFilled(slot, 0);
+    }
+    void scan(const char* uid) { links_.onScan(uid, 1, 0); }
+
+    void send(const std::string& json) {
+        parser_.begin(&report_);
+        parser_.feed(json.data(), json.size());
+        parser_.finish();
+        monitor_.update(report_);
+    }
+
+    void setRows(const std::vector<BambuUsageRow>& rows) { rows_ = rows; }
+
+    // What each spool is booked, as prepareBookings splits it; "" is no spool.
+    Grams settle() {
+        if (!tableAtStart_) beginTable();
+        if (finished_) tracker_.onFinished();
+        Grams out;
+        for (size_t i = 0; i < tracker_.trayCount(); i++) {
+            const BambuSlot slot = tracker_.tray(i);
+            const float lost = shares_.split(tracker_, slot, tracker_.trayGrams(i), links_.spoolFor(slot),
+                                             [&](const BambuSpool& spool, float g) { out[spool.uid] += g; });
+            if (lost > 0.0f) out["?"] += lost;
+        }
+        if (tracker_.unmappedGrams() > 0.0f) out["unmapped"] += tracker_.unmappedGrams();
+        return out;
+    }
+
+    const BambuFeedSwaps& swaps() const { return swaps_; }
+
+private:
+    BambuReportParser parser_;
+    BambuReport report_;
+    BambuPrintMonitor monitor_;
+    bool tableAtStart_;
+    BambuTrayLinks links_;
+    BambuSpoolShares shares_;
+    BambuFeedSwaps swaps_;
+    BambuUsageTracker tracker_;
+    BambuProject project_ = {};
+    std::vector<BambuUsageRow> rows_;
+    bool finished_ = false;
+    bool following_ = false;
+
+    void beginTable() {
+        tracker_.begin(rows_.data(), rows_.size(), project_.filamentSlots, project_.filamentCount, &swaps_);
+        tracker_.onLayer(monitor_.jobLayer());
+    }
+
+    static bool busy(BambuGcodeState s) {
+        return s == BambuGcodeState::Prepare || s == BambuGcodeState::Running || s == BambuGcodeState::Pause;
+    }
+
+    bool reportEndsPrint() const {
+        return monitor_.jobActive() && report_.hasGcodeState && report_.gcodeState != BambuGcodeState::Unknown &&
+               !busy(report_.gcodeState);
+    }
+
+    bool printing() const {
+        const BambuGcodeState s = report_.hasGcodeState && report_.gcodeState != BambuGcodeState::Unknown
+                                      ? report_.gcodeState
+                                      : monitor_.state();
+        return monitor_.jobActive() && (s == BambuGcodeState::Running || s == BambuGcodeState::Pause);
+    }
+
+    void linksChanged(const BambuTrayLinks& before) {
+        if (!following_) return;
+        const int32_t layer = finished_ || reportEndsPrint() ? BambuSpoolShares::AFTER_END : monitor_.layerNow();
+        shares_.noteChanges(before, links_, layer);
+    }
+
+    static void onEvent(void* self, const BambuPrintEvent& e) { static_cast<Follow*>(self)->handle(e); }
+
+    void handle(const BambuPrintEvent& e) {
+        switch (e.type) {
+            case BambuPrintEventType::JobStarted:
+                project_ = e.job->project;
+                following_ = true;
+                shares_.clear();
+                swaps_.clear();
+                if (tableAtStart_) beginTable();
+                break;
+            case BambuPrintEventType::LayerChanged:
+                if (tableAtStart_) tracker_.onLayer(e.layer);
+                break;
+            case BambuPrintEventType::JobFinished:
+                finished_ = true;
+                break;
+            case BambuPrintEventType::SpoolRemoved: {
+                const BambuTrayLinks before = links_;
+                links_.onTrayEmptied(e.slot, 0);
+                linksChanged(before);
+                break;
+            }
+            case BambuPrintEventType::SpoolInserted: {
+                const BambuTrayLinks before = links_;
+                links_.onTrayFilled(e.slot, 0);
+                linksChanged(before);
+                break;
+            }
+            case BambuPrintEventType::ActiveSourceChanged:
+                if (following_ && !finished_ && printing() && !reportEndsPrint()) {
+                    swaps_.onFeed(project_.filamentSlots, project_.filamentCount, e.from, e.slot, monitor_.layerNow());
+                }
+                break;
+            default:
+                break;
+        }
+    }
+};
+
+static std::string msg(const std::string& fields) { return "{\"print\":{" + fields + "}}"; }
+static std::string state(const char* s) { return msg(std::string("\"gcode_state\":\"") + s + "\""); }
+static std::string layer(int n) { return msg("\"layer_num\":" + std::to_string(n)); }
+static std::string stateLayer(const char* s, int n) {
+    return msg(std::string("\"gcode_state\":\"") + s + "\",\"layer_num\":" + std::to_string(n));
+}
+static std::string snow(unsigned id) { return "\"device\":{\"extruder\":{\"info\":[{\"snow\":" + std::to_string(id) + "}]}}"; }
+static std::string source(unsigned id) { return msg(snow(id)); }
+static std::string sourceLayer(unsigned id, int n) { return msg(snow(id) + ",\"layer_num\":" + std::to_string(n)); }
+// Unit 0 with three PLA slots; bits says which hold a spool.
+static std::string trays(const char* bits) {
+    return msg(std::string("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\"},"
+                           "{\"id\":\"1\",\"tray_type\":\"PLA\"},{\"id\":\"2\",\"tray_type\":\"PLA\"}]}],"
+                           "\"tray_exist_bits\":\"") + bits + "\"}");
+}
+static std::string project(const char* mapping) {
+    return msg(std::string("\"command\":\"project_file\",\"result\":\"SUCCESS\",\"url\":\"ftp://a/b.3mf\","
+                           "\"param\":\"Metadata/plate_1.gcode\",\"subtask_name\":\"Cube\",\"ams_mapping\":") + mapping);
+}
+
+static std::string show(const Grams& g) {
+    std::string out;
+    for (const auto& kv : g) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), " %s=%.2f", kv.first.empty() ? "nobody" : kv.first.c_str(), kv.second);
+        out += buf;
+    }
+    return out;
+}
+
+static bool is(const Grams& got, const Grams& want) {
+    bool ok = got.size() == want.size();
+    for (const auto& kv : want) {
+        const auto it = got.find(kv.first);
+        if (it == got.end() || !near(it->second, kv.second)) ok = false;
+    }
+    if (!ok) printf("  got:%s\n", show(got).c_str());
+    return ok;
+}
+
+// Five layers, 1 g each, all filament 0.
+static std::vector<BambuUsageRow> oneFilament() {
+    return {{0, 0, 1.0f}, {1, 0, 1.0f}, {2, 0, 1.0f}, {3, 0, 1.0f}, {4, 0, 1.0f}};
+}
+
+static void startPrint(Follow& f, const char* mapping) {
+    f.send(project(mapping));
+    f.send(state("PREPARE"));
+    f.send(stateLayer("RUNNING", 1));
+}
+
+// Review finding B: a spool taken out in the report that also reaches layer 3.
+static void testSwapInPauseReport() {
+    Follow f;
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    startPrint(f, "[0]");
+    f.send(layer(2));
+    f.send(msg("\"gcode_state\":\"PAUSE\",\"layer_num\":3,\"ams\":{\"tray_exist_bits\":\"6\"}"));
+    f.scan("0B");
+    f.send(trays("7"));
+    f.send(stateLayer("RUNNING", 4));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    CHECK(is(f.settle(), {{"0A", 2.0}, {"0B", 3.0}}),
+          "spool A out at the pause that reaches layer 3, B in: A 2 g, B 3 g, nothing lost");
+}
+
+static void testSwapAfterLayerReport() {
+    Follow f;
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.link(T1, "0A");
+    startPrint(f, "[0]");
+    f.send(layer(2));
+    f.send(layer(3));
+    f.send(msg("\"gcode_state\":\"PAUSE\",\"ams\":{\"tray_exist_bits\":\"6\"}"));
+    f.scan("0B");
+    f.send(trays("7"));
+    f.send(stateLayer("RUNNING", 4));
+    f.send(state("FINISH"));
+    CHECK(is(f.settle(), {{"0A", 2.0}, {"0B", 3.0}}), "the same swap in a report of its own splits the same way");
+}
+
+static void testRemovedInEndingReport() {
+    Follow f;
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.link(T1, "0A");
+    startPrint(f, "[0]");
+    f.send(layer(5));
+    f.send(msg("\"gcode_state\":\"FINISH\",\"layer_num\":6,\"ams\":{\"tray_exist_bits\":\"6\"}"));
+    CHECK(is(f.settle(), {{"0A", 5.0}}), "a spool taken out in the report that ends the print keeps every gram");
+}
+
+// Review finding A: the AMS goes on from a backup tray.
+static void testBackupTray(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    startPrint(f, "[0]");
+    f.send(layer(2));
+    f.send(sourceLayer(0xFFFF, 3));
+    f.send(source(0x0001));
+    f.send(layer(4));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 1, what);
+    CHECK(is(f.settle(), {{"0A", 2.0}, {"0B", 3.0}}), "after the switch at layer 3 the backup tray's spool gets the rest");
+}
+
+static void testBackupAndBack() {
+    Follow f;
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    startPrint(f, "[0]");
+    f.send(layer(2));
+    f.send(sourceLayer(0x0001, 3));
+    f.send(sourceLayer(0x0000, 4));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    CHECK(is(f.settle(), {{"0A", 4.0}, {"0B", 1.0}}), "a switch back to the planned tray is a swap as well");
+}
+
+static void testBackupLinkChange() {
+    // A runs out and the printer goes on from B; the empty A spool is then
+    // taken out. A keeps what it fed, B gets the rest, nothing is lost.
+    Follow f;
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    startPrint(f, "[0]");
+    f.send(layer(2));
+    f.send(sourceLayer(0x0001, 3));
+    f.send(msg("\"layer_num\":4,\"ams\":{\"tray_exist_bits\":\"6\"}"));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    CHECK(is(f.settle(), {{"0A", 2.0}, {"0B", 3.0}}), "the empty planned spool taken out later changes nothing");
+}
+
+static void testMultiColour() {
+    Follow f;
+    // Filament 0 on T1, filament 1 on T2, both on every layer.
+    f.setRows({{0, 0, 1.0f}, {0, 1, 10.0f}, {1, 0, 1.0f}, {1, 1, 10.0f}, {2, 0, 1.0f}, {2, 1, 10.0f}});
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    f.link(T3, "0C");
+    startPrint(f, "[0,1]");
+    for (int n = 1; n <= 3; n++) {
+        f.send(sourceLayer(0x0001, n));
+        f.send(source(0xFFFF));
+        f.send(source(0x0000));
+    }
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 0, "moving between the planned trays of a multi-colour print is no swap");
+    CHECK(is(f.settle(), {{"0A", 3.0}, {"0B", 30.0}}), "each planned tray keeps its filament's grams");
+}
+
+static void testMultiColourBackup() {
+    Follow f;
+    f.setRows({{0, 0, 1.0f}, {0, 1, 10.0f}, {1, 0, 1.0f}, {1, 1, 10.0f}, {2, 0, 1.0f}, {2, 1, 10.0f}});
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    f.link(T3, "0C");
+    startPrint(f, "[0,1]");
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0000, 2));
+    f.send(source(0x0002));  // T1 ran out: T3 takes over filament 0
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0002, 3));
+    f.send(source(0x0001));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 1, "only the switch to the tray no filament had is a swap");
+    CHECK(is(f.settle(), {{"0A", 1.0}, {"0B", 30.0}, {"0C", 2.0}}),
+          "the backup tray takes filament 0 from layer 2 on, filament 1 stays where it was");
+}
+
+static void testNoSwapOutsidePrinting() {
+    Follow f;
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0002));
+    f.link(T1, "0A");
+    f.send(project("[0]"));
+    f.send(state("PREPARE"));
+    f.send(source(0x0001));  // still preparing
+    f.send(source(0x0000));
+    f.send(stateLayer("RUNNING", 1));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    f.send(source(0x0002));  // after the end
+    CHECK(f.swaps().count() == 0, "source changes before the print runs or after it ended move nothing");
+    CHECK(is(f.settle(), {{"0A", 5.0}}), "the planned tray keeps the whole print");
+}
+
+static void testSwapRules() {
+    const BambuSlot planned[] = {T1, T1, T2, BambuTray::none()};
+    BambuFeedSwaps swaps;
+    CHECK(swaps.onFeed(planned, 4, T1, T2, 3) == 0, "a tray another filament is planned on takes nothing");
+    CHECK(swaps.onFeed(planned, 4, BambuTray::none(), T3, 3) == 0, "with no tray fed before nothing moves");
+    CHECK(swaps.onFeed(planned, 4, T1, T3, 3) == 2, "every filament of the tray fed from moves");
+    CHECK(BambuTray::same(swaps.trayFor(0, T1, 1), T1) && BambuTray::same(swaps.trayFor(0, T1, 2), T3) &&
+              BambuTray::same(swaps.trayFor(1, T1, 9), T3) && BambuTray::same(swaps.trayFor(2, T2, 9), T2),
+          "from table layer 2 on when layer 3 prints");
+    CHECK(swaps.onFeed(planned, 4, T3, T1, 0) == 2 && BambuTray::same(swaps.trayFor(0, T1, 5), T1) &&
+              BambuTray::same(swaps.trayFor(0, T1, 0), T1),
+          "a later swap wins, and before the first layer it covers the whole table");
+
+    BambuFeedSwaps full;
+    for (size_t i = 0; i < BambuFeedSwaps::MAX_SWAPS; i++) full.onFeed(planned, 1, i % 2 ? T3 : T1, i % 2 ? T1 : T3, 2);
+    CHECK(full.count() == BambuFeedSwaps::MAX_SWAPS && !full.dropped(), "the list fills up");
+    CHECK(full.onFeed(planned, 1, T1, T3, 4) == 0 && full.dropped(), "a swap with no room is dropped and said so");
+}
+
+static void testTrackerWithSwaps() {
+    const BambuSlot planned[] = {T1};
+    const std::vector<BambuUsageRow> rows = oneFilament();
+    BambuFeedSwaps swaps;
+    BambuUsageTracker t;
+    t.begin(rows.data(), rows.size(), planned, 1, &swaps);
+    t.onLayer(3);
+    swaps.onFeed(planned, 1, T1, T2, 3);
+    t.onFinished();
+    CHECK(near(t.gramsFor(T1), 2.0) && near(t.gramsFor(T2), 3.0), "rows not yet booked go to the tray that took over");
+    CHECK(near(t.gramsBefore(T2, 4), 1.0) && near(t.gramsBefore(T1, 9), 2.0), "the share cuts read the same trays");
+}
+
+int main() {
+    printf("=== Bambu print follow tests ===\n");
+    testSwapInPauseReport();
+    testSwapAfterLayerReport();
+    testRemovedInEndingReport();
+    testBackupTray(true, "a switch to a tray no filament is planned on is a swap");
+    testBackupTray(false, "also when the table comes after the print");
+    testBackupAndBack();
+    testBackupLinkChange();
+    testMultiColour();
+    testMultiColourBackup();
+    testNoSwapOutsidePrinting();
+    testSwapRules();
+    testTrackerWithSwaps();
+    printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
+    return failures ? 1 : 0;
+}

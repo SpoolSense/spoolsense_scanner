@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include <atomic>
 
+#include "BambuFeedSwaps.h"
 #include "BambuPrintMonitor.h"
 #include "BambuReport.h"
 #include "BambuScreenTypes.h"
@@ -37,8 +38,11 @@ class BambuJobFetch;
 // spool going in). The link holds until the printer reports that tray empty.
 // When a print is settled, each tray's grams go to DeductionManager for the
 // spool that supplied them (BambuSpoolShares: a tray's link may change during
-// a print); grams of a tray with no linked spool are only logged. A booking
-// NVS did not take stays queued and is tried again.
+// a print; BambuFeedSwaps: the AMS may go on from a backup tray); grams of a
+// tray with no linked spool are only logged. A booking NVS did not take stays
+// queued and is tried again; one Spoolman did not take waits in NVS and is
+// offered to Spoolman again every minute for an hour, and on the next scan of
+// the spool.
 
 class BambuManager {
 public:
@@ -119,16 +123,25 @@ private:
     // an ended print can be settled while earlier bookings still wait.
     static constexpr size_t MAX_BOOKINGS = 2 * BambuUsageTracker::MAX_TRAYS;
     static constexpr uint32_t BOOKING_RETRY_MS = 60000;
+    // Grams stored for a spool Spoolman did not take are offered again this
+    // often, this many times; after that the next scan of the spool books them.
+    static constexpr uint32_t SPOOLMAN_RETRY_MS = 60000;
+    static constexpr uint8_t SPOOLMAN_RETRY_TRIES = 60;
     static constexpr uint32_t OTA_POLL_MS = 5000;
     static constexpr uint32_t SAVE_FAIL_LOG_MS = 60000;
 
-    struct Work;  // parser, report, monitor, ended print, bookings: about 14 KB, kept in PSRAM
+    struct Work;  // parser, report, monitor, ended print, bookings: about 15 KB, kept in PSRAM
     struct EndedJob;
 
     struct Booking {
         char uid[BambuSpoolNote::UID_MAX + 1];
         BambuSlot slot;
         float grams;
+    };
+
+    struct Unbooked {
+        char uid[BambuSpoolNote::UID_MAX + 1];
+        uint8_t tries;
     };
 
     BambuManager() = default;
@@ -148,6 +161,8 @@ private:
     bool fetchNext();
     void settleEndedJob(bool ok);
     void runBookings();
+    void awaitSpoolman(const char* uid);
+    void retryUnbooked();
     void settleIfEnded();
     void logResult(const char* name, const char* how, int32_t layer);
     void prepareBookings(const BambuTrayLinks& links, const BambuSpoolShares& shares);
@@ -158,6 +173,9 @@ private:
     void liveUse(float* used) const;
     void trayFilled(const BambuSlot& slot);
     void loadedOutsidePrint(const BambuSlot& slot);
+    void feedChanged(const BambuPrintEvent& event);
+    bool printingNow() const;
+    bool following() const;
     bool printerBusy() const;
     void linksChanging();
     void linksChanged();
@@ -202,6 +220,8 @@ private:
     TrayView views_[BambuScreenState::MAX_TRAYS] = {};  // scratch for fillScreen
 
     bool retryBookings_ = false;  // download task only: a booking waits for NVS
+    size_t unbookedCount_ = 0;     // download task only: entries of Work::unbooked
+    uint32_t unbookedTriedMs_ = 0;
     bool waitForOta_ = false;     // download task only: a table waits for a firmware update to end
     uint32_t saveFailLoggedMs_ = 0;  // under saveLock_
     bool saveFailLogged_ = false;    // under saveLock_

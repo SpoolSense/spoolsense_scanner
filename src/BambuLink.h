@@ -57,6 +57,13 @@ private:
     static constexpr uint32_t BACKOFF_MIN_MS = 2000;
     static constexpr uint32_t BACKOFF_MAX_MS = 60000;
     static constexpr uint32_t REPORT_EVERY_MS = 300000;
+    // A connect attempt is bounded by these, so a firmware update that waits
+    // for it (WebServerManager::enterUnlockedRequest) does not give up first.
+    static constexpr uint32_t TCP_CONNECT_TIMEOUT_MS = 5000;
+    static constexpr uint32_t TLS_HANDSHAKE_TIMEOUT_S = 15;
+    static constexpr uint16_t MQTT_SOCKET_TIMEOUT_S = 10;  // also the wait for the broker's answer
+
+    enum class Connect : uint8_t { Connected, Failed, Refused };
 
     BambuLink();
     BambuLink(const BambuLink&) = delete;
@@ -65,7 +72,7 @@ private:
     static void taskEntry(void* self);
     static void onMqttMessage(char* topic, uint8_t* payload, unsigned int len);
     void taskLoop();
-    bool connectOnce();
+    Connect connectOnce();
     // Marks the link down; true when it was up, so the caller reports the loss once.
     bool markDisconnected();
     void logStatus(const char* when);

@@ -54,10 +54,12 @@ bool BambuLink::begin(const char* host, const char* serial, const char* accessCo
     // The printer's certificate is signed by Bambu's own device CA, which
     // differs between printer generations. Pinning is tracked in #387.
     tls_.setInsecure();
+    tls_.setConnectionTimeout(TCP_CONNECT_TIMEOUT_MS);
+    tls_.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_S);
 
     mqtt_.setServer(host_, PORT);
     mqtt_.setKeepAlive(30);
-    mqtt_.setSocketTimeout(10);
+    mqtt_.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
     mqtt_.setCallback(onMqttMessage);
     if (!mqtt_.setBufferSize(MQTT_BUFFER)) {
         LogBuffer::getInstance().logPrintf("BambuLink: no memory for the %u byte MQTT buffer\n",
@@ -111,10 +113,33 @@ void BambuLink::onMqttMessage(char* /*topic*/, uint8_t* payload, unsigned int le
     if (link.handler_) link.handler_(payload, len, link.handlerContext_);
 }
 
-bool BambuLink::connectOnce() {
+// A firmware update waits for a connect in flight: the handshake takes the
+// heap the update needs. Refused when an update has started; a connect that
+// ended while one was waiting is closed again before the update goes on. The
+// connected session is not counted: the task loop closes it for the update.
+BambuLink::Connect BambuLink::connectOnce() {
+    // The TCP connect, the TLS handshake and the MQTT connect, with leeway
+    // for a host name lookup, end before a waiting update gives up.
+    static_assert(TCP_CONNECT_TIMEOUT_MS + TLS_HANDSHAKE_TIMEOUT_S * 1000 + MQTT_SOCKET_TIMEOUT_S * 1000 + 5000 <=
+                      WebServerManager::OTA_UNLOCKED_WAIT_MS,
+                  "a printer connect must end inside the firmware update's wait");
+    WebServerManager& web = WebServerManager::getInstance();
+    if (!web.enterUnlockedRequest()) return Connect::Refused;
     const size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     const uint32_t started = millis();
     const bool ok = mqtt_.connect(clientId_, "bblp", accessCode_);
+    if (ok && web.otaExclusive()) {
+        mqtt_.disconnect();
+        tls_.stop();
+        web.leaveUnlockedRequest();
+        return Connect::Refused;
+    }
+    char tlsError[80] = {};
+    if (!ok) {
+        tls_.lastError(tlsError, sizeof(tlsError));
+        tls_.stop();
+    }
+    web.leaveUnlockedRequest();
 
     portENTER_CRITICAL(&statsMux_);
     stats_.connected = ok;
@@ -130,13 +155,10 @@ bool BambuLink::connectOnce() {
     portEXIT_CRITICAL(&statsMux_);
 
     if (!ok) {
-        char tlsError[80] = {};
-        tls_.lastError(tlsError, sizeof(tlsError));
         LogBuffer::getInstance().logPrintf("BambuLink: connect to %s failed after %lu ms (mqtt_state=%d tls='%s')\n",
                                            host_, static_cast<unsigned long>(millis() - started), mqtt_.state(),
                                            tlsError);
-        tls_.stop();
-        return false;
+        return Connect::Failed;
     }
 
     LogBuffer::getInstance().logPrintf(
@@ -147,11 +169,11 @@ bool BambuLink::connectOnce() {
     if (!mqtt_.subscribe(reportTopic_)) {
         LogBuffer::getInstance().logPrintf("BambuLink: subscribe failed\n");
         mqtt_.disconnect();
-        return false;
+        return Connect::Failed;
     }
     // P1 and A1 printers only send changes; this asks for one full status.
     mqtt_.publish(requestTopic_, "{\"pushing\":{\"sequence_id\":\"0\",\"command\":\"pushall\"}}");
-    return true;
+    return Connect::Connected;
 }
 
 bool BambuLink::markDisconnected() {
@@ -203,16 +225,16 @@ void BambuLink::taskLoop() {
                 tls_.stop();
                 if (stateHandler_) stateHandler_(false, stateContext_);
             }
-            // Checked again here: a firmware update may have started since
-            // the top of the loop, and a connect takes the heap and the radio.
-            if (WiFi.status() == WL_CONNECTED && (!retryPending || millis() - failedAtMs >= waitMs) &&
-                !WebServerManager::getInstance().otaExclusive()) {
-                if (connectOnce()) {
+            // connectOnce() checks again: a firmware update may have started
+            // since the top of the loop, and a connect takes the heap and the radio.
+            if (WiFi.status() == WL_CONNECTED && (!retryPending || millis() - failedAtMs >= waitMs)) {
+                const Connect result = connectOnce();
+                if (result == Connect::Connected) {
                     if (stateHandler_) stateHandler_(true, stateContext_);
                     retryPending = false;
                     backoffMs = BACKOFF_MIN_MS;
                     logStatus("after connect");
-                } else {
+                } else if (result == Connect::Failed) {
                     retryPending = true;
                     failedAtMs = millis();
                     waitMs = backoffMs;
