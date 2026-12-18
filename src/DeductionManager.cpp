@@ -18,6 +18,7 @@
   #include "SpoolmanManager.h"
   #include "LogBuffer.h"
   #include "opentag3d_lib.h"
+  #include "nvs.h"
 #endif
 
 DeductionManager& DeductionManager::getInstance() {
@@ -62,8 +63,7 @@ float DeductionManager::readPendingLocked(const char* uid) {
     prefs.begin("deductions", true);  // RO mode
     float value = prefs.getFloat(key, 0.0f);
     prefs.end();
-    const Unsaved* unsaved = findUnsaved(key);
-    if (unsaved) value -= unsaved->grams;
+    value -= holdBack_.grams(key);
     return value > 0.0f ? value : 0.0f;
 #else
     (void)uid;
@@ -76,15 +76,25 @@ bool DeductionManager::readStoredLocked(const char* uid, float* out) {
     char key[16];
     makeNvsKey(uid, key, sizeof(key));
 
-    // RW so a namespace that is missing is made, and reads as empty.
-    Preferences prefs;
-    if (!prefs.begin("deductions", false)) return false;
+    // The raw NVS calls, for their error codes: Preferences answers a failed
+    // read the same way as a missing key. Only ESP_ERR_NVS_NOT_FOUND, for
+    // the namespace or the key, means nothing is stored. Preferences stores
+    // a float as a 4-byte blob.
     float value = 0.0f;
-    const bool read = !prefs.isKey(key) || prefs.getBytes(key, &value, sizeof(value)) == sizeof(value);
-    prefs.end();
-    if (!read) return false;
-    const Unsaved* unsaved = findUnsaved(key);
-    if (unsaved) value -= unsaved->grams;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("deductions", NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        size_t length = sizeof(value);
+        err = nvs_get_blob(handle, key, &value, &length);
+        nvs_close(handle);
+        if (err == ESP_OK && length != sizeof(value)) return false;
+    }
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        value = 0.0f;
+    } else if (err != ESP_OK) {
+        return false;
+    }
+    value -= holdBack_.grams(key);
     *out = value > 0.0f ? value : 0.0f;
     return true;
 #else
@@ -109,11 +119,7 @@ bool DeductionManager::writePendingLocked(const char* uid, float grams) {
         ok = !prefs.isKey(key) || prefs.remove(key);
     }
     prefs.end();
-    if (ok) {
-        // The stored total is the true one again.
-        Unsaved* unsaved = findUnsaved(key);
-        if (unsaved) unsaved->key[0] = '\0';
-    }
+    if (ok) holdBack_.drop(key);  // the stored total is the true one again
     return ok;
 #else
     (void)uid;
@@ -151,7 +157,7 @@ void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
     char key[16];
     makeNvsKey(uid, key, sizeof(key));
     const float applied = remainder > 0.0f ? snapshot : latest;
-    if (rememberUnsaved(key, applied)) {
+    if (holdBack_.add(key, applied)) {
         LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it: held back until the next save\n",
                                            applied, uid);
     } else {
@@ -165,36 +171,17 @@ void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
 #endif
 }
 
-DeductionManager::Unsaved* DeductionManager::findUnsaved(const char* key) {
-    for (Unsaved& unsaved : unsaved_) {
-        if (unsaved.key[0] != '\0' && strcmp(unsaved.key, key) == 0) return &unsaved;
-    }
-    return nullptr;
-}
-
-bool DeductionManager::rememberUnsaved(const char* key, float grams) {
-    Unsaved* unsaved = findUnsaved(key);
-    if (unsaved) {
-        unsaved->grams += grams;
-        return true;
-    }
-    for (Unsaved& slot : unsaved_) {
-        if (slot.key[0] != '\0') continue;
-        snprintf(slot.key, sizeof(slot.key), "%s", key);
-        slot.grams = grams;
-        return true;
-    }
-    return false;
-}
-
 bool DeductionManager::canHoldBack(const char* uid) {
-    char key[16];
+    char key[DeductionHoldBack::KEY_SIZE];
     makeNvsKey(uid, key, sizeof(key));
-    if (findUnsaved(key)) return true;
-    for (const Unsaved& slot : unsaved_) {
-        if (slot.key[0] == '\0') return true;
+    const char* active[DeductionTracker::CAPACITY];
+    const size_t activeCount = tracker_.activeUids(active, DeductionTracker::CAPACITY);
+    char activeKeys[DeductionTracker::CAPACITY][DeductionHoldBack::KEY_SIZE];
+    size_t others = 0;
+    for (size_t i = 0; i < activeCount; i++) {
+        if (strcmp(active[i], uid) != 0) makeNvsKey(active[i], activeKeys[others++], sizeof(activeKeys[0]));
     }
-    return false;
+    return holdBack_.roomFor(key, activeKeys, others);
 }
 
 bool DeductionManager::takeMutex() {
@@ -474,9 +461,11 @@ float DeductionManager::applyInternal(const char* uid, TagKind kind, bool prefer
         giveMutex();
         return 0.0f;
     }
-    // Applied grams that NVS then refuses to settle are held back in RAM. With
-    // no room left to hold them they could be applied twice, so the grams
-    // wait in NVS until a successful save frees a place.
+    // Applied grams that NVS then refuses to settle are held back in RAM. A
+    // claim only starts when its grams would find a place there next to what
+    // every claim already in flight could need; otherwise they could be
+    // applied twice, so they wait in NVS until a successful save frees one.
+    // The check and the claim below run under the same lock.
     if (!canHoldBack(uid)) {
         giveMutex();
         LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s waits: NVS refused too many settlements\n", pending,

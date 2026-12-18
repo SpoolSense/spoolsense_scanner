@@ -6,6 +6,7 @@
 
 #include "NFCTypes.h"
 #include "DeductionTracker.h"
+#include "DeductionHoldBack.h"
 #include "DeductionPolicy.h"
 
 // FreeRTOS headers expose the static-semaphore API to production builds only;
@@ -85,18 +86,8 @@ private:
     // remains.
     void settleSnapshotLocked(const char* uid, float snapshot);
 
-    // Grams already applied that NVS refused to take off a stored total.
-    // readPendingLocked() subtracts them, so the same grams are never applied
-    // twice; the next successful write of that key stores the true total and
-    // drops the entry. Kept in RAM only: a reboot before that write loses it.
-    struct Unsaved {
-        char key[16];
-        float grams;
-    };
-    static constexpr size_t MAX_UNSAVED = 4;
-    Unsaved* findUnsaved(const char* key);
-    bool rememberUnsaved(const char* key, float grams);
-    // An apply for this uid could be held back if NVS refused its settlement.
+    // An apply for this uid could be held back if NVS refused its
+    // settlement, counting every claim still in flight (DeductionHoldBack).
     bool canHoldBack(const char* uid);
 
     // Read-modify-write NVS settlement with UNBOUNDED mutex wait. Used only
@@ -133,5 +124,5 @@ private:
 #endif
     SemaphoreHandle_t mutex_ = nullptr;
     DeductionTracker tracker_;
-    Unsaved unsaved_[MAX_UNSAVED] = {};  // under mutex_
+    DeductionHoldBack holdBack_;  // under mutex_
 };
