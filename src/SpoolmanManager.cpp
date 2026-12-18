@@ -27,6 +27,7 @@
 #include "LogBuffer.h"
 #include "WebServerManager.h"
 #include "DeductionManager.h"
+#include "HomeAssistantManager.h"
 
 using namespace io;
 using namespace json;
@@ -1420,7 +1421,10 @@ void SpoolmanManager::taskLoop() {
     SpoolmanSyncRequest req;
     bool otaHoldLogged = false;
     while (true) {
-        if (xQueuePeek(syncQueue, &req, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        const bool haveRequest = xQueuePeek(syncQueue, &req, pdMS_TO_TICKS(1000)) == pdTRUE;
+        // Before the sync, so an open Spoolman page reacts to the scan at once
+        sendScanPings();
+        if (haveRequest) {
             MemoryDiagnostics::reportSelf(MemoryDiagnostics::Task::SpoolmanSync);
             if (WebServerManager::getInstance().otaExclusive()) {
                 // Leave the request queued: a stationary tag never re-enqueues
@@ -1483,6 +1487,81 @@ void SpoolmanManager::taskLoop() {
 #endif
         }
     }
+}
+
+void SpoolmanManager::reportScan(const char* uid, const char* tagFormat) {
+    switch (scanPings_.push(uid, tagFormat, millis())) {
+        case ScanPingPush::BadUid:
+            Serial.printf("SpoolmanManager: scan report skipped, UID '%s' is not hex\n", uid ? uid : "");
+            break;
+        case ScanPingPush::QueuedDroppedOldest:
+            Serial.println("SpoolmanManager: scan report mailbox full, oldest dropped");
+            break;
+        default:
+            break;
+    }
+}
+
+// One try per report, no retry: a failure is logged and dropped. Reports wait
+// out an OTA in the mailbox and are dropped once older than 10 s.
+void SpoolmanManager::sendScanPings() {
+    if (scanPings_.size() == 0) return;
+    if (WebServerManager::getInstance().otaExclusive()) return;
+    if (!isConfigured()) {
+        scanPings_.clear();
+        return;
+    }
+    if (xSemaphoreTake(httpMutex_, SCAN_PING_MUTEX_TIMEOUT) != pdTRUE) {
+        const size_t n = scanPings_.clear();
+        LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report dropped (%u), HTTP busy\n", (unsigned)n);
+        return;
+    }
+    if (WebServerManager::getInstance().otaExclusive()) {
+        xSemaphoreGive(httpMutex_);
+        return;
+    }
+
+    const NativeTagSupport support = nativeTagSupportNoLock();
+    if (support != NativeTagSupport::Yes) {
+        // Older Spoolman has no scan endpoint: skip quietly
+        const size_t n = scanPings_.clear();
+        if (support == NativeTagSupport::Unknown) {
+            LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report dropped (%u), "
+                                               "/api/v1/info failed\n", (unsigned)n);
+        }
+        xSemaphoreGive(httpMutex_);
+        return;
+    }
+
+    char deviceId[8];
+    HomeAssistantManager::getDeviceId(deviceId, sizeof(deviceId));
+    char readerId[SCAN_PING_READER_ID_MAX + 1];
+    char name[SCAN_PING_NAME_MAX + 1];
+    scanPingReaderId(deviceId, readerId, sizeof(readerId));
+    scanPingName(ConfigurationManager::getInstance().getHostname(), DEFAULT_HOSTNAME, deviceId, name,
+                 sizeof(name));
+    char body[SCAN_PING_BODY_BUF];
+
+    ScanPingEntry e;
+    while (scanPings_.pop(e)) {
+        const uint32_t now = millis();
+        if (!scanPingFresh(now, e.at, SCAN_PING_MAX_AGE_MS)) {
+            Serial.printf("SpoolmanManager: scan report %s dropped, %lu ms old\n", e.uid,
+                          (unsigned long)(now - e.at));
+            continue;
+        }
+        if (!scanPingBody(body, sizeof(body), e.uid, readerId, name, e.format)) {
+            LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s, body too long\n", e.uid);
+            continue;
+        }
+        const int code = httpTagRequest("POST", "/api/v1/tag/scan", body, nullptr, 0);
+        Serial.printf("SpoolmanManager: scan report %s -> HTTP %d\n", e.uid, code);
+        if (!scanPingStatusOk(code)) {
+            LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s failed, HTTP %d\n", e.uid, code);
+        }
+        if (WebServerManager::getInstance().otaExclusive()) break;
+    }
+    xSemaphoreGive(httpMutex_);
 }
 
 bool SpoolmanManager::lookupSpoolByUid(const char* uid, SpoolDetails& outDetails) {

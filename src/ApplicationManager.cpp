@@ -419,6 +419,14 @@ void ApplicationManager::handleSpoolDetected(const AppMessage& msg) {
         msg.payload.spoolDetected.material_type,
         msg.payload.spoolDetected.kg_remaining);
 
+#ifndef NATIVE_TEST
+    // Every scan goes to Spoolman (#402), whatever the mode or the sync flag
+    if (SpoolmanManager::getInstance().isConfigured()) {
+        SpoolmanManager::getInstance().reportScan(msg.payload.spoolDetected.spool_id,
+                                                  msg.payload.spoolDetected.tag_format);
+    }
+#endif
+
     // Clear prior Spoolman enrichment data (UID lookup results, temps, etc.)
     smartTagEnrichment_ = SmartTagEnrichment{};
 
@@ -825,6 +833,12 @@ void ApplicationManager::handleBlankTagDetected(const AppMessage& msg) {
 void ApplicationManager::handleGenericTagDetected(const AppMessage& msg) {
     Serial.printf("EVENT: GenericTagDetected - uid=%s\n",
         msg.payload.genericTag.spool_id);
+#ifndef NATIVE_TEST
+    // A UID-only tag: Spoolman gets the scan without a format (#402)
+    if (SpoolmanManager::getInstance().isConfigured()) {
+        SpoolmanManager::getInstance().reportScan(msg.payload.genericTag.spool_id, nullptr);
+    }
+#endif
 #ifndef NATIVE_TEST
     if (ConfigurationManager::getInstance().isLedEnabled()) {
         // Flash detection: target will be restored by LED task

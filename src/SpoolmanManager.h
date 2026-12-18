@@ -10,6 +10,7 @@
 
 #include "SpoolCacheJson.h"
 #include "SpoolmanTags.h"
+#include "SpoolmanScanPing.h"
 
 struct AppMessage;
 
@@ -166,6 +167,11 @@ public:
     void spoolCacheUnlockRead();
     void requestSpoolCacheRefresh();  // safe from any task
 
+    // Tells Spoolman 0.27+ a tag was scanned (POST /api/v1/tag/scan, #402).
+    // Any task, never blocks: the UID waits in a small mailbox for the sync
+    // task. Same UID within 2 s is skipped; a UID that is not hex is dropped.
+    void reportScan(const char* uid, const char* tagFormat);
+
 private:
     struct SpoolIdCacheEntry {
         char spool_id[17];
@@ -245,6 +251,16 @@ private:
     };
     LinkResult lastLinkResult_;
     void recordLinkResult(int32_t spoolId, bool ok, const char* uid, uint32_t gen);
+
+    struct ScanPingMuxLock {
+        portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+        void lock() { portENTER_CRITICAL(&mux); }
+        void unlock() { portEXIT_CRITICAL(&mux); }
+    };
+    ScanPingMailbox<ScanPingMuxLock> scanPings_;
+    static constexpr TickType_t SCAN_PING_MUTEX_TIMEOUT = pdMS_TO_TICKS(2000);
+    // noinline: its ~700 B of buffers must not sit in taskLoop's frame under the sync call tree
+    __attribute__((noinline)) void sendScanPings();
 
     bool spoolCacheEnsureAllocated();
     bool parseSpoolCacheStream();  // caller holds httpMutex_ and cacheMutex_
