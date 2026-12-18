@@ -59,9 +59,11 @@
 // older printers send only what changed, and a field the report rejected
 // counts as missing. That holds inside a slot as well: a slot listed with
 // only its remaining filament keeps its type and colour. A slot loses its
-// description when the report gives it an empty tray_type, when the report's
-// bit says the slot is empty and no type came with it, or, for a tray that
-// never had a bit, when the slot is listed bare.
+// description, colour included, when the report gives it an empty tray_type,
+// when the report's bit says the slot is empty and no type came with it, or,
+// for a tray that never had a bit, when the slot is listed bare. A spool that
+// the bits alone take out takes its description with it: SpoolRemoved, then
+// TrayChanged if it was described.
 //
 // What an event points to is borrowed. `job` and `tray` point into the
 // monitor, which changes them as soon as the callback returns: a JobStopped
@@ -248,13 +250,21 @@ private:
 
     // The bits cover every slot, also those this report does not list, so
     // every known tray gets a second look. It changes nothing for a tray that
-    // was listed, nor when the report has no bits.
+    // was listed, nor when the report has no bits. A tray found empty here had
+    // no type in this report, so its description goes.
     void updateTrays(const BambuReport& report) {
         for (size_t u = 0; u < report.unitCount; u++) {
             const BambuReportUnit& unit = report.units[u];
             for (size_t s = 0; s < unit.slotCount; s++) updateTray(report, unit.id, unit.slots[s]);
         }
-        for (size_t i = 0; i < trayCount_; i++) updatePresence(report, &trays_[i], true);
+        for (size_t i = 0; i < trayCount_; i++) {
+            BambuTrayState* tray = &trays_[i];
+            const BambuTrayState before = *tray;
+            if (!updatePresence(report, tray, true)) continue;
+            if (!tray->present) forget(tray);
+            emitPresence(tray);
+            if (differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
+        }
     }
 
     // The number BambuTray::fromFlatIndex() turns back into this slot.
@@ -265,14 +275,19 @@ private:
         return -1;
     }
 
-    void updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce) {
+    // True when presence changed and that is news: the caller emits it.
+    static bool updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce) {
         const bool byBit = hasBit(report, *tray);
-        if (!byBit && tray->presentByBit) return;
+        if (!byBit && tray->presentByBit) return false;
         const bool present = byBit ? report.spoolPresent(tray->flatIndex) : tray->loaded;
         const bool news = announce && present != tray->present && byBit == tray->presentByBit;
         tray->present = present;
         tray->presentByBit = byBit;
-        if (news) emit(present ? BambuPrintEventType::SpoolInserted : BambuPrintEventType::SpoolRemoved, 0, tray);
+        return news;
+    }
+
+    void emitPresence(const BambuTrayState* tray) {
+        emit(tray->present ? BambuPrintEventType::SpoolInserted : BambuPrintEventType::SpoolRemoved, 0, tray);
     }
 
     // trayCount_ when the tray is not known.
@@ -298,23 +313,32 @@ private:
         }
         const BambuTrayState before = *tray;
         describe(report, tray, seen);
-        updatePresence(report, tray, known);
+        if (updatePresence(report, tray, known)) emitPresence(tray);
         if (known && differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
     }
 
-    // Only what the slot object says is taken over.
-    void describe(const BambuReport& report, BambuTrayState* tray, const BambuReportSlot& seen) {
+    // Only what the slot object says is taken over. A slot that is emptied
+    // keeps no colour, not even one listed with the empty type.
+    static void describe(const BambuReport& report, BambuTrayState* tray, const BambuReportSlot& seen) {
+        if (seen.hasType ? !seen.loaded : emptied(report, *tray, seen)) {
+            forget(tray);
+            return;
+        }
         if (seen.hasColor) {
             tray->hasColor = true;
             tray->color = seen.color;
         }
         if (seen.hasType) {
-            tray->loaded = seen.loaded;
+            tray->loaded = true;
             memcpy(tray->type, seen.type, sizeof(tray->type));
-        } else if (emptied(report, *tray, seen)) {
-            tray->loaded = false;
-            memset(tray->type, 0, sizeof(tray->type));
         }
+    }
+
+    static void forget(BambuTrayState* tray) {
+        tray->loaded = false;
+        tray->hasColor = false;
+        tray->color = 0;
+        memset(tray->type, 0, sizeof(tray->type));
     }
 
     // A slot listed without a tray_type: is that because it is empty? The bit
@@ -332,10 +356,11 @@ private:
     }
 
     // The colour of an undescribed slot means nothing. A colour not yet known
-    // is stored as 0.
+    // is stored as 0, so a colour of 0 becoming known is told by hasColor.
     static bool differs(const BambuTrayState& before, const BambuTrayState& now) {
         if (before.loaded != now.loaded) return true;
-        return now.loaded && (strcmp(before.type, now.type) != 0 || before.color != now.color);
+        return now.loaded && (strcmp(before.type, now.type) != 0 || before.hasColor != now.hasColor ||
+                              before.color != now.color);
     }
 
     void updateSource(const BambuReport& report) {

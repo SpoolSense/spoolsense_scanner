@@ -44,14 +44,16 @@
 // The printer is not consistent about types: plate_idx is "1" in one message
 // and 1 in another, unit and slot ids are strings of digits. Whole numbers are
 // therefore read from either form. A field whose value is not what it should
-// be is left out and counted in fieldsRejected.
+// be is left out and counted in fieldsRejected; so is an object or an array
+// where a single value belongs.
 //
 // ams_mapping2 gives the tray of each gcode filament and is preferred;
 // ams_mapping is used when a message has no ams_mapping2.
 //
 // Fixed capacity: units, slots and filaments past it are counted and dropped.
-// A message that did not scan as JSON, or whose url or param did not fit, is
-// not usable(): the rest of its fields may be half filled.
+// A message that did not scan as JSON, went deeper than the scanner checks, or
+// whose url or param did not fit, is not usable(): the rest of its fields may
+// be half filled or come from bytes that were never checked.
 //
 // Pure logic: no heap, no Arduino. All-zero is the empty state of every struct
 // here, so a report is cleared with memset.
@@ -121,6 +123,7 @@ struct BambuReport {
     static constexpr int TRAY_BITS = 64;
 
     bool scanned;  // the message was one whole JSON document
+    bool unchecked;  // part of it was nested too deep for the scanner to check
     BambuJsonError scanError;
     bool urlTruncated;
     bool paramTruncated;
@@ -155,7 +158,7 @@ struct BambuReport {
     uint32_t filamentsDropped;
     uint32_t fieldsRejected;
 
-    bool usable() const { return scanned && !urlTruncated && !paramTruncated; }
+    bool usable() const { return scanned && !unchecked && !urlTruncated && !paramTruncated; }
 
     // False as well when this message did not carry tray_exist_bits: the
     // bits are all zero then.
@@ -183,7 +186,7 @@ public:
         report_ = report;
         memset(static_cast<void*>(report_), 0, sizeof(*report_));
         scan_.reset();
-        unitIndex_ = slotIndex_ = BambuJsonScan::NO_INDEX;
+        forgetUnit();
         flatSeen_ = pairSeen_ = 0;
     }
 
@@ -197,6 +200,7 @@ public:
         BambuReport& r = *report_;
         r.scanned = scan_.finish();
         r.scanError = scan_.error();
+        r.unchecked = scan_.skipped();
         closeUnit();
         const bool pairs = pairSeen_ > 0;
         const size_t seen = pairs ? pairSeen_ : flatSeen_;
@@ -250,14 +254,20 @@ private:
     int16_t pairAms_[BambuProject::MAX_FILAMENTS] = {};
     int16_t pairSlot_[BambuProject::MAX_FILAMENTS] = {};
 
+    // Fits no field: what a container at a single-value field is read as.
+    static constexpr BambuJsonValue CONTAINER{BambuJsonType::Null, "", 0, false};
+
     static void onOpen(void* context, const BambuJsonScan& scan) {
         static_cast<BambuReportParser*>(context)->opened(scan);
     }
 
-    // Each list starts afresh where its array opens, so a key that comes
-    // twice leaves the last list and nothing of the one before.
+    // A container sits at depth - 1 levels, like a value, and is rejected
+    // where a single value belongs. Each list starts afresh where its array
+    // opens, so a key that comes twice leaves the last list and nothing of the
+    // one before.
     void opened(const BambuJsonScan& scan) {
         const size_t depth = scan.depth();
+        handle(scan, depth - 1, CONTAINER);
         if (scan.key(0) != K_PRINT || !scan.isArray(depth - 1)) return;
         const uint16_t field = scan.key(1);
         if (depth == 3 && field == K_AMS_MAPPING) {
@@ -269,7 +279,7 @@ private:
             memset(pairSlot_, -1, sizeof(pairSlot_));
         } else if (depth == 4 && field == K_AMS && scan.key(2) == K_AMS) {
             closeUnit();
-            unitIndex_ = BambuJsonScan::NO_INDEX;
+            forgetUnit();
             report_->unitCount = 0;
         } else if (depth == 6 && field == K_AMS && scan.key(2) == K_AMS && scan.key(4) == K_TRAY) {
             trayListOpened(scan.index(3));
@@ -278,13 +288,13 @@ private:
 
     // Only the unit being filled can have had a tray list before this one.
     void trayListOpened(uint16_t unitIndex) {
-        if (unitIndex != unitIndex_ || !unitKept_) return;
+        if (unitIndex == BambuJsonScan::NO_INDEX || unitIndex != unitIndex_ || !unitKept_) return;
         closeSlot();
         report_->units[report_->unitCount - 1].slotCount = 0;
     }
 
     static void onValue(void* context, const BambuJsonScan& scan, const BambuJsonValue& value) {
-        static_cast<BambuReportParser*>(context)->handle(scan, value);
+        static_cast<BambuReportParser*>(context)->handle(scan, scan.depth(), value);
     }
 
     static bool isString(const BambuJsonValue& v) { return v.type == BambuJsonType::String; }
@@ -352,24 +362,29 @@ private:
 
     bool takeInt(const BambuJsonValue& v, int32_t* out) { return parseInt(v, out) || reject(); }
 
-    // False for anything but a string. `cut` learns whether the text was shortened.
+    // False for anything but a string, which leaves `out` empty. `cut` learns
+    // whether the text was shortened.
     bool takeText(const BambuJsonValue& v, char* out, size_t capacity, bool* cut = nullptr) {
-        if (!isString(v)) return reject();
+        if (!isString(v)) {
+            out[0] = '\0';
+            if (cut) *cut = false;
+            return reject();
+        }
         const bool whole = copyText(v, out, capacity);
         if (cut) *cut = !whole;
         return true;
     }
 
-    void handle(const BambuJsonScan& scan, const BambuJsonValue& v) {
-        const size_t depth = scan.depth();
-        if (scan.key(0) != K_PRINT) return;
+    // `depth` levels are around the value; the scanner may have one more open.
+    void handle(const BambuJsonScan& scan, size_t depth, const BambuJsonValue& v) {
+        if (depth < 2 || scan.key(0) != K_PRINT) return;
         const uint16_t field = scan.key(1);
         if (depth == 2) {
             if (!statusField(field, v)) projectField(field, v);
         } else if (field == K_AMS) {
-            amsValue(scan, v);
+            amsValue(scan, depth, v);
         } else if (field == K_DEVICE) {
-            deviceValue(scan, v);
+            deviceValue(scan, depth, v);
         } else if (field == K_AMS_MAPPING && depth == 3) {
             flatValue(scan.index(2), v);
         } else if (field == K_AMS_MAPPING2 && depth == 4) {
@@ -420,8 +435,8 @@ private:
     }
 
     // print.device.extruder.info[0].snow
-    void deviceValue(const BambuJsonScan& scan, const BambuJsonValue& v) {
-        if (scan.depth() != 6 || scan.key(2) != K_EXTRUDER || scan.key(3) != K_INFO) return;
+    void deviceValue(const BambuJsonScan& scan, size_t depth, const BambuJsonValue& v) {
+        if (depth != 6 || scan.key(2) != K_EXTRUDER || scan.key(3) != K_INFO) return;
         if (scan.index(4) != 0 || scan.key(5) != K_SNOW) return;
         int32_t id = 0;
         report_->hasSourceId = (parseInt(v, &id) && id >= 0) || reject();
@@ -436,11 +451,11 @@ private:
     }
 
     // print.ams.ams[u].id and print.ams.ams[u].tray[s].<field>
-    void amsValue(const BambuJsonScan& scan, const BambuJsonValue& v) {
-        const size_t depth = scan.depth();
+    void amsValue(const BambuJsonScan& scan, size_t depth, const BambuJsonValue& v) {
         if (depth == 3 && scan.key(2) == K_TRAY_EXIST_BITS) existBits(v);
+        if (depth < 5 || scan.key(2) != K_AMS) return;
         const uint16_t unitIndex = scan.index(3);
-        if (scan.key(2) != K_AMS || unitIndex == BambuJsonScan::NO_INDEX) return;
+        if (unitIndex == BambuJsonScan::NO_INDEX) return;
         if (depth == 5 && scan.key(4) == K_ID) unitId(unitIndex, v);
         const uint16_t slotIndex = scan.index(5);
         if (depth != 7 || scan.key(4) != K_TRAY || slotIndex == BambuJsonScan::NO_INDEX) return;
@@ -517,10 +532,13 @@ private:
     // cannot be told apart from that slot and is dropped.
     void closeSlot() {
         if (slotIndex_ == BambuJsonScan::NO_INDEX) return;
+        const bool kept = slotKept_;
+        const bool idSeen = slotIdSeen_;
         slotIndex_ = BambuJsonScan::NO_INDEX;
-        if (!slotKept_) return;
+        slotKept_ = slotIdSeen_ = false;
+        if (!kept) return;
         BambuReportUnit& unit = report_->units[report_->unitCount - 1];
-        bool keep = slotIdSeen_;
+        bool keep = idSeen;
         for (size_t i = 0; keep && i + 1 < unit.slotCount; i++) {
             keep = unit.slots[i].index != unit.slots[unit.slotCount - 1].index;
         }
@@ -540,6 +558,12 @@ private:
         if (keep) return;
         r.unitCount--;
         r.unitsDropped++;
+    }
+
+    // No unit is being filled, and no flag speaks for one.
+    void forgetUnit() {
+        unitIndex_ = slotIndex_ = BambuJsonScan::NO_INDEX;
+        unitKept_ = unitIdSeen_ = slotKept_ = slotIdSeen_ = false;
     }
 
     // print.ams_mapping[i]: a flat index, -1 for a filament the print does not use.

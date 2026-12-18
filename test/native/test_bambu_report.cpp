@@ -218,9 +218,9 @@ static void testTrayExistBits() {
     CHECK(parse(printMsg("\"ams\":{\"tray_exist_bits\":[\"7\"],\"zz\":{\"tray_exist_bits\":\"7\"},\"ams\":[{\"id\":\"0\",\"tray_exist_bits\":\"7\","
                          "\"tray\":[{\"id\":\"0\",\"tray_exist_bits\":\"7\"}]}]},\"tray_exist_bits\":\"7\",\"zz\":{\"tray_exist_bits\":\"7\"},"
                          "\"device\":{\"tray_exist_bits\":\"7\"}")) &&
-          !report.hasTrayExistBits && report.trayExistBits == 0 && report.fieldsRejected == 0 && report.unitCount == 1 &&
+          !report.hasTrayExistBits && report.trayExistBits == 0 && report.fieldsRejected == 1 && report.unitCount == 1 &&
           report.units[0].slotCount == 1,
-          "tray_exist_bits is read at print.ams only, and only as a plain value");
+          "tray_exist_bits is read at print.ams only, and only as a plain value: an array there is rejected");
     CHECK(parse(printMsg("\"ams\":{\"tray_is_bbl_bits\":\"1\",\"tray_read_done_bits\":\"2\",\"tray_reading_bits\":\"4\","
                          "\"tray_hall_out_bits\":\"8\",\"ams_exist_bits\":\"10\",\"tray_exist_bit\":\"20\",\"tray_exist_bitss\":\"40\"}")) &&
           !report.hasTrayExistBits && report.fieldsRejected == 0,
@@ -587,8 +587,8 @@ static void testUnitsAndSlots() {
     CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":{\"x\":\"ABS\"},\"state\":[5],\"tray_color\":[\"FF0000FF\"]},"
                        "{\"id\":[\"2\"],\"tray_type\":\"PLA\"}]}")) &&
           report.units[0].slotCount == 1 && slot(0, 0).index == 1 && !slot(0, 0).loaded && !slot(0, 0).hasState &&
-          !slot(0, 0).hasColor && report.slotsDropped == 1 && report.fieldsRejected == 0,
-          "a slot field that is an array or an object is not read");
+          !slot(0, 0).hasColor && report.slotsDropped == 1 && report.fieldsRejected == 4,
+          "a slot field that is an array or an object is not read, and is rejected");
     CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}],\"ams\":{\"x\":{\"id\":\"7\"}}}")) &&
           report.unitCount == 1 && report.units[0].id == 0 && report.units[0].slotCount == 1 && report.unitsDropped == 0,
           "a unit list that is an object holds no units, also after a real one");
@@ -656,10 +656,8 @@ static void testDroppedUnitsAndSlots() {
           !slot(0, 0).loaded && report.unitsDropped == 1,
           "a unit without an id is dropped with its slots, and the next one takes its place clean");
     for (const char* id : {"\"256\"", "\"-1\"", "\"a\"", "true", "[0]"}) {
-        const bool isContainer = id[0] == '[';
         CHECK(parse(amsMsg(std::string("{\"id\":") + id + ",\"tray\":[{\"id\":\"0\"}]},{\"id\":\"1\"}")) &&
-              report.unitCount == 1 && report.units[0].id == 1 && report.unitsDropped == 1 &&
-              report.fieldsRejected == (isContainer ? 0u : 1u),
+              report.unitCount == 1 && report.units[0].id == 1 && report.unitsDropped == 1 && report.fieldsRejected == 1,
               (std::string("a unit whose id is not 0 to 255 is dropped: ") + id).c_str());
     }
     CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"0\"}]},{\"id\":\"1\"},{\"id\":\"0\",\"tray\":[{\"id\":\"5\"}]},{\"id\":\"2\"}")) &&
@@ -745,17 +743,18 @@ static void testFilamentMap() {
           mapIs({-1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0}) && report.fieldsRejected == 1,
           "ids outside 0 to 255 are unused, never wrapped into a real tray");
     CHECK(parse(printMsg("\"ams_mapping2\":[{\"ams_id\":0,\"slot_id\":1,\"zz\":{\"ams_id\":1,\"slot_id\":2}},{\"ams_id\":[1],\"slot_id\":{\"slot_id\":3}}]")) &&
-          mapIs({0, 1}),
-          "ids deeper inside an entry are not read");
+          mapIs({0, 1, -1, 0}) && report.fieldsRejected == 2,
+          "ids deeper inside an entry are not read; an id that is an array or an object is rejected");
     CHECK(parse(printMsg("\"ams_mapping\":[\"2\",null,1.5,[3],{\"a\":4},6,\"x\"]")) &&
-          mapIs({0, 2, -1, 0, -1, 0, -1, 0, -1, 0, 1, 2, -1, 0}) && report.fieldsRejected == 3,
+          mapIs({0, 2, -1, 0, -1, 0, -1, 0, -1, 0, 1, 2, -1, 0}) && report.fieldsRejected == 5,
           "flat entries of the wrong kind are unused and keep their place");
     CHECK(parse(printMsg("\"ams_mapping\":{\"0\":1},\"zz\":{\"ams_mapping\":[1]},\"ams\":{\"ams_mapping\":[2]}")) && mapIs({}),
           "ams_mapping somewhere else or not an array is not read");
     CHECK(parse(printMsg("\"zz\":{\"ams_mapping2\":[" + pair(0, 1) + "]},\"ams_mapping2\":{\"a\":" + pair(0, 2) + "}")) && mapIs({}),
           "the same for ams_mapping2");
-    CHECK(parse(printMsg("\"zz\":[" + pair(0, 1) + "],\"ams_mapping\":[" + pair(0, 2) + "],\"vir_slot\":[" + pair(0, 3) + "]")) && mapIs({}),
-          "pairs in any other list are not a filament map");
+    CHECK(parse(printMsg("\"zz\":[" + pair(0, 1) + "],\"vir_slot\":[" + pair(0, 3) + "]")) && mapIs({}) &&
+          parse(printMsg("\"ams_mapping\":[" + pair(0, 2) + "]")) && mapIs({-1, 0}) && report.fieldsRejected == 1,
+          "pairs in any other list are not a filament map; in ams_mapping a pair is an entry of the wrong kind");
 
     std::string flat = "\"ams_mapping\":[";
     std::string pairs = "\"ams_mapping2\":[";
@@ -789,7 +788,7 @@ static void testRepeatedLists() {
           parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":{\"0\":7}")) && mapIs({0, 0, 0, 1, 0, 2}),
           "also when the second one is empty or starts with something else; one that is no array changes nothing");
     CHECK(parse(printMsg("\"ams_mapping\":[0,1,[9],3]")) && mapIs({0, 0, 0, 1, -1, 0, 0, 3}) &&
-          parse(printMsg("\"ams_mapping\":[0,1,[9]]")) && mapIs({0, 0, 0, 1}) &&
+          parse(printMsg("\"ams_mapping\":[0,1,[9]]")) && mapIs({0, 0, 0, 1, -1, 0}) &&
           parse("{\"print\":{\"ams_mapping\":[0,1],\"ams_mapping2\":[" + pair(1, 1) + "],\"zz\":{\"ams_mapping\":[],\"ams_mapping2\":[]}},"
                 "\"system\":{\"ams_mapping\":[],\"ams_mapping2\":[]}}") && mapIs({1, 1}) &&
           parse("{\"print\":{\"ams_mapping\":[0,1]},\"system\":{\"ams_mapping\":[]}}") && mapIs({0, 0, 0, 1}),
@@ -916,6 +915,141 @@ static void testProjectFields() {
     }
 }
 
+// Past MAX_DEPTH the scanner follows only brackets and strings, so a byte
+// there is not checked. A message that went that deep cannot be vouched for.
+static void testTooDeepToCheck() {
+    const size_t max = BambuJsonScan::MAX_DEPTH;
+    const std::string deep = std::string(max, '[') + "[@ , ::]" + std::string(max, ']');
+    CHECK(!parse(printMsg("\"zz\":" + deep + ",\"layer_num\":7")) && report.scanned && report.unchecked && !report.usable() &&
+          report.hasLayerNum,
+          "an unchecked byte deep inside an unrelated field makes the report unusable");
+    const std::string wellFormed = std::string(max, '[') + "[1]" + std::string(max, ']');
+    CHECK(!parse(printMsg("\"zz\":" + wellFormed + ",\"layer_num\":7")) && report.unchecked && !report.usable(),
+          "so does content that is only too deep to check");
+    const std::string limit = std::string(max - 3, '[') + "1" + std::string(max - 3, ']');
+    CHECK(parse(printMsg("\"zz\":" + limit + ",\"layer_num\":7")) && !report.unchecked && report.usable(),
+          "a message that stays within MAX_DEPTH is usable");
+    CHECK(parse(printMsg("\"layer_num\":7")) && !report.unchecked, "the flag does not outlive its message");
+}
+
+// A value that is rejected leaves no flag of an earlier one behind.
+static void testRejectedReplacement() {
+    const std::string longUrl = std::string(BambuProject::URL_MAX + 10, 'u');
+    CHECK(parse(printMsg("\"url\":\"" + longUrl + "\",\"url\":null,\"layer_num\":3")) && !report.project.hasUrl &&
+          !report.urlTruncated && report.project.url[0] == '\0' && report.fieldsRejected == 1 && report.usable() &&
+          report.layerNum == 3,
+          "an overlong url followed by url:null: the url is rejected, the report stays usable");
+    CHECK(!parse(printMsg("\"url\":null,\"url\":\"" + longUrl + "\"")) && report.urlTruncated && !report.usable(),
+          "an overlong url that comes last still flags the report");
+    const std::string longParam = std::string(BambuProject::PARAM_MAX + 10, 'p');
+    CHECK(parse(printMsg("\"param\":\"" + longParam + "\",\"param\":5")) && !report.project.hasParam && !report.paramTruncated &&
+          report.usable(),
+          "the same for param");
+    CHECK(parse(printMsg("\"subtask_name\":\"" + std::string(200, 'n') + "\",\"subtask_name\":false")) && !report.hasSubtaskName &&
+          !report.subtaskNameTruncated && report.subtaskName[0] == '\0',
+          "and for subtask_name");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":\"" + std::string(40, 't') + "\",\"tray_type\":0}]}")) &&
+          report.unitCount == 1 && report.units[0].slotCount == 1 && !report.units[0].slots[0].hasType &&
+          !report.units[0].slots[0].typeTruncated && !report.units[0].slots[0].loaded,
+          "and for tray_type");
+}
+
+// An object or array where a scalar belongs is a malformed value: the field
+// is rejected, as it is for null, and an earlier value of it does not stand.
+static void testContainerAtScalarField() {
+    static const char* const FIELDS[][2] = {
+        {"command", "\"push_status\""}, {"gcode_state", "\"RUNNING\""}, {"layer_num", "1"}, {"total_layer_num", "1"},
+        {"mc_percent", "1"}, {"subtask_name", "\"n\""}, {"result", "\"SUCCESS\""}, {"url", "\"u\""}, {"param", "\"p\""},
+        {"md5", "\"0123456789abcdef0123456789abcdef\""}, {"plate_idx", "1"}, {"use_ams", "true"},
+    };
+    for (const auto& field : FIELDS) {
+        for (const char* box : {"{}", "[]", "{\"a\":[1]}"}) {
+            const std::string f = std::string("\"") + field[0] + "\":";
+            const bool ok = parse(printMsg(f + field[1] + "," + f + box)) && report.fieldsRejected == 1 && report.usable() &&
+                            !report.hasCommand && !report.hasGcodeState && !report.hasLayerNum && !report.hasTotalLayers &&
+                            !report.hasPercent && !report.hasSubtaskName && !report.hasResult && !report.project.hasUrl &&
+                            !report.project.hasParam && !report.project.hasMd5 && !report.project.hasPlateIndex &&
+                            !report.project.hasUseAms;
+            CHECK(ok, (std::string("a container at ") + field[0] + " is rejected: " + box).c_str());
+        }
+    }
+    CHECK(parse(printMsg("\"command\":\"project_file\",\"result\":\"SUCCESS\",\"result\":{}")) && report.hasCommand &&
+          !report.hasResult && report.fieldsRejected == 1,
+          "result SUCCESS followed by result {} leaves no result");
+    CHECK(parse(printMsg("\"ams\":{\"tray_exist_bits\":\"3\",\"tray_exist_bits\":[]}")) && !report.hasTrayExistBits &&
+          report.trayExistBits == 0 && report.fieldsRejected == 1,
+          "tray_exist_bits");
+    CHECK(parse(amsMsg("{\"id\":{},\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\"}]}")) && report.unitCount == 0 &&
+          report.unitsDropped == 1 && report.fieldsRejected == 1,
+          "a unit id");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_type\":{},\"tray_color\":\"112233FF\","
+                       "\"tray_color\":[],\"tray_info_idx\":\"GFA00\",\"tray_info_idx\":{},\"state\":3,\"state\":[0],\"remain\":5,"
+                       "\"remain\":{\"a\":1}}]}")) &&
+          report.unitCount == 1 && report.units[0].slotCount == 1 && report.units[0].slots[0].bare() &&
+          !report.units[0].slots[0].hasState && !report.units[0].slots[0].loaded && report.fieldsRejected == 5,
+          "the fields of a slot");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":{},\"tray_type\":\"PLA\"}]}")) && report.units[0].slotCount == 0 &&
+          report.slotsDropped == 1 && report.fieldsRejected == 1,
+          "a slot id");
+    CHECK(parse(deviceMsg("\"extruder\":{\"info\":[{\"snow\":2,\"snow\":{}}]}")) && !report.hasSourceId && report.fieldsRejected == 1,
+          "snow");
+    CHECK(parse(printMsg("\"ams_mapping\":[1,[4],{},4]")) && report.project.filamentCount == 4 &&
+          feeds(report.project.filamentSlots[0], 0, 1) && !report.project.filamentSlots[1].valid &&
+          !report.project.filamentSlots[2].valid && feeds(report.project.filamentSlots[3], 1, 0) && report.fieldsRejected == 2,
+          "an entry of ams_mapping");
+    CHECK(parse(printMsg("\"ams_mapping2\":[{\"ams_id\":{},\"slot_id\":1},{\"ams_id\":0,\"slot_id\":[]},{\"ams_id\":0,\"slot_id\":2}]")) &&
+          report.project.filamentCount == 3 && !report.project.filamentSlots[0].valid && !report.project.filamentSlots[1].valid &&
+          feeds(report.project.filamentSlots[2], 0, 2) && report.fieldsRejected == 2,
+          "ams_id and slot_id of ams_mapping2");
+    CHECK(parse(printMsg("\"ams_mapping\":[1],\"ams_mapping2\":[{\"ams_id\":0,\"slot_id\":3}],\"ams\":{\"ams\":[{\"id\":\"0\","
+                         "\"tray\":[{\"id\":\"1\",\"tray_type\":\"PLA\"}]}]},\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]}}")) &&
+          report.fieldsRejected == 0 && report.project.filamentCount == 1 && feeds(report.project.filamentSlots[0], 0, 3) &&
+          report.unitCount == 1 && report.units[0].slots[0].loaded && report.hasSourceId,
+          "the lists and the objects that hold fields are not rejected");
+}
+
+// The report sits between guard bytes: a write outside it shows up there.
+struct GuardedReport {
+    unsigned char before[1024];
+    BambuReport report;
+    unsigned char after[64];
+};
+
+static bool guardsIntact(const GuardedReport& g) {
+    for (unsigned char b : g.before) if (b != 0xA5) return false;
+    for (unsigned char b : g.after) if (b != 0xA5) return false;
+    return true;
+}
+
+static void testTrayListWithoutUnit() {
+    static GuardedReport g;
+    memset(&g, 0xA5, sizeof(g));
+    BambuReportParser parser;
+    const std::string replaced = printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}],\"ams\":[],"
+                                          "\"ams\":{\"x\":{\"tray\":[{\"id\":\"2\"}]}}}");
+    parser.begin(&g.report);
+    parser.feed(replaced.data(), replaced.size());
+    CHECK(parser.finish() && g.report.unitCount == 0 && guardsIntact(g),
+          "a tray list under an object-shaped unit level, after the unit list was replaced, writes nowhere");
+
+    const std::string unit = amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}");
+    const std::string objectShaped = printMsg("\"ams\":{\"ams\":{\"x\":{\"tray\":[{\"id\":\"2\"}]}}}");
+    parser.begin(&g.report);
+    parser.feed(unit.data(), unit.size());
+    parser.finish();
+    parser.begin(&g.report);
+    parser.feed(objectShaped.data(), objectShaped.size());
+    CHECK(parser.finish() && g.report.unitCount == 0 && guardsIntact(g),
+          "nor in the message after one that had a unit");
+
+    parser.begin(&g.report);
+    const std::string twice = amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}],\"tray\":[{\"id\":\"3\"}]}");
+    parser.feed(twice.data(), twice.size());
+    CHECK(parser.finish() && g.report.unitCount == 1 && g.report.units[0].slotCount == 1 && g.report.units[0].slots[0].index == 3 &&
+          guardsIntact(g),
+          "a second tray list under a live unit still replaces the first");
+}
+
 static void testReuse() {
     static BambuReport fresh;
     static BambuReport reused;
@@ -983,6 +1117,10 @@ int main() {
     testFilamentMap();
     testProjectFields();
     testReuse();
+    testTooDeepToCheck();
+    testRejectedReplacement();
+    testContainerAtScalarField();
+    testTrayListWithoutUnit();
     printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;
 }

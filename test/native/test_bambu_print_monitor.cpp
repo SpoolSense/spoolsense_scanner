@@ -187,7 +187,7 @@ static void testRealPrint() {
 
     const std::string flicker = replaced(readFixture("status_finished_idle.json"), "Test+Model", "Old+Model");
     CHECK(flicker.find("\"subtask_name\":\"Old+Model\"") != std::string::npos &&
-          is(play(send(m, flicker)), NOTHING),
+          is(play(send(m, flicker)), NOTHING) && lastAccepted,
           "the old job's name, FINISH and layer 111 coming back raise nothing");
     CHECK(m.jobPending() && strcmp(m.job().subtaskName, "Test+Model") == 0, "the job is still waiting, under its own name");
 
@@ -257,10 +257,14 @@ static void testSpoolOutAndBack() {
 static void testPresenceByBits() {
     BambuPrintMonitor m(&onEvent, &seen);
     sendFile(m, "spool_back_settled.json");
-    CHECK(is(send(m, bits("fe000000005")), {"Out(0,1)"}) && shows(m, 0, 1) == "absent/bit/PLA",
-          "the bits alone, with no tray listed: the spool is out, the description stands");
-    CHECK(is(send(m, bits("fe000000005")), NOTHING) && is(send(m, bits("FE000000007")), {"In(0,1)"}) && shows(m, 0, 1) == "present/bit/PLA",
-          "and back in");
+    CHECK(is(send(m, bits("fe000000005")), {"Out(0,1)", "Tray(0,1)"}) && shows(m, 0, 1) == "absent/bit/undescribed" &&
+          !m.findTray(0, 1)->hasColor && m.findTray(0, 1)->color == 0 && lastEvent.type == BambuPrintEventType::TrayChanged,
+          "the bits alone, with no tray listed: the spool is out and takes its description with it");
+    CHECK(is(send(m, bits("fe000000005")), NOTHING) && is(send(m, bits("FE000000007")), {"In(0,1)"}) &&
+          shows(m, 0, 1) == "present/bit/undescribed" && !lastEvent.tray->loaded && !lastEvent.tray->hasColor,
+          "and back in: present, not described until the AMS has read it");
+    CHECK(is(send(m, tray(0, "\"id\":\"1\",\"tray_type\":\"PLA\"")), {"Tray(0,1)"}) && shows(m, 0, 1) == "present/bit/PLA",
+          "the AMS reads it");
     CHECK(is(send(m, tray(0, "\"id\":\"1\",\"state\":0")), NOTHING) && is(send(m, tray(0, "\"id\":\"1\"")), NOTHING) &&
           shows(m, 0, 1) == "present/bit/PLA",
           "a tray that goes by its bit is not emptied by a bare slot in a report without the bits");
@@ -273,9 +277,11 @@ static void testPresenceByBits() {
           is(send(m, msg("\"ams\":{\"tray_exist_bits\":0}")), NOTHING) && shows(m, 0, 1) == "present/bit/PETG" &&
           shows(m, 33, 6) == "present/bit/ABS",
           "bits that cannot be read are no bits: presence stays");
-    CHECK(is(send(m, bits("0")), {"Out(0,0)", "Out(0,1)", "Out(0,2)", "Out(33,0)", "Out(33,1)", "Out(33,2)", "Out(33,3)", "Out(33,4)",
-                                  "Out(33,5)", "Out(33,6)"}) && shows(m, 33, 6) == "absent/bit/ABS",
-          "all bits clear: every spool is out, in the order the trays are known");
+    CHECK(is(send(m, bits("0")), {"Out(0,0)", "Tray(0,0)", "Out(0,1)", "Tray(0,1)", "Out(0,2)", "Tray(0,2)", "Out(33,0)", "Out(33,1)",
+                                  "Tray(33,1)", "Out(33,2)", "Tray(33,2)", "Out(33,3)", "Tray(33,3)", "Out(33,4)", "Tray(33,4)",
+                                  "Out(33,5)", "Tray(33,5)", "Out(33,6)", "Tray(33,6)"}) &&
+          shows(m, 33, 6) == "absent/bit/undescribed",
+          "all bits clear: every spool is out, in the order the trays are known; the described ones lose their description");
     CHECK(is(send(m, bits("80000000008")), {"In(0,3)", "In(33,6)"}) && shows(m, 0, 3) == "present/bit/undescribed",
           "bit 3 is unit 0 slot 3 and bit 43 is unit 33 slot 6");
     CHECK(is(send(m, bits("FFFFF01FFFFF0000")), {"Out(0,3)", "Out(33,6)"}), "bits of slots that are not known raise nothing");
@@ -294,9 +300,27 @@ static void testPresenceByBits() {
     }
     CHECK(units.findTray(1, 0)->flatIndex == 4 && units.findTray(3, 3)->flatIndex == 15 && units.findTray(2, 1)->flatIndex == 9,
           "units 1 to 3 follow unit 0, four bits each");
-    CHECK(is(send(units, bits("8210")), NOTHING) && is(send(units, bits("8010")), {"Out(2,1)"}) &&
-          is(send(units, bits("0210")), {"Out(3,3)", "In(2,1)"}) && is(send(units, bits("200")), {"Out(1,0)"}),
+    CHECK(is(send(units, bits("8210")), NOTHING) && is(send(units, bits("8010")), {"Out(2,1)", "Tray(2,1)"}) &&
+          is(send(units, bits("0210")), {"Out(3,3)", "Tray(3,3)", "In(2,1)"}) && is(send(units, bits("200")), {"Out(1,0)", "Tray(1,0)"}),
           "bit 4 is unit 1 slot 0, bit 9 unit 2 slot 1, bit 15 unit 3 slot 3");
+}
+
+static void testBitOnlyRemoval() {
+    BambuPrintMonitor m(&onEvent, &seen);
+    send(m, trayWithBits(0, "\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_color\":\"112233FF\"", "2"));
+    CHECK(shows(m, 0, 1) == "present/bit/PLA" && m.findTray(0, 1)->hasColor, "PLA in unit 0 slot 1, by its bit");
+    CHECK(is(send(m, tray(0, "\"id\":\"2\",\"tray_type\":\"PETG\"")), NOTHING) && shows(m, 0, 1) == "present/bit/PLA",
+          "a report without bits leaves the description alone");
+    CHECK(is(send(m, trayWithBits(0, "\"id\":\"1\",\"tray_type\":\"ABS\"", "0")), {"Out(0,1)", "Tray(0,1)"}) &&
+          shows(m, 0, 1) == "absent/bit/ABS",
+          "a type in the same report as the clear bit wins");
+    send(m, trayWithBits(0, "\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_color\":\"112233FF\"", "2"));
+    CHECK(is(send(m, bits("0")), {"Out(0,1)", "Tray(0,1)"}) && shows(m, 0, 1) == "absent/bit/undescribed" &&
+          lastEvent.type == BambuPrintEventType::TrayChanged && !lastEvent.tray->loaded && !lastEvent.tray->hasColor,
+          "a clear bit alone: removed, then undescribed");
+    CHECK(is(send(m, bits("2")), {"In(0,1)"}) && shows(m, 0, 1) == "present/bit/undescribed" && !lastEvent.tray->hasColor &&
+          lastEvent.tray->type[0] == '\0',
+          "the next spool goes in undescribed, with nothing of the one before");
 }
 
 static void testPresenceWithoutBits() {
@@ -314,6 +338,11 @@ static void testPresenceWithoutBits() {
           "and the type coming back is the spool coming back");
     CHECK(is(send(m, tray(0, "\"id\":\"2\"")), NOTHING) && shows(m, 0, 2) == "absent/type/undescribed",
           "an undescribed slot seen for the first time counts as empty");
+    send(m, tray(0, "\"id\":\"5\",\"tray_type\":\"PLA\",\"tray_color\":\"112233FF\""));
+    CHECK(is(send(m, tray(0, "\"id\":\"5\",\"tray_type\":\"\"")), {"Out(0,5)", "Tray(0,5)"}) &&
+          is(send(m, tray(0, "\"id\":\"5\",\"tray_type\":\"PETG\"")), {"In(0,5)", "Tray(0,5)"}) &&
+          !lastEvent.tray->hasColor && lastEvent.tray->color == 0,
+          "a spool taken out leaves no colour for the one put in after it");
 
     CHECK(is(send(m, bits("4")), NOTHING) && shows(m, 0, 2) == "present/bit/undescribed" && shows(m, 0, 1) == "absent/bit/ABS",
           "the first bits a tray gets only correct it: no event, in either direction");
@@ -451,7 +480,7 @@ static void testJobStart() {
     CHECK(is(send(m, msg("\"command\":\"project_file\",\"url\":\"ftp://x\"")), NOTHING), "nor one without a result");
     CHECK(is(send(m, msg("\"command\":\"push_status\",\"result\":\"SUCCESS\",\"url\":\"ftp://x\"")), NOTHING) &&
           is(send(m, msg("\"result\":\"SUCCESS\",\"url\":\"ftp://x\"")), NOTHING) &&
-          is(send(m, readFixture("ams_filament_setting.json")), NOTHING),
+          is(send(m, readFixture("ams_filament_setting.json")), NOTHING) && lastAccepted,
           "nor another command that succeeded");
     CHECK(is(send(m, project("ftp://lower", "success")), {"Started"}) && strcmp(m.job().project.url, "ftp://lower") == 0,
           "result is accepted in lower case");
@@ -464,6 +493,10 @@ static void testJobStart() {
     CHECK(is(send(m, "{\"print\":{\"gcode_state\":\"RUNNING\",\"layer_num\":5}"), NOTHING) && !lastAccepted &&
           m.state() == BambuGcodeState::Unknown && m.jobPending(),
           "a message that did not scan is ignored whole");
+    const std::string deep = std::string(BambuJsonScan::MAX_DEPTH, '[') + "[@]" + std::string(BambuJsonScan::MAX_DEPTH, ']');
+    CHECK(is(send(m, msg("\"zz\":" + deep + ",\"gcode_state\":\"RUNNING\",\"layer_num\":5")), NOTHING) && !lastAccepted &&
+          m.state() == BambuGcodeState::Unknown,
+          "so is a message with a part too deep to check");
 
     send(m, stateLayer("RUNNING", 1));
     send(m, layer(2));
@@ -554,6 +587,13 @@ static void testTrays() {
     CHECK(is(send(m, tray(0, "\"id\":\"3\",\"tray_type\":\"TPU\",\"tray_color\":\"00FF00FF\"")), {"Tray(0,3)"}) &&
           m.findTray(0, 3)->hasColor && m.findTray(0, 3)->color == 0x00FF00FF,
           "a colour becoming known is a change");
+    CHECK(is(send(m, tray(0, "\"id\":\"3\",\"tray_type\":\"\"")), {"Tray(0,3)"}) && !m.findTray(0, 3)->hasColor &&
+          m.findTray(0, 3)->color == 0 &&
+          is(send(m, tray(0, "\"id\":\"3\",\"tray_type\":\"PETG\"")), {"Tray(0,3)"}) && !lastEvent.tray->hasColor,
+          "an emptied slot loses its colour too: the next spool does not get it");
+    CHECK(is(send(m, tray(0, "\"id\":\"3\",\"tray_color\":\"00000000\"")), {"Tray(0,3)"}) && lastEvent.tray->hasColor &&
+          lastEvent.tray->color == 0 && is(send(m, tray(0, "\"id\":\"3\",\"tray_color\":\"00000000\"")), NOTHING),
+          "a colour of 00000000 becoming known is a change, once");
     CHECK(is(send(m, tray(33, "\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_color\":\"FFF144FF\"")), NOTHING) &&
           is(send(m, tray(33, "\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_color\":\"FFF144FE\"")), {"Tray(33,1)"}),
           "the unit is part of a tray's name");
@@ -725,6 +765,7 @@ int main() {
     testRealPrint();
     testSpoolOutAndBack();
     testPresenceByBits();
+    testBitOnlyRemoval();
     testPresenceWithoutBits();
     testSecondPrint();
     testStoppedPrint();

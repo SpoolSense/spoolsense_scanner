@@ -31,7 +31,8 @@
 //
 // Limits: a container nested deeper than MAX_DEPTH is skipped, not refused.
 // Its brackets and strings are followed so the scan stays in step, but nothing
-// in it is reported and nothing in it is checked. Only a subtree that goes
+// in it is reported and nothing in it is checked; skipped() tells, so a
+// caller can refuse to vouch for such a document. Only a subtree that goes
 // MAX_SKIP levels deeper still is refused. Array indexes stop counting at
 // INDEX_MAX. The key table holds fewer than 65535 names, none longer than
 // KEY_MAX.
@@ -97,6 +98,7 @@ public:
         error_ = BambuJsonError::None;
         offset_ = 0;
         depth_ = 0;
+        skipped_ = false;
     }
 
     // False once the document has failed; the rest of the input is ignored.
@@ -120,6 +122,9 @@ public:
     BambuJsonError error() const { return error_; }
     // Where the document went wrong, counted in bytes from its start.
     size_t errorOffset() const { return offset_; }
+
+    // A subtree went past MAX_DEPTH: it was skipped and its bytes were not checked.
+    bool skipped() const { return skipped_; }
 
     size_t depth() const { return depth_; }
     bool isArray(size_t level) const { return level < depth_ && ((arrays_ >> level) & 1u) != 0; }
@@ -179,6 +184,7 @@ private:
     uint32_t arrays_ = 0;            // bit per level: set when the level is an array
     uint16_t path_[MAX_DEPTH] = {};  // per level: key id, or index of the current element
     uint16_t skipDepth_ = 0;         // containers open beyond MAX_DEPTH
+    bool skipped_ = false;
 
     size_t valueLen_ = 0;
     bool truncated_ = false;
@@ -284,6 +290,7 @@ private:
 
     void open(bool array) {
         if (depth_ == MAX_DEPTH) {
+            skipped_ = true;
             skipDepth_ = 1;
             state_ = State::Skip;
             return;

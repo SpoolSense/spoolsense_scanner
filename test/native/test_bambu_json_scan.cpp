@@ -29,8 +29,10 @@ struct Result {
     bool fedOk = false;
     Error error = Error::None;
     size_t offset = 0;
+    bool skipped = false;
     bool operator==(const Result& o) const {
-        return values == o.values && ok == o.ok && fedOk == o.fedOk && error == o.error && offset == o.offset;
+        return values == o.values && ok == o.ok && fedOk == o.fedOk && error == o.error && offset == o.offset &&
+               skipped == o.skipped;
     }
 };
 
@@ -84,6 +86,7 @@ static Result scanChunked(const std::string& doc, size_t chunk, size_t capacity)
     r.ok = scan.finish();
     r.error = scan.error();
     r.offset = scan.errorOffset();
+    r.skipped = scan.skipped();
     if (r.ok != scan.done() || r.ok == scan.failed()) callbackFaults++;
     return r;
 }
@@ -322,6 +325,11 @@ static void testDepth() {
           "after a skipped subtree the scan is back in step");
 
     CHECK(gives(nested(max, "[@ nonsense : , tru \x01]"), ""), "what is inside a skipped subtree is not checked");
+    CHECK(!scan(nested(max, "1")).skipped && scan(nested(max, "[]")).skipped && scan(nested(max, "[@]")).skipped &&
+          scan(nested(max + 1, "")).skipped && scan("{\"b\":" + objects + "[1]" + closing + ",\"a\":2}").skipped,
+          "skipped() tells a document that had a subtree skipped, checked or not");
+    CHECK(!scan(nested(max, "1") + "x").skipped && !scan(nested(max - 1, "[1],[2]")).skipped,
+          "and stays false for a document that stayed within MAX_DEPTH");
     CHECK(fails(nested(max, "[\"]"), Error::Incomplete), "an open string in a skipped subtree swallows the rest");
     CHECK(fails(std::string(max + 3, '[') + std::string(max + 2, ']'), Error::Incomplete),
           "a skipped subtree still has to close");
@@ -459,7 +467,8 @@ static void testStateAndReuse() {
     scan.reset();
     scan.feed(nested(BambuJsonScan::MAX_DEPTH + 3, "").c_str(), BambuJsonScan::MAX_DEPTH + 5);
     scan.reset();
-    CHECK(scan.feed("[1]", 3) && scan.finish() && values == "[0]=n:1|", "reset() in the middle of a skipped subtree");
+    CHECK(scan.feed("[1]", 3) && scan.finish() && values == "[0]=n:1|" && !scan.skipped(),
+          "reset() in the middle of a skipped subtree, and it forgets the skip");
 
     values.clear();
     scan.reset();
