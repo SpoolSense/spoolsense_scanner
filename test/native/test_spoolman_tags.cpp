@@ -666,20 +666,23 @@ static void testSyncDecisions() {
     printf("-- pure helpers behind the user pick and the archive fallback\n");
     {
         PendingPick p;
-        int32_t id; uint32_t age;
-        CHECK(takePendingPick(p, 1000, 120000, id, age) == PickTake::None, "K1 takePendingPick: nothing armed");
+        int32_t id; uint32_t age, gen;
+        CHECK(takePendingPick(p, 1000, 120000, id, age, gen) == PickTake::None, "K1 takePendingPick: nothing armed");
         p.spoolId = 20; p.setAt = 1000;
-        CHECK(takePendingPick(p, 5000, 120000, id, age) == PickTake::Take && id == 20 && age == 4000 &&
+        CHECK(takePendingPick(p, 5000, 120000, id, age, gen) == PickTake::Take && id == 20 && age == 4000 &&
               p.spoolId == -1, "K1 takePendingPick: fresh pick taken and cleared");
         p.spoolId = 20; p.setAt = 1000;
-        CHECK(takePendingPick(p, 1000 + 120000, 120000, id, age) == PickTake::Expired && id == 20 &&
+        CHECK(takePendingPick(p, 1000 + 120000, 120000, id, age, gen) == PickTake::Expired && id == 20 &&
               p.spoolId == -1, "K1 takePendingPick: expired pick cleared, not taken");
         p.spoolId = 20; p.setAt = 1000;          // old pick
         p.spoolId = 30; p.setAt = 200000;        // replaced as a unit
-        CHECK(takePendingPick(p, 200500, 120000, id, age) == PickTake::Take && id == 30 && age == 500,
+        CHECK(takePendingPick(p, 200500, 120000, id, age, gen) == PickTake::Take && id == 30 && age == 500,
               "K1 takePendingPick: a new pick is judged by its own time");
+        p.spoolId = 20; p.setAt = 10; p.gen = 7;
+        CHECK(takePendingPick(p, 20, 120000, id, age, gen) == PickTake::Take && gen == 7 && p.gen == 0,
+              "K1 takePendingPick: reports the pick's number and clears it");
         p.spoolId = 20; p.setAt = 0xFFFFF000u;
-        CHECK(takePendingPick(p, 0x00000100u, 120000, id, age) == PickTake::Take,
+        CHECK(takePendingPick(p, 0x00000100u, 120000, id, age, gen) == PickTake::Take,
               "K1 takePendingPick: millis() wrap");
     }
     using U = UserPickResult;
@@ -723,6 +726,25 @@ static void testSyncDecisions() {
     CHECK(archiveOutcome(false, -1) == A::Unknown, "K7 archiveOutcome: PATCH failed, unreadable -> Unknown");
 }
 
+static void testPickPhase() {
+    printf("-- pickPhase: which pick the link UI reports\n");
+    using Ph = PickPhase;
+    CHECK(pickPhase(false, false, 0, 0, 0, false) == Ph::Idle, "G1 nothing ever set: idle");
+    CHECK(pickPhase(true, true, 1, 0, 0, false) == Ph::Armed, "G2 waiting inside the window: armed");
+    CHECK(pickPhase(true, false, 1, 0, 0, false) == Ph::Expired, "G2 waiting past the window: expired");
+    CHECK(pickPhase(false, false, 1, 1, 0, false) == Ph::Linking, "G3 taken, no result yet: linking");
+    CHECK(pickPhase(false, false, 1, 1, 1, true) == Ph::Done, "G3 result for this pick: done");
+    // The finding: pick 1 succeeded, the same spool is picked again (2)
+    CHECK(pickPhase(true, true, 2, 1, 1, true) == Ph::Armed, "G4 second pick armed: armed, not pick 1's result");
+    CHECK(pickPhase(false, false, 2, 2, 1, true) == Ph::Linking,
+          "G4 second pick taken: linking, pick 1's success is not reported");
+    CHECK(pickPhase(false, false, 2, 2, 2, true) == Ph::Done, "G4 second pick's own result: done");
+    CHECK(pickPhase(false, false, 2, 1, 1, true) == Ph::Idle, "G5 second pick expired unused: idle, not pick 1's result");
+    CHECK(pickPhase(false, false, 1, 1, 1, false) == Ph::Idle, "G6 stale result: idle");
+    CHECK(nextPickGen(0) == 1 && nextPickGen(41) == 42 && nextPickGen(0xFFFFFFFFu) == 1,
+          "G7 nextPickGen never returns 0, also across a wrap");
+}
+
 int main() {
     printf("=== Spoolman native tag tests ===\n");
     testNormalize();
@@ -735,6 +757,7 @@ int main() {
     testPre027Server();
     testBadUid();
     testSyncDecisions();
+    testPickPhase();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

@@ -468,8 +468,9 @@ async function linkTagOnly(spoolId) {
   spoolId = Number(spoolId);
   if (!isFinite(spoolId) || spoolId <= 0) return;
   var status = document.getElementById('linkOnlyStatus');
+  var armed = null;
   try {
-    await api('/api/spoolman/pending-link', {
+    armed = await api('/api/spoolman/pending-link', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({spool_id: spoolId})
@@ -479,11 +480,13 @@ async function linkTagOnly(spoolId) {
     return;
   }
   _selectedSpoolId = -1;  // consumed by this flow — do not re-arm on Write Tag
+  // gen ties the result to this pick, never to an earlier one for the same spool
+  var gen = armed.gen;
   var deadline = Date.now() + 135000;
   while (Date.now() < deadline) {
     var st = null;
     try { st = await api('/api/spoolman/pending-link'); } catch (e) {}
-    if (st && st.state === 'consumed' && st.spool_id === spoolId) {
+    if (st && st.state === 'consumed' && st.spool_id === spoolId && (gen === undefined || st.gen === gen)) {
       if (status) status.textContent = st.link_ok
         ? ('\u2713 Tag ' + (st.uid || '') + ' linked to spool #' + spoolId + '.')
         : ('\u2717 Link failed \u2014 Spoolman rejected the update. Try again.');
@@ -494,8 +497,10 @@ async function linkTagOnly(spoolId) {
       return;
     }
     var secs = st && st.remaining_ms ? Math.ceil(st.remaining_ms / 1000) : Math.ceil((deadline - Date.now()) / 1000);
-    if (status) status.textContent = 'Place the tag on the reader now (' + secs + 's). '
-      + 'If it\u2019s already sitting there, lift it off and set it back down.';
+    if (status) status.textContent = (st && st.state === 'linking' && st.gen === gen)
+      ? 'Linking the tag in Spoolman\u2026'
+      : ('Place the tag on the reader now (' + secs + 's). '
+         + 'If it\u2019s already sitting there, lift it off and set it back down.');
     await sleep(1000);
   }
   if (status) status.textContent = 'Link window expired \u2014 select the spool and try again.';

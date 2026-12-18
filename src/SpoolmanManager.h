@@ -65,15 +65,18 @@ public:
     void invalidateCachedSpoolmanId(const char* spoolId);
     // Pre-emptively link the next detected tag to an existing spool instead of auto-creating.
     // Set before write flow starts; consumed on first tag sync within PENDING_LINK_TIMEOUT_MS.
-    void setPendingLink(int32_t spoolId);
+    // Returns the pick's number, which the status reports alongside its result.
+    uint32_t setPendingLink(int32_t spoolId);
 
     // Pending-link state machine for the web UI's link-only flow. Distinguishes
     // a link consumed by a sync (with the actual PATCH outcome and the tag that
     // took it) from one that expired unconsumed — the UI must never claim
     // "linked" on an expiry or a failed PATCH.
-    enum class PendingLinkState : uint8_t { Idle, Armed, Consumed, Expired };
+    // Linking: a sync took the pick and has not recorded its result yet.
+    enum class PendingLinkState : uint8_t { Idle, Armed, Consumed, Expired, Linking };
     struct PendingLinkStatus {
         PendingLinkState state = PendingLinkState::Idle;
+        uint32_t gen = 0;           // number of the newest pick; results are for that pick only
         int32_t spoolId = -1;       // armed target, or consumed link's spool
         uint32_t remainingMs = 0;   // Armed only
         bool linkOk = false;        // Consumed only: did the nfc_id PATCH succeed
@@ -224,7 +227,9 @@ private:
     std::atomic<uint8_t> nativeTagSupport_{static_cast<uint8_t>(NativeTagSupport::Unknown)};
 
     PendingPick pendingPick_;
-    portMUX_TYPE pendingPickMux_ = portMUX_INITIALIZER_UNLOCKED;
+    uint32_t pickGen_ = 0;       // newest pick set
+    uint32_t pickTakenGen_ = 0;  // newest pick a sync took
+    portMUX_TYPE pendingPickMux_ = portMUX_INITIALIZER_UNLOCKED;  // guards the three above
 
     // Outcome of the most recent consumed link — written by the sync task,
     // read by the web task; guarded by cacheMutex_ (multi-field consistency)
@@ -233,9 +238,10 @@ private:
         bool ok = false;
         uint32_t atMs = 0;
         char uid[17] = {0};
+        uint32_t gen = 0;  // the pick this result belongs to
     };
     LinkResult lastLinkResult_;
-    void recordLinkResult(int32_t spoolId, bool ok, const char* uid);
+    void recordLinkResult(int32_t spoolId, bool ok, const char* uid, uint32_t gen);
 
     bool spoolCacheEnsureAllocated();
     bool parseSpoolCacheStream();  // caller holds httpMutex_ and cacheMutex_

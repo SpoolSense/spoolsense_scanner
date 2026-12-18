@@ -860,13 +860,15 @@ void WebServerManager::handleApiSpoolmanPendingLink() {
             case SpoolmanManager::PendingLinkState::Armed:    stateStr = "armed"; break;
             case SpoolmanManager::PendingLinkState::Consumed: stateStr = "consumed"; break;
             case SpoolmanManager::PendingLinkState::Expired:  stateStr = "expired"; break;
+            case SpoolmanManager::PendingLinkState::Linking:  stateStr = "linking"; break;
             default: break;
         }
-        char body[160];
+        char body[192];
         snprintf(body, sizeof(body),
-                 "{\"state\":\"%s\",\"spool_id\":%ld,\"remaining_ms\":%lu,\"link_ok\":%s,\"uid\":\"%s\"}",
+                 "{\"state\":\"%s\",\"spool_id\":%ld,\"remaining_ms\":%lu,\"link_ok\":%s,\"uid\":\"%s\","
+                 "\"gen\":%lu}",
                  stateStr, (long)st.spoolId, (unsigned long)st.remainingMs,
-                 st.linkOk ? "true" : "false", st.uid);
+                 st.linkOk ? "true" : "false", st.uid, (unsigned long)st.gen);
         _server.send(200, "application/json", body);
         return;
     }
@@ -883,9 +885,11 @@ void WebServerManager::handleApiSpoolmanPendingLink() {
         return;
     }
 
-    SpoolmanManager::getInstance().setPendingLink(spoolId);
+    const uint32_t gen = SpoolmanManager::getInstance().setPendingLink(spoolId);
     Serial.printf("WebServerManager: Pending link set for spool %d\n", spoolId);
-    _server.send(200, "application/json", "{\"success\":true}");
+    char body[48];
+    snprintf(body, sizeof(body), "{\"success\":true,\"gen\":%lu}", (unsigned long)gen);
+    _server.send(200, "application/json", body);
 }
 
 // --- Self-test wizard (#253) ---------------------------------------------

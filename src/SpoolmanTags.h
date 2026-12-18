@@ -183,23 +183,45 @@ inline bool nativeTagLinkSettled(NativeTagResult r) {
     return r == NativeTagResult::Linked || r == NativeTagResult::LeftAlone || r == NativeTagResult::Skipped;
 }
 
-// The user's pick for the next tag. Set and taken as one unit.
+// The user's pick for the next tag. Set and taken as one unit. gen numbers
+// each pick, so a result is only ever reported for the pick it belongs to.
 struct PendingPick {
     int32_t spoolId = -1;
     uint32_t setAt = 0;
+    uint32_t gen = 0;
 };
+
+// Next pick number; 0 stays "no pick yet", also across a wrap.
+inline uint32_t nextPickGen(uint32_t gen) { return gen + 1 == 0 ? 1 : gen + 1; }
 
 enum class PickTake : uint8_t { None, Expired, Take };
 
-// Takes the pick: clears it and reports its spool and age. Expired picks are
-// cleared too. Call with the pick's lock held.
+// Takes the pick: clears it and reports its spool, age and number. Expired
+// picks are cleared too. Call with the pick's lock held.
 inline PickTake takePendingPick(PendingPick& p, uint32_t now, uint32_t timeoutMs, int32_t& spoolId,
-                                uint32_t& age) {
+                                uint32_t& age, uint32_t& gen) {
     spoolId = p.spoolId;
     age = now - p.setAt;
+    gen = p.gen;
     if (p.spoolId <= 0) return PickTake::None;
     p = PendingPick();
     return age < timeoutMs ? PickTake::Take : PickTake::Expired;
+}
+
+enum class PickPhase : uint8_t { Idle, Armed, Expired, Linking, Done };
+
+// What the link UI sees for the newest pick (newestGen, 0 = none set yet).
+// armed/armedFresh: it still waits, inside its window or not. takenGen: the
+// newest pick a sync took. resultGen/resultFresh: the pick the last recorded
+// result belongs to, and whether that result is recent. An older pick's
+// result is never reported as the newest one's.
+inline PickPhase pickPhase(bool armed, bool armedFresh, uint32_t newestGen, uint32_t takenGen,
+                           uint32_t resultGen, bool resultFresh) {
+    if (armed) return armedFresh ? PickPhase::Armed : PickPhase::Expired;
+    if (newestGen == 0) return PickPhase::Idle;
+    if (resultGen == newestGen) return resultFresh ? PickPhase::Done : PickPhase::Idle;
+    if (takenGen == newestGen) return PickPhase::Linking;
+    return PickPhase::Idle;
 }
 
 enum class UserPickResult : uint8_t { StampFailed, Linked, TagNotMoved };

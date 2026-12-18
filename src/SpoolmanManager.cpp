@@ -11,6 +11,7 @@
 #include "JsonPullValues.h"
 #include "SpoolListWalker.h"
 #include "SpoolmanTagLink.h"
+#include "SpoolmanPickStamp.h"
 
 #include <Arduino.h>
 #ifndef NATIVE_TEST
@@ -1514,15 +1515,19 @@ bool SpoolmanManager::lookupSpoolByUid(const char* uid, SpoolDetails& outDetails
     return ok;
 }
 
-void SpoolmanManager::setPendingLink(int32_t spoolId) {
-    // Id and time are set and taken as one unit, so a sync never judges a
-    // new pick by an old pick's time.
+uint32_t SpoolmanManager::setPendingLink(int32_t spoolId) {
+    // Id, time and number are set and taken as one unit, so a sync never
+    // judges a new pick by an old pick's time.
     const uint32_t now = millis();
     portENTER_CRITICAL(&pendingPickMux_);
+    pickGen_ = nextPickGen(pickGen_);
+    const uint32_t gen = pickGen_;
     pendingPick_.spoolId = spoolId;
     pendingPick_.setAt = now;
+    pendingPick_.gen = gen;
     portEXIT_CRITICAL(&pendingPickMux_);
-    Serial.printf("SpoolmanManager: Pending link set for spool %d\n", spoolId);
+    Serial.printf("SpoolmanManager: Pending link %lu set for spool %d\n", (unsigned long)gen, spoolId);
+    return gen;
 }
 
 int SpoolmanManager::findFilamentNoLock(int vendorId, const char* material,
@@ -1530,8 +1535,9 @@ int SpoolmanManager::findFilamentNoLock(int vendorId, const char* material,
     return streamFindFilament(vendorId, material, colorHex6, name ? name : "");
 }
 
-void SpoolmanManager::recordLinkResult(int32_t spoolId, bool ok, const char* uid) {
+void SpoolmanManager::recordLinkResult(int32_t spoolId, bool ok, const char* uid, uint32_t gen) {
     if (xSemaphoreTake(cacheMutex_, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    lastLinkResult_.gen = gen;
     lastLinkResult_.spoolId = spoolId;
     lastLinkResult_.ok = ok;
     lastLinkResult_.atMs = millis();
@@ -1808,35 +1814,51 @@ void SpoolmanManager::requestSpoolCacheRefresh() {}
 SpoolmanManager::PendingLinkStatus SpoolmanManager::getPendingLinkStatus() {
     PendingLinkStatus st;
     PendingPick pick;
+    uint32_t newestGen, takenGen;
     portENTER_CRITICAL(&pendingPickMux_);
     pick = pendingPick_;
+    newestGen = pickGen_;
+    takenGen = pickTakenGen_;
     portEXIT_CRITICAL(&pendingPickMux_);
-    int32_t id = pick.spoolId;
-    if (id > 0) {
-        uint32_t age = millis() - pick.setAt;
-        if (age < PENDING_LINK_TIMEOUT_MS) {
+    const uint32_t now = millis();
+    const uint32_t age = now - pick.setAt;
+    st.gen = newestGen;
+
+    // The result is reported only while fresh enough for the UI's polling
+    // window to care about (2x the link window)
+    LinkResult result;
+    bool haveResult = false;
+    if (xSemaphoreTake(cacheMutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        result = lastLinkResult_;
+        haveResult = true;
+        xSemaphoreGive(cacheMutex_);
+    }
+    const bool resultFresh = haveResult && result.spoolId > 0 && (now - result.atMs) < (2 * PENDING_LINK_TIMEOUT_MS);
+
+    switch (pickPhase(pick.spoolId > 0, age < PENDING_LINK_TIMEOUT_MS, newestGen, takenGen,
+                      haveResult ? result.gen : 0, resultFresh)) {
+        case PickPhase::Armed:
             st.state = PendingLinkState::Armed;
-            st.spoolId = id;
+            st.spoolId = pick.spoolId;
             st.remainingMs = PENDING_LINK_TIMEOUT_MS - age;
-        } else {
+            break;
+        case PickPhase::Expired:
             // Still stored but past the window — a sync would discard it
             st.state = PendingLinkState::Expired;
-            st.spoolId = id;
-        }
-        return st;
-    }
-    // No armed link: report the most recent consumption if it's fresh enough
-    // for the UI's polling window to care about (2x the link window)
-    if (xSemaphoreTake(cacheMutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (lastLinkResult_.spoolId > 0 &&
-            (millis() - lastLinkResult_.atMs) < (2 * PENDING_LINK_TIMEOUT_MS)) {
+            st.spoolId = pick.spoolId;
+            break;
+        case PickPhase::Linking:
+            st.state = PendingLinkState::Linking;
+            break;
+        case PickPhase::Done:
             st.state = PendingLinkState::Consumed;
-            st.spoolId = lastLinkResult_.spoolId;
-            st.linkOk = lastLinkResult_.ok;
-            strncpy(st.uid, lastLinkResult_.uid, sizeof(st.uid) - 1);
+            st.spoolId = result.spoolId;
+            st.linkOk = result.ok;
+            strncpy(st.uid, result.uid, sizeof(st.uid) - 1);
             st.uid[sizeof(st.uid) - 1] = '\0';
-        }
-        xSemaphoreGive(cacheMutex_);
+            break;
+        case PickPhase::Idle:
+            break;
     }
     return st;
 }
@@ -2217,38 +2239,32 @@ float SpoolmanManager::deductFromSpoolman(const char* rawUid, float grams, bool*
 }
 
 // The durable half of a user pick: extra.nfc_id plus nfc_link="user" on the
-// picked spool (#218). Read-merge-write, since PATCHing extra replaces the
-// whole map; idempotent, so a repeated pick just writes it again.
+// picked spool (#218), built by buildPickStamp from one GET of that spool.
+// Nothing is sent when the spool is archived or unreadable or its extras do
+// not fit. Idempotent, so a repeated pick just writes it again.
 bool SpoolmanManager::stampUserPickNoLock(int32_t spoolId, const char* uid) {
     char patchPath[48];
     snprintf(patchPath, sizeof(patchPath), "/api/v1/spool/%ld", (long)spoolId);
 
     // ArduinoJson 7 documents grow on the heap, which protects SpoolmanSync's
     // measured stack floor of under 2KB.
-    JsonDocument spoolDoc;
     JsonDocument patchDoc;
-    JsonObject patchExtra = patchDoc["extra"].to<JsonObject>();
+    PickStampBuild built;
     {
         String spoolResp;
-        if (httpGet(patchPath, spoolResp) == 200) {
-            DeserializationError mergeErr = deserializeJson(spoolDoc, spoolResp);
-            if (mergeErr == DeserializationError::Ok) {
-                for (JsonPair kv : spoolDoc["extra"].as<JsonObject>()) {
-                    patchExtra[kv.key()] = kv.value();
-                }
-            } else {
-                Serial.printf("SpoolmanManager: Link merge parse failed (%s) — spool %ld extras may be replaced\n",
-                              mergeErr.c_str(), (long)spoolId);
-            }
-        }
+        const bool readOk = httpGet(patchPath, spoolResp) == 200;
+        built = buildPickStamp(readOk, spoolResp.c_str(), spoolResp.length(), uid, patchDoc);
     }
-    char quotedUid[130];
-    snprintf(quotedUid, sizeof(quotedUid), "\"%s\"", uid);
-    patchExtra["nfc_id"] = quotedUid;
-    patchExtra["nfc_link"] = "\"user\"";
+    if (built != PickStampBuild::Ok) {
+        static const char* const why[] = {"", "spool unreadable", "spool archived", "extras too large"};
+        LogBuffer::getInstance().logPrintf("ERROR: Spoolman pick of spool %ld refused: %s, nothing written\n",
+                                           (long)spoolId, why[static_cast<uint8_t>(built)]);
+        return false;
+    }
 
     String patchBody;
     serializeJson(patchDoc, patchBody);
+    patchDoc.clear();
     String patchResp;
     int patchCode = httpPatch(patchPath, patchBody.c_str(), patchResp);
     if (patchCode != 200) {
@@ -2290,9 +2306,11 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
     // before syncing, so the sync does not create a duplicate.
     int32_t linkSpoolId = -1;
     uint32_t linkAge = 0;
+    uint32_t linkGen = 0;
     PickTake take;
     portENTER_CRITICAL(&pendingPickMux_);
-    take = takePendingPick(pendingPick_, millis(), PENDING_LINK_TIMEOUT_MS, linkSpoolId, linkAge);
+    take = takePendingPick(pendingPick_, millis(), PENDING_LINK_TIMEOUT_MS, linkSpoolId, linkAge, linkGen);
+    if (take == PickTake::Take) pickTakenGen_ = linkGen;
     portEXIT_CRITICAL(&pendingPickMux_);
     if (take == PickTake::Expired) {
         Serial.printf("SpoolmanManager: Pending link for spool %d expired (%ums old), discarding\n",
@@ -2306,7 +2324,7 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         const UserPickResult pick = applyUserPick(
             [&]() { return stampUserPickNoLock(linkSpoolId, req.spool_id); },
             [&]() { return linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true); });
-        recordLinkResult(linkSpoolId, pick == UserPickResult::Linked, req.spool_id);
+        recordLinkResult(linkSpoolId, pick == UserPickResult::Linked, req.spool_id, linkGen);
         if (pick != UserPickResult::Linked) {
             // Nothing below may act on a half-done pick: the scan may still
             // resolve to the old native holder. The UI reports the failure
