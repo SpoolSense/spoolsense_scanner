@@ -66,7 +66,12 @@ def main(argv):
     folder = argv[1]
     scale = 2
     if "--scale" in argv:
-        scale = int(argv[argv.index("--scale") + 1])
+        at = argv.index("--scale") + 1
+        text = argv[at] if at < len(argv) else ""
+        if not text.isdigit() or int(text) < 1:
+            print(f"--scale needs a whole number of 1 or more, not {text!r}; nothing converted", file=sys.stderr)
+            return 2
+        scale = int(text)
     count = 0
     for name in sorted(os.listdir(folder)):
         if not name.endswith(".ppm"):

@@ -44,7 +44,8 @@ struct BambuScreenState {
         Idle,       // linked, nothing printing
         Preparing,  // a print started, the scanner is still reading its file
         Printing,
-        Finished,   // the last print ended and was counted
+        Finished,   // the last print ran to the end and was counted
+        Stopped,    // the last print was stopped or cancelled; what it used was counted
     };
 
     Phase phase;

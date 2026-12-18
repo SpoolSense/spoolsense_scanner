@@ -71,6 +71,29 @@ float DeductionManager::readPendingLocked(const char* uid) {
 #endif
 }
 
+bool DeductionManager::readStoredLocked(const char* uid, float* out) {
+#ifndef NATIVE_TEST
+    char key[16];
+    makeNvsKey(uid, key, sizeof(key));
+
+    // RW so a namespace that is missing is made, and reads as empty.
+    Preferences prefs;
+    if (!prefs.begin("deductions", false)) return false;
+    float value = 0.0f;
+    const bool read = !prefs.isKey(key) || prefs.getBytes(key, &value, sizeof(value)) == sizeof(value);
+    prefs.end();
+    if (!read) return false;
+    const Unsaved* unsaved = findUnsaved(key);
+    if (unsaved) value -= unsaved->grams;
+    *out = value > 0.0f ? value : 0.0f;
+    return true;
+#else
+    (void)uid;
+    *out = 0.0f;
+    return true;
+#endif
+}
+
 bool DeductionManager::writePendingLocked(const char* uid, float grams) {
 #ifndef NATIVE_TEST
     char key[16];
@@ -104,10 +127,17 @@ bool DeductionManager::writePendingLocked(const char* uid, float grams) {
 // remainder exists.
 void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
 #ifndef NATIVE_TEST
-    float latest = readPendingLocked(uid);
+    float latest = 0.0f;
+    // Unreadable: the total is left as it is and the snapshot held back, as
+    // for a refused write. Rewriting it from a guess could drop grams added
+    // while the write was in flight.
+    const bool known = readStoredLocked(uid, &latest);
+    if (!known) latest = snapshot;
     float remainder = latest - snapshot;
-    bool saved;
-    if (remainder > 0.0f) {
+    bool saved = false;
+    if (!known) {
+        Serial.printf("DeductionManager: could not read the pending total for %s to settle %.1fg\n", uid, snapshot);
+    } else if (remainder > 0.0f) {
         saved = writePendingLocked(uid, remainder);
         Serial.printf("DeductionManager: Settled %.1fg for %s (%.1fg added during write stays pending)\n",
                       snapshot, uid, remainder);
@@ -157,6 +187,16 @@ bool DeductionManager::rememberUnsaved(const char* key, float grams) {
     return false;
 }
 
+bool DeductionManager::canHoldBack(const char* uid) {
+    char key[16];
+    makeNvsKey(uid, key, sizeof(key));
+    if (findUnsaved(key)) return true;
+    for (const Unsaved& slot : unsaved_) {
+        if (slot.key[0] == '\0') return true;
+    }
+    return false;
+}
+
 bool DeductionManager::takeMutex() {
     return mutex_ != nullptr && xSemaphoreTake(mutex_, pdMS_TO_TICKS(200)) == pdTRUE;
 }
@@ -184,9 +224,12 @@ bool DeductionManager::storePending(const char* uid, float grams) {
         Serial.println("DeductionManager: storePending mutex missing — skipped (fail closed)");
         return false;
     }
-    float current = readPendingLocked(uid);
-    float total = current + grams;
-    const bool ok = writePendingLocked(uid, total);
+    // A total that cannot be read is not taken as 0: writing grams alone
+    // over it would lose what was stored.
+    float current = 0.0f;
+    const bool read = readStoredLocked(uid, &current);
+    const float total = current + grams;
+    const bool ok = read && writePendingLocked(uid, total);
     giveMutex();
 
     if (!ok) {
@@ -429,6 +472,15 @@ float DeductionManager::applyInternal(const char* uid, TagKind kind, bool prefer
     float pending = readPendingLocked(uid);
     if (pending <= 0.0f) {
         giveMutex();
+        return 0.0f;
+    }
+    // Applied grams that NVS then refuses to settle are held back in RAM. With
+    // no room left to hold them they could be applied twice, so the grams
+    // wait in NVS until a successful save frees a place.
+    if (!canHoldBack(uid)) {
+        giveMutex();
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s waits: NVS refused too many settlements\n", pending,
+                                           uid);
         return 0.0f;
     }
 

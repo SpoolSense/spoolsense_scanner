@@ -6,6 +6,7 @@
 #include "BambuScreenLayout.h"
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -157,11 +158,14 @@ static bool anyTextContains(const Frame& f, const char* part) {
     return false;
 }
 
+// Every caller needs the cell: a tray without one stops the run as a failure
+// rather than reading through a null pointer.
 static const L::Cell* cellOf(const Frame& f, int tray) {
     for (int i = 0; i < f.layout.cellCount; i++) {
         if (f.layout.cells[i].tray == tray) return &f.layout.cells[i];
     }
-    return nullptr;
+    printf("  FAIL tray %d has no cell; stopping\n", tray);
+    exit(1);
 }
 
 static std::vector<const L::TextItem*> textsIn(const Frame& f, const L::Rect& r) {
@@ -371,7 +375,8 @@ static void testLinkedAtAGlance() {
     for (const L::Box& b : f.boxes) strips += b.filled && b.color == L::COLOR_LINK_BG && b.rect.y > L::HEADER_H;
     CHECK(strips == 3, "three linked trays, three dark grams bands");
     const L::Rect band = L::linkStripRect(cellOf(f, 6)->rect);
-    CHECK(L::contains(cellOf(f, 6)->rect, band) && backgroundOf(f, L::textRect(*findText(f, "812g"))) == L::COLOR_LINK_BG,
+    CHECK(L::contains(cellOf(f, 6)->rect, band) && hasText(f, "812g") &&
+              backgroundOf(f, L::textRect(*findText(f, "812g"))) == L::COLOR_LINK_BG,
           "the grams sit on the band inside the cell");
 }
 
@@ -439,6 +444,23 @@ static void testExternal() {
     const int leftRoom = chip.x - L::CARD_X, rightRoom = L::CARD_X + L::CARD_W - chip.right();
     CHECK(chip.w <= L::MAX_CHIP_W && leftRoom - rightRoom <= 1 && rightRoom - leftRoom <= 1,
           "external only printing: one chip, small and centred under the card");
+
+    // Review of 1d51530: three AMS units and the external spool, printing.
+    BambuScreenState full = amsUnits(12);
+    add(full, ext);
+    printFrom(full, 0);
+    checkRules(full, "three AMS and external printing");
+    const Frame ff = frameOf(full);
+    const L::UnitLabel* extLabel = nullptr;
+    for (int i = 0; i < ff.layout.labelCount; i++) {
+        if (ff.layout.labels[i].ams == 254) extLabel = &ff.layout.labels[i];
+    }
+    bool named = false;
+    for (const L::TextItem& t : ff.texts) {
+        named = named || (extLabel && L::contains(extLabel->box, L::textRect(t)) &&
+                          (!strcmp(t.text, "E") || !strcmp(t.text, "Ext") || !strcmp(t.text, "External")));
+    }
+    CHECK(ff.layout.compact && extLabel && named, "full strip: the external chip still has a label");
 }
 
 static void testZeroTrays() {
@@ -522,7 +544,7 @@ static void testActive() {
     f = frameOf(p);
     CHECK(f.layout.mode == L::Mode::Printing && f.layout.compact, "printing: card and strip");
     CHECK(hasText(f, "Printing") && hasText(f, "12/80"), "printing: header says Printing 12/80");
-    CHECK(findText(f, "Printing") != nullptr && findText(f, "12/80")->size == 2, "printing: layers in size 2");
+    CHECK(hasText(f, "12/80") && findText(f, "12/80")->size == 2, "printing: layers in size 2");
     uint32_t card = 0;
     for (const L::Box& b : f.boxes) if (b.filled && b.rect.x == f.layout.card.x && b.rect.y == f.layout.card.y) card = b.color;
     CHECK(card == 0xF06292, "printing: the card is the tray's colour");
@@ -638,6 +660,9 @@ static void testHeader() {
     BambuScreenState ph = owner();
     ph.phase = Phase::Finished;
     CHECK(hasText(frameOf(ph), "Finished"), "finished: says so");
+    ph.phase = Phase::Stopped;
+    checkRules(ph, "stopped");
+    CHECK(hasText(frameOf(ph), "Stopped") && !hasText(frameOf(ph), "Finished"), "stopped: says stopped, not finished");
     ph.phase = Phase::Preparing;
     CHECK(hasText(frameOf(ph), "Getting file"), "preparing: says getting file");
     printFrom(ph, 6);
@@ -767,7 +792,8 @@ static void testFlagsIdle() {
     checkFlagRules(s, "material flag idle");
     Frame f = frameOf(s);
     CHECK(hasText(f, "! Check 1 tray") && findText(f, "! Check 1 tray")->size == 2, "material flag: header asks to check 1 tray");
-    CHECK(findText(f, "! Check 1 tray")->color == L::COLOR_FLAG_TEXT, "material flag: header words in amber");
+    CHECK(hasText(f, "! Check 1 tray") && findText(f, "! Check 1 tray")->color == L::COLOR_FLAG_TEXT,
+          "material flag: header words in amber");
     bool printerMaterial = false;
     for (const L::TextItem* t : textsIn(f, cellOf(f, 2)->rect)) printerMaterial = printerMaterial || !strcmp(t->text, "PETG");
     CHECK(printerMaterial && !anyTextContains(f, "PC-ABS"), "material flag: the cell keeps the printer's material");

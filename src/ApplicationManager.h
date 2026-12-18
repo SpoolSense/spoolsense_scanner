@@ -299,7 +299,7 @@ private:
     void armBambuScreenReturn();
     // Stages the spool for a tray, once for each time a tag is presented.
     void stageSpoolForBambu(const char* uid, int32_t spoolmanId, const char* type, int32_t gramsLeft,
-                            const uint8_t* rgb);
+                            const uint8_t* rgb, bool gramsNominal);
 
     BambuScreenState bambuScreen_ = {};
     bool bambuScreenReady_ = false;  // the printer has reported at least once

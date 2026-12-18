@@ -372,6 +372,7 @@ void TFTManager::processQueue() {
 #ifdef SPOOLSENSE_BAMBU
                 case TFTState::BambuScreen:
                     rendered = renderBambuScreen(msg.bambuScreen);
+                    _bambuScreenLost = !rendered;
                     break;
 #endif
             }
@@ -1108,6 +1109,7 @@ void TFTManager::showBambuScreen(const BambuScreenState& state) {
     msg.bambuScreen = state;
     if (xQueueSend(_messageQueue, &msg, 0) != pdTRUE) {
         Serial.println("TFTManager: Queue full, dropping printer screen");
+        _bambuScreenLost = true;
     }
 }
 #endif

@@ -52,11 +52,14 @@ inline bool readNumber(const char** p, uint32_t* out) {
 constexpr size_t HOST_MAX = 253;
 constexpr size_t LABEL_MAX = 63;
 
-// "https://" + host name + optional ":port" + optional path or query. The
-// name is dot-separated labels of letters, digits and inner hyphens, and the
-// last label starts with a letter: no top-level domain starts with a digit,
-// and every way of writing an IPv4 address does. User info and IPv6
-// literals are refused with everything else.
+// "https://" + host name + optional ":port" + optional path, which may carry
+// a query. The name is dot-separated labels of letters, digits and inner
+// hyphens, and the last label starts with a letter: no top-level domain
+// starts with a digit, and every way of writing an IPv4 address does. User
+// info and IPv6 literals are refused with everything else. HTTPClient takes
+// the host up to the first '/' and sends the rest as it is, so a query right
+// after the host, or a fragment anywhere, would fetch something else: both
+// are refused.
 inline bool fileUrlUsable(const char* url) {
     static const char SCHEME[] = "https://";
     if (url == nullptr || strncmp(url, SCHEME, sizeof(SCHEME) - 1) != 0) return false;
@@ -83,7 +86,8 @@ inline bool fileUrlUsable(const char* url) {
         uint32_t port = 0;
         if (!detail::readNumber(&p, &port) || port == 0 || port > 65535) return false;
     }
-    return detail::endsHost(*p);
+    if (*p != '/' && *p != '\0') return false;
+    return strchr(p, '#') == nullptr;
 }
 
 // "bytes first-last/total" with first <= last < total. A total of "*" is

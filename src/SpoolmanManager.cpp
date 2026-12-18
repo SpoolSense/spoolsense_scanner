@@ -1242,8 +1242,9 @@ bool SpoolmanManager::getSpoolDetails(int32_t spoolmanId, SpoolDetails& outDetai
     outDetails.spoolman_id = doc["id"] | -1;
     float usedWeight = doc["used_weight"] | 0.0f;
     // Spoolman leaves remaining_weight out when no weight is known for the
-    // spool; the 1000 g fallback below is then not a measurement.
-    outDetails.weight_known = !doc["remaining_weight"].isNull();
+    // spool; the 1000 g fallback below is then not a measurement. Only a
+    // number counts as a weight.
+    outDetails.weight_known = doc["remaining_weight"].is<float>();
     outDetails.remaining_weight_g = doc["remaining_weight"] | 0.0f;
     outDetails.initial_weight_g = doc["initial_weight"] | 0.0f;
 
@@ -2088,6 +2089,12 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         Serial.println("SpoolmanManager: deduct mutex timeout");
         return 0.0f;
     }
+    if (WebServerManager::getInstance().otaExclusive()) {
+        // OTA may have started while this call waited on the mutex.
+        xSemaphoreGive(httpMutex_);
+        Serial.println("SpoolmanManager: deduct deferred (OTA)");
+        return 0.0f;
+    }
 
     SpoolResolution r = resolveSpoolByUidNoLock(uid);
     if (r.spoolId < 0) {
@@ -2119,9 +2126,10 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
 
-    if (doc["remaining_weight"].isNull()) {
-        // Absent/null is NOT an empty spool — `| 0.0f` would read it as 0 and the
-        // 0 g shortcut below would claim success, silently discarding the usage.
+    if (!doc["remaining_weight"].is<float>()) {
+        // Absent, null or not a number is NOT an empty spool — `| 0.0f` would read
+        // it as 0 and the 0 g shortcut below would claim success, silently
+        // discarding the usage.
         Serial.printf("SpoolmanManager: spool %d has no remaining_weight — cannot deduct, keeping pending\n", spoolId);
         xSemaphoreGive(httpMutex_);
         return 0.0f;

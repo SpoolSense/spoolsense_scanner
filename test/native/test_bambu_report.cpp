@@ -979,6 +979,15 @@ static void testTaskId() {
               report.taskId[0] == '\0' && report.fieldsRejected == 1,
           "a task_id too long to keep whole is left out");
     CHECK(parse(printMsg("\"task_id\":true")) && !report.hasTaskId && report.fieldsRejected == 1, "true is no task_id");
+    CHECK(parse(printMsg("\"task_id\":100.0")) && !report.hasTaskId && report.taskId[0] == '\0' && report.fieldsRejected == 1,
+          "a number that is not whole digits is no task_id");
+    CHECK(parse(printMsg("\"task_id\":\"unknown\"")) && !report.hasTaskId && report.fieldsRejected == 1 &&
+              parse(printMsg("\"task_id\":-5")) && !report.hasTaskId && parse(printMsg("\"task_id\":\" 100\"")) &&
+              !report.hasTaskId,
+          "nor is a word, a negative number or digits with a space");
+    CHECK(parse(printMsg("\"task_id\":\"\"")) && report.hasTaskId && report.taskId[0] == '\0' &&
+              report.fieldsRejected == 0,
+          "an empty string is read and names no task, as before");
     CHECK(parse(printMsg("\"gcode_state\":\"RUNNING\"")) && !report.hasTaskId, "a report without it has none");
 }
 

@@ -15,6 +15,7 @@ static const int32_t NO_ID = BambuTrayLinks::NO_SPOOLMAN_ID;
 static const BambuSlot T1 = BambuTray::fromMapping2(0, 0);
 static const BambuSlot T2 = BambuTray::fromMapping2(0, 1);
 static const BambuSlot T3 = BambuTray::fromMapping2(33, 6);
+static const BambuSlot T4 = BambuTray::fromMapping2(0, 2);
 static const BambuSlot EXTERNAL = BambuTray::fromMapping2(255, 0);
 
 static const char* const UID_A = "04A1B2C3D4E5F6";
@@ -47,6 +48,13 @@ static bool linkIs(const BambuTrayLinks& t, size_t i, const BambuSlot& slot, con
 
 static bool put(BambuTrayLinks& t, const BambuSlot& slot, const char* uid, int32_t id, uint32_t nowMs = 0) {
     return t.onScan(uid, id, nowMs) && is(t.onTrayFilled(slot, nowMs), BambuFillOutcome::Linked, true);
+}
+
+// As after a restart: the links come back from their stored form.
+static void reload(BambuTrayLinks& t) {
+    uint8_t blob[BambuTrayLinks::MAX_BLOB_SIZE];
+    BambuTrayLinks back;
+    if (back.load(blob, t.save(blob, sizeof(blob)))) t = back;
 }
 
 static void testScanThenFill() {
@@ -319,7 +327,8 @@ static void testReturn() {
     {
         BambuTrayLinks t;
         put(t, T1, UID_A, 7);
-        CHECK(!t.reconcile(T1, true) && t.reconcile(T1, false) && unlinked(t, T1), "a tray found empty after a restart loses its link");
+        reload(t);
+        CHECK(t.reconcile(T1, false) && unlinked(t, T1), "a tray found empty after a restart loses its link");
         CHECK(!t.holds(UID_A, 0) && is(t.onTrayFilled(T1, 1), BambuFillOutcome::UnknownSpool, false),
               "and is not kept aside: nobody knows when the spool went out");
     }
@@ -416,11 +425,25 @@ static void testReconcile() {
     BambuTrayLinks t;
     put(t, T1, UID_A, 1);
     put(t, T2, UID_B, 2);
-    CHECK(!t.reconcile(T1, true) && holds(t, T1, UID_A, 1) && t.count() == 2, "a linked tray that holds a spool keeps its link");
-    CHECK(t.reconcile(T2, false) && unlinked(t, T2) && !t.slotFor(UID_B).valid && t.count() == 1,
+    put(t, T3, UID_C, 3);
+    CHECK(!t.awaitingCheck() && !t.reconcile(T2, false) && t.count() == 3,
+          "links made since the start are not checked: only a report of the tray emptying ends them");
+    reload(t);
+    CHECK(t.awaitingCheck(), "links from storage wait for their trays");
+    CHECK(!t.reconcile(T1, true) && holds(t, T1, UID_A, 1) && t.count() == 3, "a linked tray that holds a spool keeps its link");
+    CHECK(!t.reconcile(T1, false) && holds(t, T1, UID_A, 1), "and is checked once: a later word on it is not a restart any more");
+    CHECK(t.reconcile(T2, false) && unlinked(t, T2) && !t.slotFor(UID_B).valid && t.count() == 2,
           "a linked tray found empty loses its link");
-    CHECK(!t.reconcile(T2, false) && !t.reconcile(T3, true) && t.count() == 1, "an unlinked tray changes nothing either way");
-    CHECK(holds(t, T1, UID_A, 1), "reconciling one tray leaves the others");
+    CHECK(!t.reconcile(T2, false) && !t.reconcile(T4, true) && t.count() == 2, "an unlinked tray changes nothing either way");
+    CHECK(holds(t, T1, UID_A, 1) && holds(t, T3, UID_C, 3) && t.awaitingCheck(),
+          "reconciling one tray leaves the others, and T3 still waits for its first report");
+    CHECK(t.reconcile(T3, false) && !t.awaitingCheck(), "T3 reported later, empty: its link goes then");
+
+    reload(t);
+    t.onScan(UID_B, 2, 0);
+    CHECK(is(t.onTrayFilled(T1, 0), BambuFillOutcome::Linked, true) && !t.reconcile(T1, false) && holds(t, T1, UID_B, 2) &&
+              !t.awaitingCheck(),
+          "a loaded link replaced since the start is not checked against the old word");
 }
 
 static void testInvalidSlots() {

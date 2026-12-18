@@ -45,6 +45,9 @@ public:
 #include "TrayDashboardTypes.h"
 #include "TFTDashboard.h"
 #include "TFTLandscapeLayout.h"
+#ifdef SPOOLSENSE_BAMBU
+#include <atomic>
+#endif
 
 // Tag type constants — one icon per type
 #define TAG_TYPE_UNKNOWN      0
@@ -131,6 +134,7 @@ public:
     void showTrayDashboard(const TrayDashboardState& state) override;
 #ifdef SPOOLSENSE_BAMBU
     void showBambuScreen(const BambuScreenState& state) override;
+    bool takeLostBambuScreen() override { return _bambuScreenLost.exchange(false); }
 #endif
 
 private:
@@ -224,6 +228,9 @@ private:
     bool _screenOff;
 
     portMUX_TYPE _stateMux;
+#ifdef SPOOLSENSE_BAMBU
+    std::atomic<bool> _bambuScreenLost{false};  // the newest printer frame was not drawn
+#endif
 
     // Breathing animation state (low spool)
     uint8_t _breathBrightness;

@@ -706,6 +706,7 @@ inline void headerWords(const BambuScreenState& s, char* buf, size_t n, const ch
         case Phase::Preparing: text = "Getting file"; color = COLOR_ACCENT; return;
         case Phase::Printing: text = "Printing"; color = COLOR_TEXT; return;
         case Phase::Finished: text = "Finished"; color = COLOR_OK; return;
+        case Phase::Stopped: text = "Stopped"; color = COLOR_TEXT; return;
         default: text = "Ready"; color = COLOR_ACCENT; return;
     }
 }
@@ -793,6 +794,9 @@ inline void labelTexts(const Layout& l, Fn&& fn) {
         const UnitLabel& u = l.labels[i];
         unitName(u.ams, name, sizeof(name));
         if (!textFits(name, 1, u.box.w, u.box.h)) unitShortName(u.ams, name, sizeof(name));
+        // The external spool's chip has no slot number: a full strip leaves
+        // it one chip wide, too narrow for "Ext", so it gets a single letter.
+        if (!textFits(name, 1, u.box.w, u.box.h) && isExternal(u.ams)) snprintf(name, sizeof(name), "E");
         if (textFits(name, 1, u.box.w, u.box.h)) emitText(fn, name, u.box, Anchor::TopLeft, 1, COLOR_SUBTEXT);
     }
 }

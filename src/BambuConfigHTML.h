@@ -346,12 +346,31 @@ const char BAMBU_CONFIG_HTML[] PROGMEM = R"rawliteral(
       stale.classList.remove('hidden');
     }
 
+    // A poll that is still out when the next one starts may answer after it:
+    // only an answer newer than the one on screen is used.
+    var pollsSent = 0, pollShown = 0;
+
     function refreshLinkStatus() {
+      var poll = ++pollsSent;
       api('/api/bambu/status').then(function(st) {
-        document.getElementById('trayStale').classList.add('hidden');
+        if (poll < pollShown) return;
+        pollShown = poll;
+        // The scanner answered, but the trays are the last the printer sent
+        // while it was connected.
+        var stale = document.getElementById('trayStale');
+        if (st.connected === false) {
+          stale.textContent = '! Printer not connected. These trays may be out of date.';
+          stale.classList.remove('hidden');
+        } else {
+          stale.classList.add('hidden');
+        }
         renderTrays(st);
         showLinkStatus(st.level, st.text);
-      }).catch(showStatusUnavailable);
+      }).catch(function() {
+        if (poll < pollShown) return;
+        pollShown = poll;
+        showStatusUnavailable();
+      });
     }
     refreshLinkStatus();
     setInterval(refreshLinkStatus, 5000);

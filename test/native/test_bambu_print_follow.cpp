@@ -271,6 +271,25 @@ static void testBackupTray(bool tableAtStart, const char* what) {
     CHECK(is(f.settle(), {{"0A", 2.0}, {"0B", 3.0}}), "after the switch at layer 3 the backup tray's spool gets the rest");
 }
 
+// Review of 1d51530: a report whose layer_num goes back, then a switch to a
+// backup tray. Rows 0 to 3 were booked at layer 5 when the table was there;
+// the switch must not cut below them, or a late table would split the grams
+// another way.
+static void testLayerGoesBack(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    startPrint(f, "[0]");
+    f.send(layer(5));
+    f.send(sourceLayer(0xFFFF, 3));
+    f.send(source(0x0001));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 1 && is(f.settle(), {{"0A", 4.0}, {"0B", 1.0}}), what);
+}
+
 static void testBackupAndBack() {
     Follow f;
     f.setRows(oneFilament());
@@ -664,6 +683,8 @@ int main() {
     testRemovedInEndingReport();
     testBackupTray(true, "a switch to a tray no filament is planned on is a swap");
     testBackupTray(false, "also when the table comes after the print");
+    testLayerGoesBack(true, "a layer going back does not move the switch below booked rows");
+    testLayerGoesBack(false, "also when the table comes after the print: the same split");
     testBackupAndBack();
     testBackupLinkChange();
     testMultiColour();

@@ -45,6 +45,8 @@ test_diagnostics: test_diagnostics.cpp ../../src/DiagnosticsUtil.cpp ../../src/D
 test_tft_landscape_layout: test_tft_landscape_layout.cpp ../../src/TFTLandscapeLayout.cpp ../../src/TFTLandscapeLayout.h
 	$(CXX) $(CXXFLAGS) -o $@ test_tft_landscape_layout.cpp ../../src/TFTLandscapeLayout.cpp
 
+test_tft_panel_curve: test_tft_panel_curve.cpp ../../src/TFTPanelCurve.h
+	$(CXX) $(CXXFLAGS) -o $@ test_tft_panel_curve.cpp
 
 test_tigertag_parser: test_tigertag_parser.cpp ../../lib/tigertag/TigerTagParser.cpp ../../lib/tigertag/TigerTagParser.h
 	$(CXX) $(CXXFLAGS) -o $@ test_tigertag_parser.cpp ../../lib/tigertag/TigerTagParser.cpp
@@ -157,10 +159,10 @@ test_bambu_tray_links: test_bambu_tray_links.cpp ../../src/BambuTrayLinks.h ../.
 test_bambu_link_store: test_bambu_link_store.cpp ../../src/BambuLinkStore.h ../../src/BambuTrayLinks.h ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_link_store.cpp
 
-test_bambu_spool_shares: test_bambu_spool_shares.cpp ../../src/BambuSpoolShares.h ../../src/BambuTrayLinks.h ../../src/BambuUsageTracker.h ../../src/BambuTray.h
+test_bambu_spool_shares: test_bambu_spool_shares.cpp ../../src/BambuSpoolShares.h ../../src/BambuTrayLinks.h ../../src/BambuUsageTracker.h ../../src/BambuFeedSwaps.h ../../src/BambuGcodeUsage.h ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_spool_shares.cpp
 
-test_bambu_print_follow: test_bambu_print_follow.cpp ../../src/BambuFeedSwaps.h ../../src/BambuPrintMonitor.h ../../src/BambuReport.h ../../src/BambuSpoolShares.h ../../src/BambuTrayLinks.h ../../src/BambuUsageTracker.h ../../src/BambuTray.h
+test_bambu_print_follow: test_bambu_print_follow.cpp ../../src/BambuFeedSwaps.h ../../src/BambuPrintMonitor.h ../../src/BambuReport.h ../../src/BambuJsonScan.h ../../src/BambuSpoolShares.h ../../src/BambuTrayLinks.h ../../src/BambuUsageTracker.h ../../src/BambuGcodeUsage.h ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_print_follow.cpp
 
 test_bambu_spool_notes: test_bambu_spool_notes.cpp ../../src/BambuSpoolNotes.h

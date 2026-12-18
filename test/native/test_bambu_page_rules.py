@@ -288,6 +288,14 @@ class PageTrayCardTests(unittest.TestCase):
                           "network",
                           answer(trays, "tracking", cls.PRINTING,
                                  staged={"uid": "04A1", "type": "PLA", "seconds_left": 200})],
+            "linkDown": [answer(trays, staged={"uid": "04A1", "type": "PLA", "seconds_left": 30}, connected=False,
+                                level="problem", text="Printer not connected."),
+                         answer(trays)],
+            # Poll 1 is still out when poll 2 starts and answers first.
+            "lateOld": [answer(trays), {"hold": answer(trays[:4])}, {"hold": answer(trays)},
+                        {"release": 1}, {"release": 0}],
+            "lateFailure": [answer(trays), {"hold": "network"}, {"hold": answer(trays)},
+                            {"release": 1}, {"release": 0}],
             "serverError": [answer(trays, staged={"uid": "04A1", "type": "PLA", "seconds_left": 30}),
                             {"status": 500, "body": {"success": False, "error": "did not fit"}},
                             "network"],
@@ -432,6 +440,24 @@ class PageTrayCardTests(unittest.TestCase):
         self.assertIsNone(after["stale"])
         self.assertEqual(after["link"]["text"], "Connected.")
         self.assertEqual(after["staged"], "Scanned PLA spool: put it in a tray now (3:20 left)")
+
+    def test_trays_from_a_disconnected_printer_are_marked_old(self):
+        down, up = self.cards["linkDown"]
+        self.assertEqual(down["stale"], "! Printer not connected. These trays may be out of date.")
+        self.assertEqual(len(row_list(down)), 11)
+        self.assertIsNotNone(down["staged"])
+        self.assertIsNone(up["stale"])
+
+    def test_an_older_answer_does_not_replace_a_newer_one(self):
+        _, _, _, newer, older = self.cards["lateOld"]
+        self.assertEqual(len(row_list(newer)), 11)
+        self.assertEqual(len(row_list(older)), 11)
+
+    def test_an_older_failure_does_not_mark_a_newer_answer_old(self):
+        _, _, _, newer, older = self.cards["lateFailure"]
+        self.assertIsNone(newer["stale"])
+        self.assertIsNone(older["stale"])
+        self.assertEqual(older["link"]["text"], "Connected.")
 
     def test_server_error_reads_the_same_as_no_answer(self):
         before, error, network = self.cards["serverError"]

@@ -42,6 +42,9 @@ public:
 #ifdef SPOOLSENSE_BAMBU
     // Bambu direct mode: the printer's trays, the linked spools and the running print
     virtual void showBambuScreen(const BambuScreenState& state) {}
+    // True once after a printer frame was turned away or failed to draw, so
+    // the caller can ask for a fresh one.
+    virtual bool takeLostBambuScreen() { return false; }
 #endif
 
     // Screen timeout

@@ -36,6 +36,9 @@
 //   - the layer number that was showing before the print was RUNNING is not
 //     believed until it moves (so a print whose first layer has the number
 //     the one before ended on reports that layer one layer late);
+//   - a job's layer never goes back: a lower layer_num than the job's layer
+//     is ignored, so every cut made at a layer (bookings, tray switches,
+//     spool changes) sits at or after the rows already booked;
 //   - subtask_name in a status report is never used.
 // A job also ends when a status report names another task than its
 // project_file did (task_id, when both carry one that is not 0): the printer
@@ -60,6 +63,10 @@
 // nothing about presence, and the first bits a tray gets only correct it, with
 // no event. Until then, and for good on a unit BambuTray does not know or a
 // printer that never sends the bits, present follows loaded.
+// presenceKnown says whether a report has said anything about presence yet:
+// the bits, a tray_type, or a bare slot. A slot listed with only, say, its
+// remaining filament has not, and its present is no more than a default
+// until one does; that first word is recorded, not announced.
 //
 // The first report that shows a slot or a source only records it; events are
 // for changes. A field missing from a report keeps its last value, since
@@ -91,6 +98,7 @@ struct BambuTrayState {
     BambuSlot slot;
     bool present;       // a spool is in the slot
     bool presentByBit;  // present comes from tray_exist_bits, not from the type
+    bool presenceKnown; // a report said whether the slot holds a spool
     bool loaded;        // the slot is described: its type is known
     bool hasColor;
     int8_t flatIndex;   // the slot's bit in tray_exist_bits, -1 when BambuTray does not know the unit
@@ -310,7 +318,7 @@ private:
         for (size_t i = 0; i < trayCount_; i++) {
             BambuTrayState* tray = &trays_[i];
             const BambuTrayState before = *tray;
-            if (!updatePresence(report, tray, true)) continue;
+            if (!updatePresence(report, tray, true, false)) continue;
             if (!tray->present) forget(tray);
             emitPresence(tray);
             if (differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
@@ -326,13 +334,16 @@ private:
     }
 
     // True when presence changed and that is news: the caller emits it.
-    static bool updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce) {
+    // `said` is true when the slot itself said whether it is empty.
+    static bool updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce, bool said) {
         const bool byBit = hasBit(report, *tray);
         if (!byBit && tray->presentByBit) return false;
         const bool present = byBit ? report.spoolPresent(tray->flatIndex) : tray->loaded;
-        const bool news = announce && present != tray->present && byBit == tray->presentByBit;
+        const bool news =
+            announce && tray->presenceKnown && present != tray->present && byBit == tray->presentByBit;
         tray->present = present;
         tray->presentByBit = byBit;
+        if (byBit || said) tray->presenceKnown = true;
         return news;
     }
 
@@ -363,7 +374,7 @@ private:
         }
         const BambuTrayState before = *tray;
         describe(report, tray, seen);
-        if (updatePresence(report, tray, known)) emitPresence(tray);
+        if (updatePresence(report, tray, known, seen.hasType || seen.bare())) emitPresence(tray);
         if (known && differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
     }
 
@@ -447,11 +458,14 @@ private:
     // prints (printingNow_ is already this report's). A layer number is news
     // only when it differs from the one reported just before. Until layer_num
     // moves it may still be the last layer of the print before, and believing
-    // that would book that many layers on the new job.
+    // that would book that many layers on the new job. A lower number than
+    // the job's layer is not news either: the rows below the job's layer may
+    // be booked already, and a cut below them would split grams one way when
+    // the usage table came early and another way when it came late.
     int32_t layerAfter(const BambuReport& report) const {
         if (!report.hasLayerNum || !printingNow_) return jobLayer_;
         const int32_t layer = report.layerNum;
-        if (layer == shownLayer_ || layer < 1 || layer == jobLayer_) return jobLayer_;
+        if (layer == shownLayer_ || layer < 1 || layer <= jobLayer_) return jobLayer_;
         return layer;
     }
 

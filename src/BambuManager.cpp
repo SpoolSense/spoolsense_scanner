@@ -317,20 +317,26 @@ void BambuManager::afterReport() {
         reported_ = true;
         screenDirty_ = true;
     }
-    if (!reconciled_ && monitor.trayCount() > 0) {
-        // The links were stored before this boot. A tray the printer now shows
-        // empty lost its spool while the scanner was off.
-        reconciled_ = true;
+    if (links_.awaitingCheck()) {
+        // Links stored before this boot are checked tray by tray, as soon as
+        // a report says whether the tray holds a spool: one the printer now
+        // shows empty lost its spool while the scanner was off.
         linksChanging();
         bool changed = false;
         for (size_t i = 0; i < monitor.trayCount(); i++) {
             const BambuTrayState* tray = monitor.tray(i);
-            if (links_.reconcile(tray->slot, tray->present)) changed = true;
+            if (tray->presenceKnown && links_.reconcile(tray->slot, tray->present)) changed = true;
         }
         if (changed) {
             LogBuffer::getInstance().logPrintf("BambuManager: dropped links of trays that are empty now\n");
             linksChanged();
         }
+    }
+    // The active tray is drawn as the printing card; the first source a
+    // report gives raises no event, so its arrival is caught here.
+    const BambuSlot source = monitor.activeSource();
+    if (source.valid != sourceShown_.valid || (source.valid && !BambuTray::same(source, sourceShown_))) {
+        sourceShown_ = source;
         screenDirty_ = true;
     }
     // A print the scanner did not see start raises no event.
@@ -404,8 +410,13 @@ void BambuManager::trayFilled(const BambuSlot& slot) {
         case BambuFillOutcome::Linked: {
             const BambuSpool spool = links_.spoolFor(slot);
             if (strcmp(spool.uid, stagedNote_.uid) == 0) {
-                notes_.set(spool.uid, stagedNote_.type, stagedNote_.gramsLeft,
-                           stagedNote_.hasColor ? stagedNote_.color : nullptr);
+                // A tag's nominal size is what a full spool holds: the grams
+                // this scanner tracked for the spool stay.
+                const BambuSpoolNote* known = notes_.find(spool.uid);
+                const int32_t grams = stagedGramsNominal_ && known && known->gramsLeft != BambuSpoolNote::GRAMS_UNKNOWN
+                                          ? known->gramsLeft
+                                          : stagedNote_.gramsLeft;
+                notes_.set(spool.uid, stagedNote_.type, grams, stagedNote_.hasColor ? stagedNote_.color : nullptr);
             }
             stagedNote_ = {};
             log.logPrintf("BambuManager: spool %s is now in AMS %u slot %u\n", spool.uid, slot.ams, slot.slot + 1);
@@ -522,7 +533,7 @@ void BambuManager::linksChanged() {
 }
 
 void BambuManager::onSpoolScanned(const char* uid, int32_t spoolmanId, const char* type, int32_t gramsLeft,
-                                  const uint8_t* rgb) {
+                                  const uint8_t* rgb, bool gramsNominal) {
     char id[BambuSpoolNote::UID_MAX + 1];
     if (!work_ || !normalUid(uid, id)) return;
     {
@@ -533,6 +544,7 @@ void BambuManager::onSpoolScanned(const char* uid, int32_t spoolmanId, const cha
         copyText(stagedNote_.uid, sizeof(stagedNote_.uid), id);
         copyText(stagedNote_.type, sizeof(stagedNote_.type), type);
         stagedNote_.gramsLeft = gramsLeft < 0 ? BambuSpoolNote::GRAMS_UNKNOWN : gramsLeft;
+        stagedGramsNominal_ = gramsNominal && gramsLeft >= 0;
         if (rgb) {
             stagedNote_.hasColor = true;
             memcpy(stagedNote_.color, rgb, sizeof(stagedNote_.color));
@@ -551,7 +563,10 @@ void BambuManager::onSpoolInfo(const char* uid, const char* type, int32_t gramsL
     {
         Locked hold(lock_);
         if (strcmp(stagedNote_.uid, id) == 0) {
-            if (gramsLeft >= 0) stagedNote_.gramsLeft = gramsLeft;
+            if (gramsLeft >= 0) {
+                stagedNote_.gramsLeft = gramsLeft;
+                stagedGramsNominal_ = false;
+            }
             if (stagedNote_.type[0] == '\0') copyText(stagedNote_.type, sizeof(stagedNote_.type), type);
             if (rgb && !stagedNote_.hasColor) {
                 stagedNote_.hasColor = true;
@@ -951,7 +966,7 @@ BambuScreenState::Phase BambuManager::screenPhase(bool* usageKnown) {
             return finished_ || stopped_ ? BambuScreenState::Phase::Idle : BambuScreenState::Phase::Printing;
         case Phase::Done:
             *usageKnown = true;
-            return BambuScreenState::Phase::Finished;
+            return finished_ ? BambuScreenState::Phase::Finished : BambuScreenState::Phase::Stopped;
         case Phase::Idle:
             break;
     }
@@ -1080,9 +1095,13 @@ void BambuManager::fillScreen(BambuScreenState& out) {
     out.phase = screenPhase(&out.usageKnown);
     out.staged = links_.staged(millis());
     if (out.staged) copyText(out.stagedType, sizeof(out.stagedType), stagedNote_.type);
-    out.layer = layer_;
     out.totalLayers = work_->monitor.totalLayers();
-    copyText(out.job, sizeof(out.job), job_.subtaskName);
+    // A print the scanner did not see start is not the job it followed last:
+    // that job's name and layer are left out, not shown as this print's.
+    if (!work_->monitor.runningWithoutJob()) {
+        out.layer = layer_;
+        copyText(out.job, sizeof(out.job), job_.subtaskName);
+    }
 
     size_t omitted = 0;
     const size_t count = buildTrays(views_, BambuScreenState::MAX_TRAYS, &omitted);

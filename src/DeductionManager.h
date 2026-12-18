@@ -75,6 +75,9 @@ private:
 
     // NVS helpers — private so no caller can bypass claim/settlement.
     float readPendingLocked(const char* uid);
+    // Like readPendingLocked(), but false when the stored total could not be
+    // read; only a key that is not there reads as 0. For read-modify-write.
+    bool readStoredLocked(const char* uid, float* out);
     bool writePendingLocked(const char* uid, float grams);  // grams <= 0 removes key; false when NVS refused
 
     // Subtract the settled snapshot from the LATEST NVS total (which may have
@@ -93,6 +96,8 @@ private:
     static constexpr size_t MAX_UNSAVED = 4;
     Unsaved* findUnsaved(const char* key);
     bool rememberUnsaved(const char* key, float grams);
+    // An apply for this uid could be held back if NVS refused its settlement.
+    bool canHoldBack(const char* uid);
 
     // Read-modify-write NVS settlement with UNBOUNDED mutex wait. Used only
     // on lossless paths (definitive write result, post-Spoolman settle).

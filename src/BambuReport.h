@@ -447,6 +447,13 @@ private:
 
     bool takeInt(const BambuJsonValue& v, int32_t* out) { return parseInt(v, out) || reject(); }
 
+    static bool digitsOnly(const char* text) {
+        for (const char* c = text; *c; c++) {
+            if (*c < '0' || *c > '9') return false;
+        }
+        return true;
+    }
+
     // False for anything but a string, which leaves `out` empty. `cut` learns
     // whether the text was shortened.
     bool takeText(const BambuJsonValue& v, char* out, size_t capacity, bool* cut = nullptr) {
@@ -496,9 +503,12 @@ private:
                 r.hasSubtaskName = takeText(v, r.subtaskName, sizeof(r.subtaskName), &r.subtaskNameTruncated);
                 return true;
             case K_TASK_ID:
-                // A number or a string of digits; one too long to keep whole is left out.
+                // A number or a string of digits; one too long to keep whole
+                // is left out, and so is anything else, such as 100.0 or a
+                // word: compared as text it would name another task. An empty
+                // string names no task, as "0" does.
                 r.hasTaskId = (v.type == BambuJsonType::String || v.type == BambuJsonType::Number) &&
-                              copyText(v, r.taskId, sizeof(r.taskId));
+                              copyText(v, r.taskId, sizeof(r.taskId)) && digitsOnly(r.taskId);
                 if (!r.hasTaskId) {
                     r.taskId[0] = '\0';
                     reject();

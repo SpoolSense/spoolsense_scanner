@@ -543,7 +543,8 @@ static void testDuplicatesAndPartials() {
           "a state this firmware has no name for is passed over");
     CHECK(is(send(m, layer(0)), NOTHING) && is(send(m, layer(-1)), NOTHING) && m.jobLayer() == 15, "layer 0 and below are not layers");
     CHECK(is(send(m, layer(15)), NOTHING) && is(send(m, layer(16)), {"Layer(16)"}), "the same layer after a gap is still a duplicate");
-    CHECK(is(send(m, layer(12)), {"Layer(12)"}), "a layer number going back is reported as it is");
+    CHECK(is(send(m, layer(12)), NOTHING) && m.jobLayer() == 16 && is(send(m, layer(14)), NOTHING) && m.jobLayer() == 16,
+          "a layer number going back is not news: the job stays at its layer");
 
     CHECK(is(send(m, source(8451)), NOTHING) && is(send(m, source(2)), {"Source(0,2)"}) && is(send(m, source(2)), NOTHING),
           "the source alone: an event only when it changes");
@@ -676,6 +677,30 @@ static void testPartialSlots() {
     CHECK(is(send(odd, trayWithBits(128, "\"id\":\"0\",\"remain\":7", "0")), NOTHING) && shows(odd, 128, 0) == "present/type/PLA" &&
           is(send(odd, trayWithBits(128, "\"id\":\"0\"", "ffffffffffffffff")), {"Out(128,0)", "Tray(128,0)"}),
           "a unit without a bit is judged by the shape of the slot, also when the report has bits");
+}
+
+// Review of 1d51530: a slot first listed with only its remaining filament
+// says nothing about presence. present is false by default there, and must
+// not be read as "empty", nor raise an event once the presence is said.
+static void testPresenceNotYetKnown() {
+    BambuPrintMonitor m(&onEvent, &seen);
+    CHECK(is(send(m, tray(0, "\"id\":\"1\",\"remain\":50")), NOTHING) && m.findTray(0, 1) &&
+              !m.findTray(0, 1)->presenceKnown,
+          "a slot listed with only remain: presence not known yet");
+    CHECK(is(send(m, tray(0, "\"id\":\"1\",\"tray_type\":\"PLA\"")), {"Tray(0,1)"}) &&
+              m.findTray(0, 1)->presenceKnown && shows(m, 0, 1) == "present/type/PLA",
+          "the type that follows makes it known, with no SpoolInserted: that is the first word on it");
+    CHECK(is(send(m, tray(0, "\"id\":\"1\",\"state\":160")), {"Out(0,1)", "Tray(0,1)"}),
+          "after that a change is news as before");
+
+    BambuPrintMonitor b(&onEvent, &seen);
+    CHECK(is(send(b, tray(0, "\"id\":\"1\",\"remain\":50")), NOTHING) && !b.findTray(0, 1)->presenceKnown,
+          "no bits yet: not known");
+    CHECK(is(send(b, bits("2")), NOTHING) && b.findTray(0, 1)->presenceKnown && shows(b, 0, 1) == "present/bit/undescribed",
+          "the first bits make it known without an event");
+    BambuPrintMonitor e(&onEvent, &seen);
+    CHECK(is(send(e, tray(0, "\"id\":\"1\"")), NOTHING) && e.findTray(0, 1)->presenceKnown && shows(e, 0, 1) == "absent/type/undescribed",
+          "a bare slot is known to be empty");
 }
 
 static void testRejectedFields() {
@@ -850,6 +875,7 @@ int main() {
     testDuplicatesAndPartials();
     testTrays();
     testPartialSlots();
+    testPresenceNotYetKnown();
     testRejectedFields();
     testJobPayload();
     testResetAndNoCallback();

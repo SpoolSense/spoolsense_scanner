@@ -98,8 +98,10 @@ public:
 
     // A spool was scanned: the next tray that gets a spool is its tray. type
     // may be empty, gramsLeft negative and rgb null when the tag does not say.
+    // gramsNominal: gramsLeft is the spool's size as the tag states it, not a
+    // weight; it never replaces grams this scanner already tracks for it.
     void onSpoolScanned(const char* uid, int32_t spoolmanId, const char* type, int32_t gramsLeft,
-                        const uint8_t* rgb);
+                        const uint8_t* rgb, bool gramsNominal = false);
     // Spoolman answered for a spool: fresher grams, and a type and colour if
     // none is known. rgb may be null.
     void onSpoolInfo(const char* uid, const char* type, int32_t gramsLeft, const uint8_t* rgb);
@@ -213,10 +215,11 @@ private:
     BambuTrayLinks links_;
     BambuSpoolNotes notes_;
     BambuSpoolNote stagedNote_ = {};  // what the scan said about the staged spool
+    bool stagedGramsNominal_ = false;  // stagedNote_.gramsLeft is the tag's nominal size
     uint32_t stagedAtMs_ = 0;
     bool reported_ = false;    // the printer has sent at least one report
     bool untrackedShown_ = false;  // runningWithoutJob() as the screen last saw it
-    bool reconciled_ = false;  // the stored links were checked against the printer's first report
+    BambuSlot sourceShown_ = BambuTray::none();  // the active source the last screen update saw
     bool saveLinks_ = false;
     bool saveNotes_ = false;
     bool screenDirty_ = false;

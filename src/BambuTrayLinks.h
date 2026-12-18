@@ -135,11 +135,25 @@ public:
         return removeAt(at);
     }
 
-    // For the first status after a restart: the links were loaded before the
-    // printer said what its trays hold. A spool that went out while the
-    // scanner was off is not kept aside: nobody knows how long ago it was.
+    // The links load() gave were stored before the printer said what its
+    // trays hold. Each is checked once, the first time a report says whether
+    // its tray holds a spool: a tray found empty then loses its link. A spool
+    // that went out while the scanner was off is not kept aside: nobody knows
+    // how long ago it was. Links made since the load, and links already
+    // checked, are left alone. True when a link went.
     bool reconcile(const BambuSlot& slot, bool present) {
-        return present ? false : removeAt(indexOfSlot(slot));
+        const int at = indexOfSlot(slot);
+        if (at < 0 || !unchecked_[at]) return false;
+        unchecked_[at] = false;
+        return !present && removeAt(at);
+    }
+
+    // A link from load() has not been checked against its tray yet.
+    bool awaitingCheck() const {
+        for (size_t i = 0; i < count_; i++) {
+            if (unchecked_[i]) return true;
+        }
+        return false;
     }
 
     // True when the spool is linked, or out of its tray and may come back.
@@ -230,6 +244,7 @@ private:
     static constexpr int NOT_FOUND = -1;
 
     BambuTrayLink links_[MAX_LINKS] = {};
+    bool unchecked_[MAX_LINKS] = {};  // per link: loaded, and its tray not yet reported
     size_t count_ = 0;
     BambuSpool staged_ = noSpool();
     uint32_t stagedAtMs_ = 0;
@@ -315,7 +330,10 @@ private:
     bool removeAt(int at) {
         if (at < 0) return false;
         count_--;
-        for (size_t i = static_cast<size_t>(at); i < count_; i++) links_[i] = links_[i + 1];
+        for (size_t i = static_cast<size_t>(at); i < count_; i++) {
+            links_[i] = links_[i + 1];
+            unchecked_[i] = unchecked_[i + 1];
+        }
         return true;
     }
 
@@ -330,12 +348,14 @@ private:
         if (at >= 0 && at == oldPlace) {
             const bool changed = links_[at].spool.spoolmanId != spool.spoolmanId;
             links_[at].spool = spool;
+            unchecked_[at] = false;
             return {BambuFillOutcome::Linked, changed};
         }
         if (at < 0 && oldPlace < 0 && count_ >= MAX_LINKS) return {BambuFillOutcome::TableFull, false};
         if (removeAt(oldPlace)) at = indexOfSlot(slot);
         if (at < 0) at = static_cast<int>(count_++);
         links_[at] = {slot, spool};
+        unchecked_[at] = false;
         return {BambuFillOutcome::Linked, true};
     }
 
@@ -348,6 +368,7 @@ private:
             BambuTrayLink entry = {};
             if (!readLink(buffer + BLOB_HEADER_SIZE + i * BLOB_LINK_SIZE, entry)) return false;
             if (indexOfSlot(entry.slot) >= 0 || indexOfUid(entry.spool.uid) >= 0) return false;
+            unchecked_[count_] = true;
             links_[count_++] = entry;
         }
         return true;

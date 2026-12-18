@@ -52,7 +52,17 @@ function loadPage(input, status) {
   els.saveBtn.disabled = true;
   const posts = [];
   const open = [];
+  const held = [];  // status answers given {hold: answer}, sent by release()
   let served = status === undefined ? STORED : status;
+  // A status answer of 'network' fails like an unreachable scanner, one
+  // with a `status` and a `body` is sent as that HTTP answer.
+  const reply = body => {
+    if (body === 'network') return Promise.reject(new TypeError('Failed to fetch'));
+    if (body && typeof body.status === 'number') {
+      return Promise.resolve({ ok: body.status === 200, status: body.status, json: () => Promise.resolve(body.body) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+  };
   const context = {
     document: {
       createElement(tag) { return makeElement('', false, tag); },
@@ -63,17 +73,15 @@ function loadPage(input, status) {
     window: { location: { reload() {} } },
     setTimeout() {},
     setInterval() {},  // the status box polls; the tests drive nothing by time
-    // A status answer of 'network' fails like an unreachable scanner, one
-    // with a `status` and a `body` is sent as that HTTP answer.
     fetch(url, options) {
       if (!options || options.method !== 'POST') {
         const status = String(url).indexOf('/api/bambu/status') === 0;
-        const body = status ? served : STORED;
-        if (status && body === 'network') return Promise.reject(new TypeError('Failed to fetch'));
-        if (status && body && typeof body.status === 'number') {
-          return Promise.resolve({ ok: body.status === 200, status: body.status, json: () => Promise.resolve(body.body) });
+        if (!status) return reply(STORED);
+        if (served && served.hold !== undefined) {
+          const body = served.hold;
+          return new Promise((resolve, reject) => held.push(() => reply(body).then(resolve, reject)));
         }
-        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+        return reply(served);
       }
       posts.push(JSON.parse(options.body));
       return new Promise(resolve => open.push(resolve));
@@ -86,6 +94,8 @@ function loadPage(input, status) {
     els, posts,
     // The next status poll gets this answer; poll() is the 5 second timer.
     poll(next) { served = next; vm.runInContext('refreshLinkStatus()', context); },
+    // Sends the answer of the i-th held poll.
+    release(i) { held[i](); },
     trayCard() {
       return {
         hidden: els.trayCard.classList.contains('hidden'),
@@ -185,7 +195,13 @@ async function run(input) {
   for (const [name, answers] of Object.entries(input.scenarios || {})) {
     page = loadPage(input, answers[0]); await settle();
     const seen = [page.trayCard()];
-    for (const answer of answers.slice(1)) { page.poll(answer); await settle(); seen.push(page.trayCard()); }
+    // {release: i} answers the i-th poll that was given {hold: answer}.
+    for (const answer of answers.slice(1)) {
+      if (answer && answer.release !== undefined) page.release(answer.release);
+      else page.poll(answer);
+      await settle();
+      seen.push(page.trayCard());
+    }
     out.trays[name] = seen;
   }
 
