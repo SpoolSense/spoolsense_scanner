@@ -429,13 +429,12 @@ static void testSwitchTooBig(bool tableAtStart, const char* what) {
     CHECK(is(f.settle(), {{"0A", 18.0}, {"?", 27.0}}), "T1 keeps layers 1 and 2, the rest goes to nobody");
 }
 
-// Nine filaments on T1, filament 9 on T2, filament 10 on T4 (when `third`).
-static void setNineOnT1(Follow& f, bool third) {
+// Nine filaments on T1, 1 g a layer each, filament 9 on T2, 10 g a layer.
+static void setNineOnT1(Follow& f) {
     std::vector<BambuUsageRow> rows;
     for (uint16_t n = 0; n < 5; n++) {
         for (uint8_t fil = 0; fil < 9; fil++) rows.push_back({n, fil, 1.0f});
         rows.push_back({n, 9, 10.0f});
-        if (third) rows.push_back({n, 10, 100.0f});
     }
     f.setRows(rows);
     f.send(trays("7"));
@@ -445,14 +444,15 @@ static void setNineOnT1(Follow& f, bool third) {
     f.link(T3, "0C");
     f.link(T4, "0D");
     f.link(T5, "0E");
-    startPrint(f, third ? "[0,0,0,0,0,0,0,0,0,1,3]" : "[0,0,0,0,0,0,0,0,0,1]");
+    startPrint(f, "[0,0,0,0,0,0,0,0,0,1]");
 }
 
-// Review: after T1 ran out onto T3 and that switch found no room, the colour
-// changes T3 -> T2 -> T3 must not move filament 9 from T2 to T3.
-static void testShakyBackupTray(bool tableAtStart, const char* what) {
+// After a switch that found no room (T1 onto T3 at layer 3), every filament's
+// grams from table layer 2 on go to nobody; nothing is booked on a tray that
+// did not feed it. Colour changes onto T3 follow.
+static void testFrozenThenColourChanges(bool tableAtStart, const char* what) {
     Follow f(tableAtStart);
-    setNineOnT1(f, false);
+    setNineOnT1(f);
     f.send(source(0x0001));
     f.send(sourceLayer(0x0000, 2));
     f.send(source(0x0001));
@@ -464,33 +464,48 @@ static void testShakyBackupTray(bool tableAtStart, const char* what) {
     f.send(source(0x0002));
     f.send(state("FINISH"));
     CHECK(f.swaps().count() == 0 && f.swaps().dropped(), what);
-    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 50.0}, {"?", 27.0}}),
-          "filament 9 stays on T2's spool, the nine uncertain filaments' later grams are not booked");
+    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 20.0}, {"?", 57.0}}),
+          "T1 and T2 keep layers 1 and 2, the rest goes to nobody");
 }
 
-// After the overflow, colour changes between two certain trays and a backup
-// of a certain tray are still followed.
-static void testCertainTraysAfterOverflow(bool tableAtStart, const char* what) {
+// Review: after the frozen T1 -> T3, a T3 -> T5 backup and colour changes
+// T5 -> T2 -> T5 move nothing.
+static void testFrozenThenBackup(bool tableAtStart, const char* what) {
     Follow f(tableAtStart);
-    setNineOnT1(f, true);
+    setNineOnT1(f);
     f.send(source(0x0001));
-    f.send(source(0x0003));
     f.send(sourceLayer(0x0000, 2));
     f.send(source(0x0001));
-    f.send(source(0x0003));
     f.send(sourceLayer(0x0000, 3));
     f.send(source(0x0002));  // T1 ran out: nine filaments to T3, no room
     f.send(source(0x0001));
-    f.send(source(0x0003));
-    f.send(sourceLayer(0x0002, 4));  // T3 prints across the layer change
+    f.send(sourceLayer(0x0002, 4));
+    f.send(source(0x0100));  // T3 ran out: T5
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0100, 5));
+    f.send(source(0x0001));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 0, what);
+    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 20.0}, {"?", 57.0}}),
+          "no grams go to T3 or T5, the rest goes to nobody");
+}
+
+// Review: filament 9 went from T2 to backup T4, then T1's nine filaments
+// found no room; T2 coming back after that moves nothing.
+static void testFrozenThenReturn(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    setNineOnT1(f);
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0003, 2));  // T2 ran out: T4 takes filament 9
+    f.send(source(0x0000));
+    f.send(sourceLayer(0x0002, 3));  // T1 ran out: nine filaments to T3, no room
+    f.send(source(0x0001));          // T2 refilled
+    f.send(sourceLayer(0x0002, 4));
     f.send(sourceLayer(0x0001, 5));
-    f.send(source(0x0003));
-    f.send(source(0x0100));  // T4 ran out: T5 takes filament 10
-    f.send(source(0x0002));
     f.send(state("FINISH"));
     CHECK(f.swaps().count() == 1 && f.swaps().dropped(), what);
-    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 50.0}, {"0D", 400.0}, {"0E", 100.0}, {"?", 27.0}}),
-          "T2 and T4 keep their filaments, T5 takes filament 10 from layer 5 on");
+    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 10.0}, {"0D", 10.0}, {"?", 57.0}}),
+          "the swap before the freeze stands, everything after the cut goes to nobody");
 }
 
 static void testNoSwapOutsidePrinting() {
@@ -536,32 +551,15 @@ static void testSwapRules() {
     BambuFeedSwaps full;
     for (size_t i = 0; i < BambuFeedSwaps::MAX_SWAPS; i++) full.onFeed(planned, 1, i % 2 ? T3 : T1, i % 2 ? T1 : T3, 2);
     CHECK(full.count() == BambuFeedSwaps::MAX_SWAPS && !full.dropped(), "the list fills up");
-    CHECK(full.onFeed(planned, 1, T1, T3, 4) == 0 && full.dropped() && full.uncertain(0, 3) && !full.uncertain(0, 2) &&
-              !full.trayFor(0, T1, 3).valid && BambuTray::same(full.trayFor(0, T1, 2), T1),
-          "a swap with no room makes its filament uncertain from its cut on");
-    CHECK(full.onFeed(planned, 1, T3, T1, 5) == 0 && full.count() == BambuFeedSwaps::MAX_SWAPS,
-          "an uncertain filament takes part in no later switch");
+    CHECK(full.onFeed(planned, 1, T1, T3, 4) == 0 && full.dropped() && full.uncertain(3) && !full.uncertain(2) &&
+              !full.trayFor(0, T1, 3).valid && BambuTray::same(full.trayFor(0, T1, 2), T1) &&
+              !full.trayFor(2, T2, 3).valid && BambuTray::same(full.trayFor(2, T2, 2), T2),
+          "a switch with no room makes every filament uncertain from its cut on");
+    CHECK(full.onFeed(planned, 1, T3, T1, 5) == 0 && full.onFeed(planned, 3, T2, T4, 5) == 0 &&
+              full.count() == BambuFeedSwaps::MAX_SWAPS,
+          "no later switch is noted");
     full.clear();
-    CHECK(!full.dropped() && !full.uncertain(0, 9) && full.count() == 0, "clear forgets the uncertainty");
-
-    // Filaments 0 and 1 on T1 get uncertain going to T3; filament 2 is on T2.
-    const BambuSlot two[] = {T1, T1, T2};
-    BambuFeedSwaps shaky;
-    for (size_t i = 0; i < 4; i++) shaky.onFeed(two, 2, i % 2 ? T3 : T1, i % 2 ? T1 : T3, 2);
-    CHECK(shaky.count() == BambuFeedSwaps::MAX_SWAPS, "two filaments fill the history in four switches");
-    CHECK(shaky.onFeed(two, 3, T1, T3, 3) == 0 && shaky.uncertain(0, 2) && shaky.uncertain(1, 2), "the fifth is dropped");
-    shaky.clear();
-    shaky.onFeed(two, 3, T1, T4, 2);
-    CHECK(shaky.count() == 2, "a fresh history takes the switch");
-    BambuFeedSwaps fromShaky;
-    const BambuSlot nine[] = {T1, T1, T1, T1, T1, T1, T1, T1, T1, T2};
-    CHECK(fromShaky.onFeed(nine, 10, T1, T3, 3) == 0 && fromShaky.dropped(), "nine on T1 do not fit");
-    CHECK(fromShaky.onFeed(nine, 10, T2, T3, 4) == 0 && !fromShaky.uncertain(9, 9),
-          "a switch to a shaky tray is no backup and moves nothing");
-    CHECK(fromShaky.onFeed(nine, 10, T3, T5, 4) == 0 && !fromShaky.uncertain(9, 9),
-          "a switch from a shaky tray moves no certain filament that was not on it");
-    CHECK(fromShaky.onFeed(nine, 10, T2, T5, 5) == 1 && BambuTray::same(fromShaky.trayFor(9, T2, 4), T5),
-          "a certain tray's backup is still followed");
+    CHECK(!full.dropped() && !full.uncertain(9) && full.count() == 0, "clear ends the freeze");
 }
 
 static void testTrackerWithSwaps() {
@@ -596,10 +594,12 @@ int main() {
     testSwitchHistoryFull(false, "also when the table comes after the print");
     testSwitchTooBig(true, "a switch bigger than the room is not kept in part");
     testSwitchTooBig(false, "also when the table comes after the print");
-    testShakyBackupTray(true, "a tray that got a dropped switch is never taken for a backup");
-    testShakyBackupTray(false, "also when the table comes after the print");
-    testCertainTraysAfterOverflow(true, "certain trays are still followed after a dropped switch");
-    testCertainTraysAfterOverflow(false, "also when the table comes after the print");
+    testFrozenThenColourChanges(true, "a switch with no room freezes the print");
+    testFrozenThenColourChanges(false, "also when the table comes after the print");
+    testFrozenThenBackup(true, "no backup is followed after the freeze");
+    testFrozenThenBackup(false, "also when the table comes after the print");
+    testFrozenThenReturn(true, "no return is followed after the freeze");
+    testFrozenThenReturn(false, "also when the table comes after the print");
     testNoSwapOutsidePrinting();
     testSwapRules();
     testTrackerWithSwaps();

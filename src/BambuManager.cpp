@@ -441,8 +441,9 @@ void BambuManager::feedChanged(const BambuPrintEvent& event) {
                       event.slot.slot + 1, event.from.ams, event.from.slot + 1, static_cast<long>(layer));
     }
     if (!dropped && work_->swaps.dropped()) {
-        log.logPrintf("BambuManager: too many tray switches in this print to keep apart, later grams of the "
-                      "switched filament are not booked\n");
+        log.logPrintf("BambuManager: too many tray switches in this print to keep apart, grams from layer %ld on "
+                      "are not booked\n",
+                      static_cast<long>(layer));
     }
 }
 

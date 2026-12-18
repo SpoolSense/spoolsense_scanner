@@ -21,7 +21,8 @@
 // Grams of a filament with no known tray go to unmappedGrams() and are never
 // booked on a tray. A filament whose tray was swapped for a backup tray
 // (BambuFeedSwaps) is booked on the tray that fed each row; a row whose tray
-// the swaps no longer know goes to uncertainGrams(), never to a tray. Pure logic: no
+// the swaps no longer know (after a switch they could not keep) goes to
+// uncertainGrams(), never to a tray. Pure logic: no
 // heap, no Arduino. The caller keeps the row buffer and the swaps alive while
 // the tracker is in use; swaps noted later count for the rows not yet booked.
 
@@ -128,7 +129,7 @@ private:
     }
 
     void book(const BambuUsageRow& row) {
-        if (swaps_ && swaps_->uncertain(row.filament, row.layer)) {
+        if (swaps_ && swaps_->uncertain(row.layer)) {
             uncertain_ += row.grams;
             return;
         }
