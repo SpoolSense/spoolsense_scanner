@@ -480,6 +480,15 @@ void WebServerManager::handleApiRegisterUid() {
         sendError(400, "UID is required");
         return;
     }
+    // One canonical UID from here on. One that does not normalize is refused
+    // before any lookup or create: no lookup could find its spool again, so
+    // every call would create another one.
+    char uidKey[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, uidKey, sizeof(uidKey))) {
+        sendError(400, "UID must be hex");
+        return;
+    }
+    uid = uidKey;
     if (strlen(manufacturer) == 0) {
         sendError(400, "Manufacturer is required");
         return;
@@ -746,6 +755,12 @@ void WebServerManager::handleApiSpoolmanLink() {
             return;
         }
     }
+    char nfcKey[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(nfcId, nfcKey, sizeof(nfcKey))) {
+        sendError(400, "nfc_id must be hex characters only");
+        return;
+    }
+    nfcId = nfcKey;
 
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     if (!baseUrl || strlen(baseUrl) == 0) {
@@ -2764,6 +2779,14 @@ void WebServerManager::handleApiSpoolmanSaveEnrichment() {
         _server.send(400, "application/json", "{\"error\":\"uid required\"}");
         return;
     }
+    // Canonical UID, refused before any lookup or create when it does not
+    // normalize (it would mint a new spool on every save)
+    char uidKey[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, uidKey, sizeof(uidKey))) {
+        _server.send(400, "application/json", "{\"error\":\"uid must be hex\"}");
+        return;
+    }
+    uid = uidKey;
 
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     if (xSemaphoreTake(g_httpMutex, HTTP_MUTEX_TIMEOUT) != pdTRUE) {

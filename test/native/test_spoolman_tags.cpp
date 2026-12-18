@@ -541,6 +541,96 @@ static void testPre027Server() {
     CHECK(!spoolCandidateUsable(false, "\"11223344\"", 0, "AABBCCDD"), "P6 tier 2/3: other nfc_id stale as before");
 }
 
+// A register path on a fake Spoolman: look the UID up, create on a clean
+// not-found with extra.nfc_id set to the UID as sent, the way syncSpool,
+// /api/register-uid and save-enrichment do.
+struct FakeRegistry {
+    struct Spool { int32_t id; char nfc[80]; };
+    Spool spools[16];
+    int count = 0;
+    int fetches = 0;
+    int creates = 0;
+
+    bool fetch(SpoolUidMatcher& m) {
+        fetches++;
+        char json[2048];
+        size_t n = (size_t)snprintf(json, sizeof(json), "[");
+        for (int i = 0; i < count; i++) {
+            n += (size_t)snprintf(json + n, sizeof(json) - n,
+                                  "%s{\"id\":%ld,\"archived\":false,\"extra\":{\"nfc_id\":\"\\\"%s\\\"\"},\"tags\":[]}",
+                                  i ? "," : "", (long)spools[i].id, spools[i].nfc);
+        }
+        snprintf(json + n, sizeof(json) - n, "]");
+        const_buffer_stream stm((const uint8_t*)json, strlen(json));
+        json_reader reader(stm);
+        return walkSpoolListForUid(reader, m);
+    }
+    int32_t registerUid(const char* uid) {
+        SpoolUidMatcher m;
+        int r = lookupSpoolForUid(uid, m, [this](SpoolUidMatcher& mm) { return fetch(mm); });
+        if (r != -1) return r;
+        Spool& sp = spools[count++];
+        sp.id = 100 + count;
+        snprintf(sp.nfc, sizeof(sp.nfc), "%s", uid ? uid : "");
+        creates++;
+        return sp.id;
+    }
+};
+
+static void testBadUid() {
+    printf("-- a UID that does not normalize\n");
+    const char* bad[] = {"", "XYZ", "DEADBEEG", "0x", "\"\"", "::", "AB CD!",
+                         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
+    bool allRefused = true;
+    for (const char* uid : bad) {
+        FakeRegistry reg;
+        for (int i = 0; i < 3; i++) {
+            if (reg.registerUid(uid) != -2) allRefused = false;
+        }
+        if (reg.creates != 0 || reg.fetches != 0 || reg.count != 0) allRefused = false;
+    }
+    CHECK(allRefused, "B1 every bad UID is refused before the list is read, three calls, no spool created");
+    {
+        FakeRegistry reg;
+        CHECK(reg.registerUid(nullptr) == -2 && reg.creates == 0 && reg.fetches == 0, "B1 null UID refused");
+    }
+    {
+        // What made the duplicates: a spool stored under a bad UID can never
+        // match it again, so each lookup was a clean not-found
+        WalkResult r = walk("[{\"id\":5,\"archived\":false,\"extra\":{\"nfc_id\":\"\\\"XYZ\\\"\"}}]", "XYZ");
+        CHECK(r.ok && r.id == -1, "B2 a stored bad nfc_id never matches its own UID");
+        SpoolUidMatcher m;
+        CHECK(!m.begin("XYZ") && !m.keyValid(), "B2 matcher reports the refused key");
+    }
+    {
+        FakeRegistry reg;
+        int32_t a = reg.registerUid("aa:bb:cc:dd");
+        int32_t b = reg.registerUid("AABBCCDD");
+        int32_t c = reg.registerUid("\"aabbccdd\"");
+        CHECK(a > 0 && a == b && b == c && reg.creates == 1, "B3 a good UID in any spelling creates one spool");
+    }
+    {
+        FakeRegistry reg;
+        reg.registerUid("AABBCCDD");
+        CHECK(reg.registerUid("XYZ") == -2 && reg.creates == 1 && reg.fetches == 1,
+              "B4 a bad UID next to good spools: refused, no fetch, no create");
+    }
+    {
+        char uid[17] = "de:ad:be:ef";
+        CHECK(spoolmanCanonicalizeUid(uid, sizeof(uid)) && strcmp(uid, "DEADBEEF") == 0,
+              "B5 canonicalize in place");
+        char same[17] = "04A2B3C4D5E6F7";
+        CHECK(spoolmanCanonicalizeUid(same, sizeof(same)) && strcmp(same, "04A2B3C4D5E6F7") == 0,
+              "B5 a reader UID is already canonical");
+        char junk[17] = "NOT-A-UID";
+        CHECK(!spoolmanCanonicalizeUid(junk, sizeof(junk)) && strcmp(junk, "NOT-A-UID") == 0,
+              "B5 bad UID refused, left untouched");
+        CHECK(!spoolmanCanonicalizeUid(nullptr, 17), "B5 null refused");
+    }
+    CHECK(!spoolCandidateUsable(false, "", 0, "XYZ") && !spoolCandidateUsable(false, "\"\"", 0, ""),
+          "B6 tier 2/3 never adopt a blank spool for a bad UID");
+}
+
 int main() {
     printf("=== Spoolman native tag tests ===\n");
     testNormalize();
@@ -551,6 +641,7 @@ int main() {
     testSmallBodies();
     testLinkFlow();
     testPre027Server();
+    testBadUid();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

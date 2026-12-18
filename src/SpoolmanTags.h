@@ -39,6 +39,17 @@ inline bool spoolmanNormalizeUid(const char* in, char* out, size_t outSize) {
     return true;
 }
 
+// Rewrites uid in place to its canonical form (never longer than the input).
+// False, uid untouched, when it does not normalize.
+inline bool spoolmanCanonicalizeUid(char* uid, size_t size) {
+    char key[SPOOLMAN_UID_BUF];
+    if (uid == nullptr || !spoolmanNormalizeUid(uid, key, sizeof(key))) return false;
+    size_t n = strlen(key);
+    if (n + 1 > size) return false;
+    memcpy(uid, key, n + 1);
+    return true;
+}
+
 enum class UidMatchSource : uint8_t { None, NfcId, Native };
 
 class SpoolUidMatcher {
@@ -105,6 +116,7 @@ public:
         return UidMatchSource::None;
     }
 
+    bool keyValid() const { return keyValid_; }
     bool tagsKeySeen() const { return tagsKey_; }
     uint32_t spoolsSeen() const { return spools_; }
 
@@ -191,6 +203,8 @@ inline const char* nativeTagFormat(const char* tagFormat) {
 
 inline bool spoolCandidateUsable(bool archived, const char* nfcIdRaw, uint8_t nativeTagCount,
                                  const char* uid) {
+    char key[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return false;
     if (archived) return false;
     if (nativeTagCount > 0) return false;
     char nfc[SPOOLMAN_UID_BUF];
@@ -203,7 +217,5 @@ inline bool spoolCandidateUsable(bool archived, const char* nfcIdRaw, uint8_t na
         }
         return true;
     }
-    char key[SPOOLMAN_UID_BUF];
-    if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return false;
     return strcmp(nfc, key) == 0;
 }

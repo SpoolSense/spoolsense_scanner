@@ -105,6 +105,19 @@ inline bool walkSpoolListForUid(::json::json_reader& reader, SpoolUidMatcher& m)
     return !(parseError || !sawAnyNode || truncated || !docComplete);
 }
 
+// Tier-1 lookup of a UID: id >= 0 found, -1 clean not-found (the only result
+// a caller may create a spool on), -2 lookup failed or UID refused. A UID that
+// does not normalize is refused before fetchList runs: no stored tag could
+// ever match it, so a create on "not found" would add a new spool on every
+// call. fetchList(matcher) streams the list into the matcher, false on failure.
+template <typename FetchList>
+inline int lookupSpoolForUid(const char* uid, SpoolUidMatcher& m, FetchList fetchList) {
+    if (!m.begin(uid)) return -2;
+    if (!fetchList(m)) return -2;
+    int32_t winner = m.winnerId();
+    return winner >= 0 ? winner : -1;
+}
+
 // Calls onField(name, reader) for each scalar field of the outermost object;
 // nested containers are skipped. Returns false unless that object closes.
 template <typename OnField>

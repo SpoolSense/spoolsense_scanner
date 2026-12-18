@@ -1447,6 +1447,15 @@ void SpoolmanManager::taskLoop() {
             msg.payload.spoolmanSynced.spool_id[sizeof(msg.payload.spoolmanSynced.spool_id) - 1] = '\0';
             msg.payload.spoolmanSynced.is_uid_lookup = req.lookup_only;
 
+            // One canonical UID for every Spoolman call below. A UID that does
+            // not normalize is refused before any lookup: no lookup could find
+            // its spool again, so every sync would create another one.
+            if (!spoolmanCanonicalizeUid(req.spool_id, sizeof(req.spool_id))) {
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman sync refused, UID '%s' is not hex\n", req.spool_id);
+                ApplicationManager::getInstance().sendMessage(msg);
+                continue;
+            }
+
             processSyncRequest(req, msg);
             while (!msg.payload.spoolmanSynced.success &&
                    WebServerManager::getInstance().otaExclusive()) {
@@ -1956,13 +1965,15 @@ SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t sp
 int SpoolmanManager::matchSpoolListNoLock(const char* uid, UidMatchSource* source) {
     if (source) *source = UidMatchSource::None;
     SpoolUidMatcher matcher;
-    matcher.begin(uid);
-    bool ok = streamMatchSpoolList("/api/v1/spool", matcher);
-    noteSpoolList(ok, matcher.spoolsSeen(), matcher.tagsKeySeen());
-    if (!ok) return -2;
-
-    int32_t winner = matcher.winnerId();
-    if (winner < 0) return -1;
+    int32_t winner = lookupSpoolForUid(uid, matcher, [this](SpoolUidMatcher& m) {
+        bool ok = streamMatchSpoolList("/api/v1/spool", m);
+        noteSpoolList(ok, m.spoolsSeen(), m.tagsKeySeen());
+        return ok;
+    });
+    if (winner == -2 && !matcher.keyValid()) {
+        LogBuffer::getInstance().logPrintf("ERROR: Spoolman lookup refused, UID '%s' is not hex\n", uid ? uid : "");
+    }
+    if (winner < 0) return winner;
     if (source) *source = matcher.source();
 
     int32_t shadowed[SpoolUidMatcher::MAX_LEGACY];
@@ -2053,9 +2064,15 @@ int SpoolmanManager::findSpoolIdByUidNoLock(const char* uid) {
     return matchSpoolListNoLock(uid, nullptr);
 }
 
-float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* success) {
+float SpoolmanManager::deductFromSpoolman(const char* rawUid, float grams, bool* success) {
     if (success) *success = false;
     if (!isConfigured()) return 0.0f;
+    char uid[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(rawUid, uid, sizeof(uid))) {
+        LogBuffer::getInstance().logPrintf("ERROR: Spoolman deduction refused, UID '%s' is not hex\n",
+                                           rawUid ? rawUid : "");
+        return 0.0f;
+    }
     if (WebServerManager::getInstance().otaExclusive()) {
         Serial.println("SpoolmanManager: deduct deferred (OTA)");
         return 0.0f;
