@@ -319,7 +319,19 @@ static void testDrain() {
         ScanPingEntry e{};
         m.push("01", nullptr, 0);
         CHECK(m.pop(e) && m.requeueFront(e) && m.size() == 1 && m.pop(e) && strcmp(e.uid, "01") == 0,
-              "requeue into an empty ring (head wraps backwards)");
+              "requeue into an empty ring");
+        // Two more push/pop pairs leave head_ on the last slot; the next pop
+        // wraps it to 0, so the requeue must wrap it back to the last slot.
+        for (int i = 0; i < 2; ++i) {
+            char u[4];
+            snprintf(u, sizeof(u), "%02X", 0x20 + i);
+            m.push(u, nullptr, 10000 + i * 5000);
+            m.pop(e);
+        }
+        m.push("2F", nullptr, 30000);
+        CHECK(m.pop(e) && m.requeueFront(e) && m.size() == 1 && m.pop(e) && strcmp(e.uid, "2F") == 0 &&
+                  m.size() == 0,
+              "requeue when the pop wrapped head to slot 0 (head wraps backwards)");
         m.push("0A", nullptr, 100);
         m.pop(e);
         for (int i = 0; i < 4; ++i) {
