@@ -2140,6 +2140,27 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
     char usePath[72];
     snprintf(usePath, sizeof(usePath), "/api/v1/spool/%d/use", spoolId);
     code = httpPut(usePath, body.c_str(), response);
+
+    // A transport error can come after Spoolman applied the use: read the
+    // spool again so a retry does not take the same grams off twice.
+    if (code < 0) {
+        String check;
+        JsonDocument now;
+        if (httpGet(path, check) == 200 &&
+            !deserializeJson(now, check, DeserializationOption::Filter(weightOnly)) &&
+            !now["remaining_weight"].isNull()) {
+            float seen = now["remaining_weight"] | 0.0f;
+            if (fabsf(seen - newRemaining) < 0.05f) {
+                Serial.printf("SpoolmanManager: use reply lost (%d), spool %d shows it applied\n", code, spoolId);
+                code = 200;
+                response = check;
+            } else if (fabsf(seen - currentRemaining) >= 0.05f) {
+                Serial.printf("SpoolmanManager: use reply lost (%d), spool %d changed to %.1fg, cannot tell if applied\n",
+                              code, spoolId, seen);
+                LogBuffer::getInstance().logPrintf("WARN: Spoolman use reply lost for spool %d, kept pending\n", spoolId);
+            }
+        }
+    }
     xSemaphoreGive(httpMutex_);
 
     if (code == 200) {
