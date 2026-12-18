@@ -957,6 +957,56 @@ static void testNameCuts() {
     CHECK(!strcmp(out, "PETG"), "a cut right after the separator drops it");
 }
 
+// More trays reported than fit: the active tray first, then the linked ones,
+// then the rest, each in report order.
+static void testTrayChoice() {
+    uint8_t rank[20];
+    uint8_t keep[20];
+    for (int i = 0; i < 16; i++) rank[i] = L::trayRank(false, true);
+    rank[16] = L::trayRank(true, false);
+    rank[17] = L::trayRank(false, false);
+    size_t kept = L::keepTrays(rank, 18, 16, keep);
+    bool linkedKept = true;
+    for (int i = 1; i < 16; i++) linkedKept = linkedKept && keep[i] == i - 1;
+    CHECK(kept == 16 && keep[0] == 16, "16 linked trays before an unlinked active one: the active one is kept");
+    CHECK(linkedKept, "then the linked trays in report order, the last one left out");
+
+    rank[0] = L::trayRank(false, false);
+    rank[1] = L::trayRank(false, true);
+    rank[2] = L::trayRank(true, true);
+    rank[3] = L::trayRank(false, false);
+    kept = L::keepTrays(rank, 4, 3, keep);
+    CHECK(kept == 3 && keep[0] == 2 && keep[1] == 1 && keep[2] == 0, "active, linked, then the rest");
+    kept = L::keepTrays(rank, 4, 16, keep);
+    CHECK(kept == 4 && keep[3] == 3, "with room enough every tray is kept");
+    CHECK(L::keepTrays(rank, 0, 16, keep) == 0 && L::keepTrays(rank, 4, 0, keep) == 0, "no trays or no room: none kept");
+}
+
+// Trays left out are counted in the header as "+N".
+static void testOmittedMarker() {
+    BambuScreenState s = amsUnits(16);
+    s.traysOmitted = 3;
+    checkRules(s, "trays left out, idle");
+    Frame f = frameOf(s);
+    const L::TextItem* more = findText(f, "+3");
+    CHECK(more && L::contains(f.layout.header, L::textRect(*more)) && hasText(f, "Ready"),
+          "idle: the header says Ready and +3");
+
+    printFrom(s, 5);
+    checkRules(s, "trays left out, printing");
+    f = frameOf(s);
+    CHECK(hasText(f, "+3") && hasText(f, "Printing") && hasText(f, "12/80"), "printing: +3 beside the layer count");
+
+    s.staged = true;
+    checkRules(s, "trays left out, staged");
+    f = frameOf(s);
+    CHECK(!hasText(f, "+3") && findText(f, "Put spool in a tray") && findText(f, "Put spool in a tray")->size == 2,
+          "staged: the instruction keeps the whole header");
+
+    BambuScreenState none = amsUnits(16);
+    CHECK(!anyTextContains(frameOf(none), "+"), "nothing left out: no marker");
+}
+
 int main() {
     printf("=== Bambu screen layout ===\n");
     testOwnerIdle();
@@ -979,6 +1029,8 @@ int main() {
     testFlagCard();
     testFlagsMany();
     testNameCuts();
+    testTrayChoice();
+    testOmittedMarker();
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);
     return failures ? 1 : 0;
 }

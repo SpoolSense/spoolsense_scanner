@@ -52,6 +52,7 @@ struct BambuScreenState {
     bool usageKnown;      // the grams figures of this print can be trusted
     int8_t activeIndex;   // index into trays, NO_TRAY when none is feeding
     uint8_t trayCount;
+    uint8_t traysOmitted;  // reported trays left out for lack of room
     int32_t layer;        // 0 when not known
     int32_t totalLayers;  // 0 when not known
     float activeUsedGrams;  // what the active tray has used in this print so far

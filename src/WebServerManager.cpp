@@ -1369,7 +1369,18 @@ bool WebServerManager::runOtaDownload(WebServerManager* self) {
     // handshake (the heap-critical window; exactly two exits below release
     // it) and is freed for the streaming phase, where the flag alone stands
     // the tickers down.
-    if (g_httpMutex && xSemaphoreTake(g_httpMutex, pdMS_TO_TICKS(30000)) != pdTRUE) {
+    // Requests that skip the mutex (the Bambu download) stop at their next
+    // look at otaExclusive(); they are waited out the same way.
+    bool drained = !g_httpMutex || xSemaphoreTake(g_httpMutex, pdMS_TO_TICKS(30000)) == pdTRUE;
+    if (drained) {
+        const uint32_t waitStart = millis();
+        while (self->_unlockedRequests.load() > 0 && millis() - waitStart < OTA_UNLOCKED_WAIT_MS) delay(10);
+        if (self->_unlockedRequests.load() > 0) {
+            if (g_httpMutex) xSemaphoreGive(g_httpMutex);
+            drained = false;
+        }
+    }
+    if (!drained) {
         Serial.println("OTA: HTTP busy, aborting");
         NFCManager::getInstance().resumeScanTask();
         snprintf(self->_otaError, sizeof(self->_otaError), "Device busy — try again");

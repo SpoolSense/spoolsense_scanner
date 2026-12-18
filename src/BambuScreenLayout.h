@@ -195,6 +195,25 @@ inline Mode modeFor(const BambuScreenState& s) {
     return Mode::Grid;
 }
 
+// ---- which trays make the list ------------------------------------------------
+
+// When the printer reports more trays than fit, the active tray is kept
+// first, then the linked ones, then the rest, each group in report order.
+constexpr uint8_t TRAY_RANKS = 3;
+inline uint8_t trayRank(bool active, bool linked) { return active ? 0 : linked ? 1 : 2; }
+
+// rank[i] is trayRank() of reported tray i. keep gets the indices of the trays
+// kept, at most capacity, and the count of them is returned.
+inline size_t keepTrays(const uint8_t* rank, size_t count, size_t capacity, uint8_t* keep) {
+    size_t kept = 0;
+    for (uint8_t r = 0; r < TRAY_RANKS; r++) {
+        for (size_t i = 0; i < count && kept < capacity; i++) {
+            if (rank[i] == r) keep[kept++] = static_cast<uint8_t>(i);
+        }
+    }
+    return kept;
+}
+
 // ---- colours ---------------------------------------------------------------
 
 inline uint32_t rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -697,7 +716,16 @@ inline void headerTexts(const BambuScreenState& s, const Layout& l, Fn&& fn) {
     const char* text;
     uint32_t color;
     headerWords(s, words, sizeof(words), text, color);
-    const Rect box{l.header.x + HEADER_PAD, l.header.y, l.header.w - 2 * HEADER_PAD, l.header.h};
+    Rect box{l.header.x + HEADER_PAD, l.header.y, l.header.w - 2 * HEADER_PAD, l.header.h};
+    // Trays left out for lack of room: a small "+N" at the right end. Not
+    // beside the staged instruction, which needs the whole width.
+    if (s.traysOmitted > 0 && l.mode != Mode::Message && !s.staged) {
+        char more[8];
+        snprintf(more, sizeof(more), "+%u", static_cast<unsigned>(s.traysOmitted));
+        const int w = textWidth(more, 1);
+        emitText(fn, more, {box.right() - w, box.y, w, box.h}, Anchor::MiddleRight, 1, COLOR_SUBTEXT);
+        box.w -= w + GLYPH_W;
+    }
     char layers[24] = "";
     const bool printing = s.phase == BambuScreenState::Phase::Printing && !s.staged;
     if (printing && s.layer > 0 && s.totalLayers > 0) {

@@ -27,6 +27,18 @@ public:
         return _otaState == OtaState::DOWNLOADING || _otaState == OtaState::FLASHING;
     }
 
+    // An outbound request that does not take g_httpMutex (the Bambu print
+    // file download) runs between these. Enter is false while an update runs;
+    // an update waits until every request that entered has left, so none is
+    // in flight through its TLS handshake.
+    bool enterUnlockedRequest() {
+        _unlockedRequests.fetch_add(1);
+        if (!otaExclusive()) return true;
+        _unlockedRequests.fetch_sub(1);
+        return false;
+    }
+    void leaveUnlockedRequest() { _unlockedRequests.fetch_sub(1); }
+
     // Call once in setup() after WiFi is connected or AP mode started.
     // Registers routes, starts mDNS as "spoolsense" (STA only).
     bool begin(bool apMode = false, uint16_t port = 80);
@@ -154,6 +166,9 @@ private:
     static bool runOtaDownload(WebServerManager* self);
     enum class OtaState : uint8_t { IDLE, DOWNLOADING, FLASHING, SUCCESS, FAILED };
     std::atomic<OtaState> _otaState{OtaState::IDLE};
+    std::atomic<uint8_t> _unlockedRequests{0};
+    // Covers a request caught in its connect, handshake and header wait.
+    static constexpr uint32_t OTA_UNLOCKED_WAIT_MS = 40000;
     char _otaUrl[512] = {0};
     char _otaError[64] = {0};
     // Set by a handler that must restart; done at the start of the next

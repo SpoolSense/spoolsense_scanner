@@ -31,7 +31,8 @@
 // The shared HTTP mutex is not taken: this build has PSRAM for the TLS
 // sessions, and holding the mutex for a download of minutes would time out
 // Spoolman and the web pages. A download stops when a firmware update starts,
-// also in the middle of a chunk.
+// also in the middle of a chunk, and the update waits until no request is in
+// flight (WebServerManager::enterUnlockedRequest).
 
 class BambuRangeReader {
 public:

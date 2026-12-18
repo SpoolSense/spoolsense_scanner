@@ -18,6 +18,7 @@
 #endif
 #include <cmath>
 #include "SpoolCacheJson.h"
+#include "SpoolmanWeight.h"
 #include "openprinttag_lib.h"
 #include "LogBuffer.h"
 #include "WebServerManager.h"
@@ -1275,10 +1276,8 @@ bool SpoolmanManager::getSpoolDetails(int32_t spoolmanId, SpoolDetails& outDetai
     }
 
     if (outDetails.initial_weight_g == 0.0f) outDetails.initial_weight_g = 1000.0f;
-    if (outDetails.remaining_weight_g == 0.0f) {
-        float calculated = outDetails.initial_weight_g - usedWeight;
-        outDetails.remaining_weight_g = calculated > 0.0f ? calculated : 0.0f;
-    }
+    outDetails.remaining_weight_g = spoolmanRemainingGrams(outDetails.weight_known, outDetails.remaining_weight_g,
+                                                           outDetails.initial_weight_g, usedWeight);
 
     bool hasId = outDetails.spoolman_id > 0;
     bool hasMaterial = outDetails.material_type[0] != '\0';

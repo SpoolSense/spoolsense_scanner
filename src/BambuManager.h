@@ -105,7 +105,8 @@ public:
     // the screen. Does nothing until the printer has reported once.
     void refreshScreen();
     // Drops a scan whose five minutes ran out, so the screen stops asking for
-    // a tray also when the printer sends nothing. Cheap; call now and then.
+    // a tray also when the printer sends nothing, and posts a redraw that
+    // found the app queue full. Cheap; call now and then.
     void expireStaging();
 
 private:

@@ -10,6 +10,7 @@
 #include "BambuJobFetch.h"
 #include "BambuLink.h"
 #include "BambuMatch.h"
+#include "BambuScreenLayout.h"
 #include "DeductionManager.h"
 #include "LogBuffer.h"
 #include "TaskUtils.h"
@@ -264,8 +265,10 @@ void BambuManager::expireStaging() {
     if (!work_) return;
     {
         Locked hold(lock_);
-        // Before the first report the printer view is not drawn yet.
-        if (!expireStagingLocked(millis()) || !reported_) return;
+        expireStagingLocked(millis());
+        // Before the first report the printer view is not drawn yet. A redraw
+        // a full app queue turned away is posted again from here.
+        if (!reported_ || !screenDirty_) return;
     }
     publishChanges();
 }
@@ -856,8 +859,8 @@ void BambuManager::liveUse(float* used) const {
 }
 
 // Caller holds lock_. Trays come out in unit order, then slot order. When
-// there are more than capacity, the active tray and the linked ones are kept
-// first and *omitted counts the rest.
+// there are more than capacity, the active tray is kept first, then the linked
+// ones (BambuScreenLayout::keepTrays), and *omitted counts the rest.
 size_t BambuManager::buildTrays(TrayView* out, size_t capacity, size_t* omitted) {
     const BambuPrintMonitor& monitor = work_->monitor;
     bool usageKnown;
@@ -867,73 +870,74 @@ size_t BambuManager::buildTrays(TrayView* out, size_t capacity, size_t* omitted)
     float used[BambuTrayLinks::MAX_LINKS];
     liveUse(used);
 
-    size_t count = 0;
-    size_t left = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        for (size_t i = 0; i < monitor.trayCount(); i++) {
-            const BambuTrayState& seen = *monitor.tray(i);
-            const BambuSpool spool = links_.spoolFor(seen.slot);
-            const bool active = BambuTray::same(source, seen.slot);
-            if ((pass == 0) != (active || spool.known())) continue;
-            if (count == capacity) {
-                left++;
-                continue;
-            }
-            TrayView view = {};
-            BambuScreenTray& tray = view.tray;
-            tray.ams = seen.slot.ams;
-            tray.slot = seen.slot.slot;
-            tray.present = seen.present;
-            tray.described = seen.loaded;
-            tray.hasColor = seen.hasColor;
-            tray.color[0] = static_cast<uint8_t>(seen.color >> 24);
-            tray.color[1] = static_cast<uint8_t>(seen.color >> 16);
-            tray.color[2] = static_cast<uint8_t>(seen.color >> 8);
-            snprintf(tray.type, sizeof(tray.type), "%.*s", static_cast<int>(sizeof(seen.type)), seen.type);
-            tray.active = active;
-            tray.gramsLeft = BambuScreenTray::GRAMS_UNKNOWN;
-            view.spoolmanId = BambuTrayLinks::NO_SPOOLMAN_ID;
+    const size_t reported = monitor.trayCount();
+    uint8_t rank[BambuPrintMonitor::MAX_TRAYS];
+    uint8_t keep[BambuPrintMonitor::MAX_TRAYS];
+    for (size_t i = 0; i < reported; i++) {
+        const BambuSlot slot = monitor.tray(i)->slot;
+        rank[i] = BambuScreenLayout::trayRank(BambuTray::same(source, slot), links_.spoolFor(slot).known());
+    }
+    const size_t kept = BambuScreenLayout::keepTrays(rank, reported, capacity, keep);
 
-            if (spool.known()) {
-                tray.linked = true;
-                copyText(view.uid, sizeof(view.uid), spool.uid);
-                view.spoolmanId = spool.spoolmanId;
-                const BambuSpoolNote* note = notes_.find(spool.uid);
-                if (note) {
-                    tray.gramsLeft = note->gramsLeft;
-                    // While a print runs, count down with what this spool
-                    // supplied so far. The note itself changes once, when
-                    // the print is settled.
-                    if (tray.gramsLeft != BambuScreenTray::GRAMS_UNKNOWN) {
-                        float spoolUsed = 0.0f;
-                        for (size_t k = 0; k < links_.count(); k++) {
-                            if (strcmp(links_.link(k).spool.uid, spool.uid) == 0) spoolUsed = used[k];
-                        }
-                        const float remaining = static_cast<float>(tray.gramsLeft) - spoolUsed;
-                        tray.gramsLeft = remaining <= 0.0f ? 0 : static_cast<int32_t>(remaining + 0.5f);
+    size_t count = 0;
+    for (size_t k = 0; k < kept; k++) {
+        const BambuTrayState& seen = *monitor.tray(keep[k]);
+        const BambuSpool spool = links_.spoolFor(seen.slot);
+        const bool active = BambuTray::same(source, seen.slot);
+        TrayView view = {};
+        BambuScreenTray& tray = view.tray;
+        tray.ams = seen.slot.ams;
+        tray.slot = seen.slot.slot;
+        tray.present = seen.present;
+        tray.described = seen.loaded;
+        tray.hasColor = seen.hasColor;
+        tray.color[0] = static_cast<uint8_t>(seen.color >> 24);
+        tray.color[1] = static_cast<uint8_t>(seen.color >> 16);
+        tray.color[2] = static_cast<uint8_t>(seen.color >> 8);
+        snprintf(tray.type, sizeof(tray.type), "%.*s", static_cast<int>(sizeof(seen.type)), seen.type);
+        tray.active = active;
+        tray.gramsLeft = BambuScreenTray::GRAMS_UNKNOWN;
+        view.spoolmanId = BambuTrayLinks::NO_SPOOLMAN_ID;
+
+        if (spool.known()) {
+            tray.linked = true;
+            copyText(view.uid, sizeof(view.uid), spool.uid);
+            view.spoolmanId = spool.spoolmanId;
+            const BambuSpoolNote* note = notes_.find(spool.uid);
+            if (note) {
+                tray.gramsLeft = note->gramsLeft;
+                // While a print runs, count down with what this spool
+                // supplied so far. The note itself changes once, when
+                // the print is settled.
+                if (tray.gramsLeft != BambuScreenTray::GRAMS_UNKNOWN) {
+                    float spoolUsed = 0.0f;
+                    for (size_t j = 0; j < links_.count(); j++) {
+                        if (strcmp(links_.link(j).spool.uid, spool.uid) == 0) spoolUsed = used[j];
                     }
-                    copyText(tray.spoolType, sizeof(tray.spoolType), note->type);
-                    tray.spoolHasColor = note->hasColor;
-                    memcpy(tray.spoolColor, note->color, sizeof(tray.spoolColor));
-                    // Only a tray with a spool in it can disagree with the spool.
-                    if (tray.present) {
-                        tray.materialMismatch =
-                            BambuMatch::material(note->type, tray.type) == BambuMatch::Verdict::Different;
-                        tray.colorMismatch = BambuMatch::color(note->hasColor, note->color, tray.hasColor,
-                                                               tray.color) == BambuMatch::Verdict::Different;
-                    }
+                    const float remaining = static_cast<float>(tray.gramsLeft) - spoolUsed;
+                    tray.gramsLeft = remaining <= 0.0f ? 0 : static_cast<int32_t>(remaining + 0.5f);
+                }
+                copyText(tray.spoolType, sizeof(tray.spoolType), note->type);
+                tray.spoolHasColor = note->hasColor;
+                memcpy(tray.spoolColor, note->color, sizeof(tray.spoolColor));
+                // Only a tray with a spool in it can disagree with the spool.
+                if (tray.present) {
+                    tray.materialMismatch =
+                        BambuMatch::material(note->type, tray.type) == BambuMatch::Verdict::Different;
+                    tray.colorMismatch = BambuMatch::color(note->hasColor, note->color, tray.hasColor,
+                                                           tray.color) == BambuMatch::Verdict::Different;
                 }
             }
-
-            size_t at = count++;
-            while (at > 0 && before(tray, out[at - 1].tray)) {
-                out[at] = out[at - 1];
-                at--;
-            }
-            out[at] = view;
         }
+
+        size_t at = count++;
+        while (at > 0 && before(tray, out[at - 1].tray)) {
+            out[at] = out[at - 1];
+            at--;
+        }
+        out[at] = view;
     }
-    if (omitted) *omitted = left;
+    if (omitted) *omitted = reported - kept;
     return count;
 }
 
@@ -963,8 +967,10 @@ void BambuManager::fillScreen(BambuScreenState& out) {
     out.totalLayers = work_->monitor.totalLayers();
     copyText(out.job, sizeof(out.job), job_.subtaskName);
 
-    const size_t count = buildTrays(views_, BambuScreenState::MAX_TRAYS, nullptr);
+    size_t omitted = 0;
+    const size_t count = buildTrays(views_, BambuScreenState::MAX_TRAYS, &omitted);
     out.trayCount = static_cast<uint8_t>(count);
+    out.traysOmitted = static_cast<uint8_t>(omitted);
     for (size_t i = 0; i < count; i++) {
         out.trays[i] = views_[i].tray;
         if (!out.trays[i].active) continue;

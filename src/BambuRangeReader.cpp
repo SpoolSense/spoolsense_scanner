@@ -8,6 +8,18 @@
 #include "BambuDownloadRules.h"
 #include "WebServerManager.h"
 
+namespace {
+
+// A firmware update waits for the request to let go of its connection.
+struct UpdateHold {
+    bool entered = WebServerManager::getInstance().enterUnlockedRequest();
+    ~UpdateHold() {
+        if (entered) WebServerManager::getInstance().leaveUnlockedRequest();
+    }
+};
+
+}  // namespace
+
 bool BambuRangeReader::open(const char* url) {
     close();
     otaStopped_ = false;
@@ -225,9 +237,12 @@ bool BambuRangeReader::request(Lane& lane, const char* url, uint32_t offset, uin
                                size_t* got) {
     lane.fileSize = 0;
     lane.otaStop = false;
-    if (WebServerManager::getInstance().otaExclusive()) {
+    const UpdateHold hold;
+    if (!hold.entered) {
         lane.otaStop = true;
         laneFail(lane, "stopped for a firmware update");
+        // A kept-alive connection must not wait out the update either.
+        lane.tls.stop();
         return false;
     }
     const uint32_t started = millis();
@@ -249,7 +264,11 @@ bool BambuRangeReader::request(Lane& lane, const char* url, uint32_t offset, uin
     const int code = lane.http.GET();
     const int size = lane.http.getSize();
     BambuDownloadRules::ContentRange answered = {};
-    if (code != 206) {
+    if (WebServerManager::getInstance().otaExclusive()) {
+        // The update started while this request was being answered.
+        lane.otaStop = true;
+        laneFail(lane, "%s stopped for a firmware update", range);
+    } else if (code != 206) {
         // 200 would be the whole file: the server ignored the range.
         laneFail(lane, "%s answered HTTP %d", range, code);
     } else if (size <= 0 || static_cast<size_t>(size) > CHUNK_SIZE ||
