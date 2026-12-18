@@ -428,7 +428,9 @@ void BambuManager::loadedOutsidePrint(const BambuSlot& slot) {
 // was planned on has switched to a backup tray: from this layer on, the
 // filament's grams belong to that tray (BambuFeedSwaps).
 void BambuManager::feedChanged(const BambuPrintEvent& event) {
-    if (!following() || !printingNow() || reportEndsPrint()) return;
+    // printingNow() counts the report being applied: a switch in the report
+    // that first shows the print running belongs to the print.
+    if (!following() || !work_->monitor.printingNow()) return;
     const BambuProject& project = job_.project;
     const int32_t layer = work_->monitor.layerNow();
     const bool dropped = work_->swaps.dropped();
@@ -439,18 +441,9 @@ void BambuManager::feedChanged(const BambuPrintEvent& event) {
                       event.slot.slot + 1, event.from.ams, event.from.slot + 1, static_cast<long>(layer));
     }
     if (!dropped && work_->swaps.dropped()) {
-        log.logPrintf("BambuManager: too many tray switches in this print, later grams stay with the tray before\n");
+        log.logPrintf("BambuManager: too many tray switches in this print to keep apart, later grams of the "
+                      "switched filament are not booked\n");
     }
-}
-
-// Caller holds lock_. The followed print is running or paused; the report
-// being applied counts, as its source change comes before its state.
-bool BambuManager::printingNow() const {
-    const BambuPrintMonitor& monitor = work_->monitor;
-    const BambuReport& report = work_->report;
-    const bool fresh = report.hasGcodeState && report.gcodeState != BambuGcodeState::Unknown;
-    const BambuGcodeState state = fresh ? report.gcodeState : monitor.state();
-    return monitor.jobActive() && (state == BambuGcodeState::Running || state == BambuGcodeState::Pause);
 }
 
 // Caller holds lock_. A print is followed and its usage is not settled yet.
@@ -732,6 +725,10 @@ void BambuManager::logResult(const char* name, const char* how, int32_t layer) {
     if (tracker_.unmappedGrams() > 0.0f) {
         log.logPrintf("BambuManager:   %.2f g from a filament with no known tray\n",
                       static_cast<double>(tracker_.unmappedGrams()));
+    }
+    if (tracker_.uncertainGrams() >= MIN_BOOKED_GRAMS) {
+        log.logPrintf("BambuManager:   %.2f g came after more tray switches than could be kept apart: not booked\n",
+                      static_cast<double>(tracker_.uncertainGrams()));
     }
 }
 

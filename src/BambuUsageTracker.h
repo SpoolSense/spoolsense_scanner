@@ -20,7 +20,8 @@
 //
 // Grams of a filament with no known tray go to unmappedGrams() and are never
 // booked on a tray. A filament whose tray was swapped for a backup tray
-// (BambuFeedSwaps) is booked on the tray that fed each row. Pure logic: no
+// (BambuFeedSwaps) is booked on the tray that fed each row; a row whose tray
+// the swaps no longer know goes to uncertainGrams(), never to a tray. Pure logic: no
 // heap, no Arduino. The caller keeps the row buffer and the swaps alive while
 // the tracker is in use; swaps noted later count for the rows not yet booked.
 
@@ -39,6 +40,7 @@ public:
         next_ = 0;
         trayCount_ = 0;
         unmapped_ = 0.0;
+        uncertain_ = 0.0;
         closed_ = false;
         filamentCount_ = filamentCount < MAX_FILAMENTS ? filamentCount : MAX_FILAMENTS;
         for (size_t i = 0; i < filamentCount_; i++) filamentSlots_[i] = filamentSlots[i];
@@ -76,6 +78,8 @@ public:
     }
 
     float unmappedGrams() const { return static_cast<float>(unmapped_); }
+    // Booked rows of a filament that switched trays more often than the swaps could keep.
+    float uncertainGrams() const { return static_cast<float>(uncertain_); }
 
     // What the tray had used when the printer reported layerNum, by the same
     // rule as onLayer() and read from the whole table, whatever has been
@@ -107,6 +111,7 @@ private:
     TrayTotal trays_[MAX_TRAYS] = {};
     size_t trayCount_ = 0;
     double unmapped_ = 0.0;
+    double uncertain_ = 0.0;
     bool closed_ = false;
 
     void bookBelow(uint32_t layerLimit) {
@@ -123,6 +128,10 @@ private:
     }
 
     void book(const BambuUsageRow& row) {
+        if (swaps_ && swaps_->uncertain(row.filament, row.layer)) {
+            uncertain_ += row.grams;
+            return;
+        }
         const BambuSlot slot = trayOf(row);
         if (!slot.valid) {
             unmapped_ += row.grams;

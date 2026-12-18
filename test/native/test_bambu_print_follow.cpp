@@ -56,6 +56,7 @@ public:
             if (lost > 0.0f) out["?"] += lost;
         }
         if (tracker_.unmappedGrams() > 0.0f) out["unmapped"] += tracker_.unmappedGrams();
+        if (tracker_.uncertainGrams() > 0.0f) out["?"] += tracker_.uncertainGrams();
         return out;
     }
 
@@ -87,13 +88,6 @@ private:
     bool reportEndsPrint() const {
         return monitor_.jobActive() && report_.hasGcodeState && report_.gcodeState != BambuGcodeState::Unknown &&
                !busy(report_.gcodeState);
-    }
-
-    bool printing() const {
-        const BambuGcodeState s = report_.hasGcodeState && report_.gcodeState != BambuGcodeState::Unknown
-                                      ? report_.gcodeState
-                                      : monitor_.state();
-        return monitor_.jobActive() && (s == BambuGcodeState::Running || s == BambuGcodeState::Pause);
     }
 
     void linksChanged(const BambuTrayLinks& before) {
@@ -132,7 +126,7 @@ private:
                 break;
             }
             case BambuPrintEventType::ActiveSourceChanged:
-                if (following_ && !finished_ && printing() && !reportEndsPrint()) {
+                if (following_ && !finished_ && monitor_.printingNow()) {
                     swaps_.onFeed(project_.filamentSlots, project_.filamentCount, e.from, e.slot, monitor_.layerNow());
                 }
                 break;
@@ -368,6 +362,71 @@ static void testRefilledPlannedTray(bool tableAtStart, const char* what) {
           "the refilled planned tray takes its own filament back; the other filament stays on its tray");
 }
 
+// Review: a switch in the report that first shows the print running, with no
+// PREPARE before it, belongs to the print.
+static void testSwitchInFirstBusyReport(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    f.setRows(oneFilament());
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T3, "0C");
+    f.send(project("[0]"));
+    f.send(msg("\"gcode_state\":\"RUNNING\",\"layer_num\":3," + snow(0x0002)));
+    f.send(layer(4));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 1, what);
+    CHECK(is(f.settle(), {{"0A", 2.0}, {"0C", 3.0}}), "the planned tray gets layers 1 and 2, the backup the rest");
+}
+
+// Two filaments on T1 switch between T1 and T3 until the history is full.
+static void testSwitchHistoryFull(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    std::vector<BambuUsageRow> rows;
+    for (uint16_t n = 0; n < 6; n++) {
+        rows.push_back({n, 0, 1.0f});
+        rows.push_back({n, 1, 1.0f});
+    }
+    f.setRows(rows);
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T3, "0C");
+    startPrint(f, "[0,0]");
+    f.send(sourceLayer(0x0002, 2));
+    f.send(sourceLayer(0x0000, 3));
+    f.send(sourceLayer(0x0002, 4));
+    f.send(sourceLayer(0x0000, 5));
+    f.send(sourceLayer(0x0002, 6));  // no room left: both filaments uncertain from table layer 5
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == BambuFeedSwaps::MAX_SWAPS && f.swaps().dropped(), what);
+    CHECK(is(f.settle(), {{"0A", 6.0}, {"0C", 4.0}, {"?", 2.0}}),
+          "known switches are booked, the grams after the one that found no room go to nobody");
+}
+
+// Nine filaments on T1: one switch needs more room than there is, so none of it is kept.
+static void testSwitchTooBig(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    std::vector<BambuUsageRow> rows;
+    for (uint16_t n = 0; n < 5; n++) {
+        for (uint8_t fil = 0; fil < 9; fil++) rows.push_back({n, fil, 1.0f});
+    }
+    f.setRows(rows);
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T3, "0C");
+    startPrint(f, "[0,0,0,0,0,0,0,0,0]");
+    f.send(layer(2));
+    f.send(sourceLayer(0x0002, 3));
+    f.send(layer(4));
+    f.send(layer(5));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 0 && f.swaps().dropped(), what);
+    CHECK(is(f.settle(), {{"0A", 18.0}, {"?", 27.0}}), "T1 keeps layers 1 and 2, the rest goes to nobody");
+}
+
 static void testNoSwapOutsidePrinting() {
     Follow f;
     f.setRows(oneFilament());
@@ -411,7 +470,13 @@ static void testSwapRules() {
     BambuFeedSwaps full;
     for (size_t i = 0; i < BambuFeedSwaps::MAX_SWAPS; i++) full.onFeed(planned, 1, i % 2 ? T3 : T1, i % 2 ? T1 : T3, 2);
     CHECK(full.count() == BambuFeedSwaps::MAX_SWAPS && !full.dropped(), "the list fills up");
-    CHECK(full.onFeed(planned, 1, T1, T3, 4) == 0 && full.dropped(), "a swap with no room is dropped and said so");
+    CHECK(full.onFeed(planned, 1, T1, T3, 4) == 0 && full.dropped() && full.uncertain(0, 3) && !full.uncertain(0, 2) &&
+              !full.trayFor(0, T1, 3).valid && BambuTray::same(full.trayFor(0, T1, 2), T1),
+          "a swap with no room makes its filament uncertain from its cut on");
+    CHECK(full.onFeed(planned, 1, T3, T1, 5) == 0 && full.count() == BambuFeedSwaps::MAX_SWAPS,
+          "an uncertain filament takes part in no later switch");
+    full.clear();
+    CHECK(!full.dropped() && !full.uncertain(0, 9) && full.count() == 0, "clear forgets the uncertainty");
 }
 
 static void testTrackerWithSwaps() {
@@ -440,6 +505,12 @@ int main() {
     testMultiColourBackup();
     testRefilledPlannedTray(true, "a refilled planned tray takes back its filament");
     testRefilledPlannedTray(false, "also when the table comes after the print");
+    testSwitchInFirstBusyReport(true, "a switch in the first busy report is a swap");
+    testSwitchInFirstBusyReport(false, "also when the table comes after the print");
+    testSwitchHistoryFull(true, "a switch with no room left is dropped whole");
+    testSwitchHistoryFull(false, "also when the table comes after the print");
+    testSwitchTooBig(true, "a switch bigger than the room is not kept in part");
+    testSwitchTooBig(false, "also when the table comes after the print");
     testNoSwapOutsidePrinting();
     testSwapRules();
     testTrackerWithSwaps();

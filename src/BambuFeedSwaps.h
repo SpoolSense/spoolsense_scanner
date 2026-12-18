@@ -1,6 +1,7 @@
 #ifndef BAMBU_FEED_SWAPS_H
 #define BAMBU_FEED_SWAPS_H
 
+#include "BambuGcodeUsage.h"
 #include "BambuTray.h"
 
 #include <cstddef>
@@ -24,23 +25,41 @@
 // layer n - 1 and later, the same cut BambuSpoolShares makes. Swaps are kept
 // in the order they happened; a later one wins.
 //
+// The history is bounded. A switch is noted whole or not at all: one that
+// finds no room makes the filaments it would have moved uncertain from its
+// cut on. Rows of an uncertain filament from there belong to no tray, since
+// nobody knows any more which tray fed them; an uncertain filament takes part
+// in no later switch.
+//
 // Pure logic: no heap, no Arduino.
 
 class BambuFeedSwaps {
 public:
     static constexpr size_t MAX_SWAPS = 8;
+    static constexpr size_t MAX_FILAMENTS = BambuGcodeUsage::MAX_FILAMENTS;
+
+    BambuFeedSwaps() { clear(); }
 
     void clear() {
         count_ = 0;
         dropped_ = false;
+        for (uint32_t& from : uncertainFrom_) from = CERTAIN;
     }
 
     size_t count() const { return count_; }
-    // A swap found no room: its grams stay with the tray it came from.
+    // A switch found no room: some filament is uncertain.
     bool dropped() const { return dropped_; }
 
-    // The tray that fed `filament` in table layer `tableLayer`; `planned` when no swap covers it.
+    // The rows of `filament` in table layer `tableLayer` came from a tray
+    // nobody knows.
+    bool uncertain(size_t filament, uint32_t tableLayer) const {
+        return filament < MAX_FILAMENTS && uncertainFrom_[filament] != CERTAIN && tableLayer >= uncertainFrom_[filament];
+    }
+
+    // The tray that fed `filament` in table layer `tableLayer`; `planned` when
+    // no swap covers it, not valid when the row is uncertain.
     BambuSlot trayFor(size_t filament, const BambuSlot& planned, uint32_t tableLayer) const {
+        if (uncertain(filament, tableLayer)) return BambuTray::none();
         BambuSlot slot = planned;
         for (size_t i = 0; i < count_; i++) {
             if (swaps_[i].filament == filament && swaps_[i].fromTableLayer <= tableLayer) slot = swaps_[i].to;
@@ -53,6 +72,7 @@ public:
     // print start gave filament i. Returns how many filaments moved to `to`.
     size_t onFeed(const BambuSlot* planned, size_t filamentCount, const BambuSlot& from, const BambuSlot& to,
                   int32_t layer) {
+        if (filamentCount > MAX_FILAMENTS) filamentCount = MAX_FILAMENTS;
         if (!to.valid || BambuTray::same(from, to)) return 0;
         bool plannedHere = false;
         for (size_t f = 0; f < filamentCount; f++) {
@@ -61,21 +81,26 @@ public:
         }
         if (!plannedHere && !from.valid) return 0;
         const uint32_t fromTableLayer = layer > 1 ? static_cast<uint32_t>(layer - 1) : 0;
-        size_t moved = 0;
+        size_t needed = 0;
         for (size_t f = 0; f < filamentCount; f++) {
-            const bool take = plannedHere ? BambuTray::same(planned[f], to) : BambuTray::same(current(f, planned[f]), from);
-            if (!take) continue;
-            if (count_ >= MAX_SWAPS) {
-                dropped_ = true;
-                continue;
-            }
-            swaps_[count_++] = {static_cast<uint8_t>(f), to, fromTableLayer};
-            moved++;
+            if (moves(planned, f, plannedHere, from, to)) needed++;
         }
-        return moved;
+        const bool room = count_ + needed <= MAX_SWAPS;
+        for (size_t f = 0; f < filamentCount; f++) {
+            if (!moves(planned, f, plannedHere, from, to)) continue;
+            if (room) {
+                swaps_[count_++] = {static_cast<uint8_t>(f), to, fromTableLayer};
+            } else {
+                uncertainFrom_[f] = fromTableLayer;
+                dropped_ = true;
+            }
+        }
+        return room ? needed : 0;
     }
 
 private:
+    static constexpr uint32_t CERTAIN = UINT32_MAX;
+
     struct Swap {
         uint8_t filament;
         BambuSlot to;
@@ -85,9 +110,18 @@ private:
     Swap swaps_[MAX_SWAPS] = {};
     size_t count_ = 0;
     bool dropped_ = false;
+    uint32_t uncertainFrom_[MAX_FILAMENTS];  // CERTAIN, or the first table layer nobody knows the tray of
 
+    // The tray feeding the filament now; not valid once it is uncertain.
     BambuSlot current(size_t filament, const BambuSlot& planned) const {
         return trayFor(filament, planned, UINT32_MAX);
+    }
+
+    // Whether this switch moves the filament: back to its planned tray, or
+    // from the tray fed last to a backup tray.
+    bool moves(const BambuSlot* planned, size_t f, bool plannedHere, const BambuSlot& from, const BambuSlot& to) const {
+        if (uncertainFrom_[f] != CERTAIN) return false;
+        return plannedHere ? BambuTray::same(planned[f], to) : BambuTray::same(current(f, planned[f]), from);
     }
 };
 

@@ -174,7 +174,6 @@ private:
     void trayFilled(const BambuSlot& slot);
     void loadedOutsidePrint(const BambuSlot& slot);
     void feedChanged(const BambuPrintEvent& event);
-    bool printingNow() const;
     bool following() const;
     bool printerBusy() const;
     void linksChanging();
