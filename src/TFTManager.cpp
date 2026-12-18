@@ -1,4 +1,5 @@
 #include "TFTManager.h"
+#include "TFTPanelCurve.h"
 #include "ConfigurationManager.h"
 #include "MemoryDiagnostics.h"
 #include "SharedSPIBus.h"
@@ -466,6 +467,9 @@ bool TFTManager::render240Frame(DrawFn&& drawBody) {
     if (_fullFrame) {
         _sprite.fillScreen(COLOR_BG);
         drawBody(_sprite, 0);
+        if (_driver == TFTDriver::ST7789P) {
+            TFTPanelCurve::correctSwapped565(static_cast<uint16_t*>(_sprite.getBuffer()), 240 * 240);
+        }
         blitCanvas();
         return true;
     }
@@ -480,6 +484,9 @@ bool TFTManager::render240Frame(DrawFn&& drawBody) {
     for (int bandY = 0; bandY < 240; bandY += STRIP_H) {
         _strip.fillScreen(COLOR_BG);
         drawBody(_strip, bandY);
+        if (_driver == TFTDriver::ST7789P) {
+            TFTPanelCurve::correctSwapped565(static_cast<uint16_t*>(_strip.getBuffer()), 240 * STRIP_H);
+        }
         _strip.pushSprite(_blitOx, _blitOy + bandY);
     }
     _strip.deleteSprite();
