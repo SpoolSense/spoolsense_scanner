@@ -94,7 +94,7 @@ test_raw_write_slot: test_raw_write_slot.cpp ../../src/RawWriteSlot.h ../../src/
 io_stream.o: ../../lib/htcw_io/src/source/io_stream.cpp
 	$(CXX) $(CXXFLAGS) $(HTCW_INC) -w -c -o $@ $<
 
-test_spoolman_tags: test_spoolman_tags.cpp io_stream.o ../../src/SpoolmanTags.h ../../src/SpoolListWalker.h ../../src/JsonPullValues.h
+test_spoolman_tags: test_spoolman_tags.cpp io_stream.o ../../src/SpoolmanTags.h ../../src/SpoolListWalker.h ../../src/JsonPullValues.h ../../src/SpoolmanTagLink.h
 	$(CXX) $(CXXFLAGS) $(HTCW_INC) -o $@ test_spoolman_tags.cpp io_stream.o
 
 test_ndef_mime_builder: test_ndef_mime_builder.cpp ../../src/NdefMimeBuilder.h

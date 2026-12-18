@@ -143,8 +143,9 @@ public:
     // Spoolman v0.27+ native tags (#334), dual-written beside extra.nfc_id.
     // Caller holds g_httpMutex. No-op (Skipped) on servers without native tags.
     // allowMoveFromActive: only an explicit user action may take a tag from
-    // another active spool; an archived holder always gives it up.
-    enum class NativeTagResult : uint8_t { Skipped, Linked, LeftAlone, Failed };
+    // another active spool; an archived holder always gives it up. Failed
+    // means the tag is not on spoolId: report it so the caller retries.
+    using NativeTagResult = ::NativeTagResult;
     NativeTagResult linkNativeTagNoLock(int32_t spoolId, const char* uid, const char* tagFormat,
                                         bool allowMoveFromActive);
     bool unlinkNativeTagNoLock(int32_t spoolId, const char* uid);

@@ -161,6 +161,8 @@ inline bool spoolmanVersionAtLeast(const char* v, int major, int minor, int patc
 inline bool tagLinkStatusOk(int code) { return code == 200 || code == 201; }
 inline bool tagUnlinkStatusOk(int code) { return code == 200 || code == 204 || code == 404; }
 
+enum class NativeTagResult : uint8_t { Skipped, Linked, LeftAlone, Failed };
+
 enum class TagConflictAction : uint8_t { AlreadyOurs, UnlinkThenLink, LeaveAndWarn, Fail };
 
 // holderArchived: 1 archived, 0 active, -1 unknown (fetch failed)

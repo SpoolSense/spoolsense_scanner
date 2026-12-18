@@ -607,12 +607,19 @@ void WebServerManager::handleApiRegisterUid() {
         }
     }
 
-    // --- Success ---
-    // Dual-write the native tag (#334); a re-link of the same spool is idempotent
-    if (spoolId > 0) SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, "", false);
 #ifndef BOARD_NO_SPOOL_CACHE
     SpoolmanManager::getInstance().requestSpoolCacheRefresh();
 #endif
+    // Dual-write the native tag (#334); a re-link of the same spool is
+    // idempotent, so a retry after a failed link finds the spool and links it
+    if (spoolId > 0 && SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, "", false) ==
+                           SpoolmanManager::NativeTagResult::Failed) {
+        xSemaphoreGive(g_httpMutex);
+        sendError(502, "Spool saved, but the Spoolman tag link failed: try again");
+        return;
+    }
+
+    // --- Success ---
     JsonDocument result;
     result["success"] = true;
     result["spool_id"] = spoolId;
@@ -751,6 +758,16 @@ void WebServerManager::handleApiSpoolmanLink() {
         return;
     }
 
+    // Explicit re-assign: the native tag follows, even off another active
+    // spool (#334). It moves first: a failed move changes nothing, so the
+    // user can simply try again.
+    if (SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true) ==
+        SpoolmanManager::NativeTagResult::Failed) {
+        xSemaphoreGive(g_httpMutex);
+        sendError(502, "Spoolman tag move failed, nothing changed");
+        return;
+    }
+
     WiFiClient client;
     HTTPClient http;
     char url[256];
@@ -776,8 +793,6 @@ void WebServerManager::handleApiSpoolmanLink() {
     }
 
     Serial.printf("WebServerManager: Linked nfc_id=%s to spool %d\n", nfcId, newSpoolId);
-    // Explicit re-assign: the native tag follows, even off another active spool (#334)
-    SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true);
 
     // Clear old spool's nfc_id AFTER new spool confirmed
     if (oldSpoolId > 0 && oldSpoolId != newSpoolId) {
@@ -2814,14 +2829,17 @@ void WebServerManager::handleApiSpoolmanSaveEnrichment() {
     } else {
         spoolId = enrichCreateSpool(client, http, baseUrl, filamentId, remainingG, quotedUid, tagFormat);
     }
-    if (spoolId > 0) SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, tagFormat, false);
+    const bool tagOk = spoolId <= 0 ||
+        SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, tagFormat, false) !=
+            SpoolmanManager::NativeTagResult::Failed;
 
 #ifndef BOARD_NO_SPOOL_CACHE
     if (spoolId > 0) SpoolmanManager::getInstance().requestSpoolCacheRefresh();
 #endif
 
     JsonDocument result;
-    result["success"] = spoolId > 0;
+    result["success"] = spoolId > 0 && tagOk;
+    if (!tagOk) result["error"] = "Spoolman tag link failed, try again";
     result["spool_id"] = spoolId;
     result["filament_id"] = filamentId;
     String out;

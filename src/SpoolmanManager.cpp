@@ -10,6 +10,7 @@
 #include "JsonPullHelpers.h"
 #include "JsonPullValues.h"
 #include "SpoolListWalker.h"
+#include "SpoolmanTagLink.h"
 
 #include <Arduino.h>
 #ifndef NATIVE_TEST
@@ -1911,60 +1912,45 @@ bool SpoolmanManager::unlinkNativeTagNoLock(int32_t spoolId, const char* uid) {
 SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t spoolId, const char* uid,
                                                                       const char* tagFormat,
                                                                       bool allowMoveFromActive) {
-    if (spoolId <= 0 || !nativeTagsEnabledNoLock()) return NativeTagResult::Skipped;
     // Bare canonical UID: the quoted extra.nfc_id form is an HTTP 400 here
     char key[SPOOLMAN_UID_BUF];
     if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return NativeTagResult::Skipped;
-    char path[48];
-    snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag", (long)spoolId);
-    char body[128];
-    snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, nativeTagFormat(tagFormat));
+    char path[96];
+    NativeTagTrace t;
+    NativeTagResult result = linkNativeTag(
+        spoolId, key, nativeTagFormat(tagFormat), allowMoveFromActive,
+        [this]() { return nativeTagsEnabledNoLock(); },
+        [&path](int32_t spool, const char* body, char* conflict, size_t conflictSize) {
+            snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag", (long)spool);
+            return httpTagRequest("POST", path, body, conflict, conflictSize);
+        },
+        [&path](int32_t spool, const char* k) {
+            snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag/%s", (long)spool, k);
+            return httpTagRequest("DELETE", path, nullptr, nullptr, 0);
+        },
+        [this](int32_t spool) {
+            SpoolCore core;
+            if (!fetchSpoolCore(spool, core)) return -1;
+            return core.archived ? 1 : 0;
+        },
+        t);
+    if (result == NativeTagResult::Skipped) return result;
 
-    char conflict[256];
-    int code = httpTagRequest("POST", path, body, conflict, sizeof(conflict));
-    if (code != 409) {
-        LogBuffer::getInstance().logPrintf("Spoolman: link tag %s to spool %ld, HTTP %d\n", key, (long)spoolId, code);
-        return tagLinkStatusOk(code) ? NativeTagResult::Linked : NativeTagResult::Failed;
+    if (result == NativeTagResult::LeftAlone) {
+        LogBuffer::getInstance().logPrintf("WARNING: tag %s stays on %s %ld, not moved to spool %ld\n",
+                                           key, t.holderSpool > 0 ? "spool" : "filament",
+                                           (long)(t.holderSpool > 0 ? t.holderSpool : t.holderFilament),
+                                           (long)spoolId);
+    } else if (t.holderSpool > 0 && t.holderSpool != spoolId) {
+        LogBuffer::getInstance().logPrintf("%sSpoolman: move tag %s from spool %ld to %ld: %s, HTTP %d\n",
+                                           result == NativeTagResult::Failed ? "ERROR: " : "", key,
+                                           (long)t.holderSpool, (long)spoolId, t.step, t.code);
+    } else {
+        LogBuffer::getInstance().logPrintf("%sSpoolman: link tag %s to spool %ld: %s, HTTP %d\n",
+                                           result == NativeTagResult::Failed ? "ERROR: " : "", key,
+                                           (long)spoolId, t.step, t.code);
     }
-
-    int32_t holderSpool = -1;
-    int32_t holderFilament = -1;
-    {
-        const_buffer_stream stm((const uint8_t*)conflict, strlen(conflict));
-        json_reader reader(stm);
-        if (!readTagConflict(reader, holderSpool, holderFilament)) {
-            LogBuffer::getInstance().logPrintf("Spoolman: link tag %s to spool %ld, HTTP 409 unreadable\n",
-                                               key, (long)spoolId);
-            return NativeTagResult::Failed;
-        }
-    }
-    int holderArchived = -1;
-    if (holderSpool > 0 && holderSpool != spoolId) {
-        SpoolCore core;
-        if (fetchSpoolCore(holderSpool, core)) holderArchived = core.archived ? 1 : 0;
-    }
-
-    switch (tagConflictAction(holderSpool, holderFilament, holderArchived, allowMoveFromActive, spoolId)) {
-        case TagConflictAction::AlreadyOurs:
-            return NativeTagResult::Linked;
-        case TagConflictAction::LeaveAndWarn:
-            LogBuffer::getInstance().logPrintf("WARNING: tag %s stays on %s %ld, not moved to spool %ld\n",
-                          key, holderSpool > 0 ? "spool" : "filament",
-                          (long)(holderSpool > 0 ? holderSpool : holderFilament), (long)spoolId);
-            return NativeTagResult::LeftAlone;
-        case TagConflictAction::Fail:
-            LogBuffer::getInstance().logPrintf("Spoolman: link tag %s to spool %ld, HTTP 409 unresolved\n",
-                                               key, (long)spoolId);
-            return NativeTagResult::Failed;
-        case TagConflictAction::UnlinkThenLink:
-            break;
-    }
-
-    if (!unlinkNativeTagNoLock(holderSpool, key)) return NativeTagResult::Failed;
-    code = httpTagRequest("POST", path, body, nullptr, 0);
-    LogBuffer::getInstance().logPrintf("Spoolman: move tag %s from spool %ld to %ld, HTTP %d\n",
-                                       key, (long)holderSpool, (long)spoolId, code);
-    return tagLinkStatusOk(code) ? NativeTagResult::Linked : NativeTagResult::Failed;
+    return result;
 }
 
 int SpoolmanManager::matchSpoolListNoLock(const char* uid, UidMatchSource* source) {
@@ -2229,7 +2215,15 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
     int32_t justLinkedSpoolId = -1;  // explicit user pick this sync — never archive or re-point (#218)
     if (linkSpoolId > 0) {
         uint32_t age = millis() - linkSetAt;
-        if (age < PENDING_LINK_TIMEOUT_MS) {
+        const bool fresh = age < PENDING_LINK_TIMEOUT_MS;
+        // The user picked this spool: the native tag moves here even from
+        // another active spool. It moves first, so a failed move leaves the
+        // old link whole and the pick reports failure.
+        if (fresh && linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true) ==
+                         NativeTagResult::Failed) {
+            Serial.printf("SpoolmanManager: Pending link failed, native tag not moved to spool %d\n", linkSpoolId);
+            recordLinkResult(linkSpoolId, false, req.spool_id);
+        } else if (fresh) {
             char patchPath[48];
             snprintf(patchPath, sizeof(patchPath), "/api/v1/spool/%d", linkSpoolId);
 
@@ -2271,9 +2265,6 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 justLinkedSpoolId = linkSpoolId;
                 Serial.printf("SpoolmanManager: Linked nfc_id=%s to spool %d via pending link\n", req.spool_id, linkSpoolId);
                 clearNfcIdFromOtherSpools(req.spool_id, linkSpoolId);
-                // The user picked this spool: the native tag moves here even
-                // from another active spool
-                linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true);
             } else {
                 Serial.printf("SpoolmanManager: Pending link PATCH failed (HTTP %d) for spool %d\n", patchCode, linkSpoolId);
             }

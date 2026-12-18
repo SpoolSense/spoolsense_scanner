@@ -3,6 +3,7 @@
 // walker, support detection, and the tag-link decisions.
 #include "../../src/SpoolmanTags.h"
 #include "../../src/SpoolListWalker.h"
+#include "../../src/SpoolmanTagLink.h"
 #include <cstdio>
 #include <cstring>
 
@@ -308,6 +309,238 @@ static void testSmallBodies() {
     CHECK(!version("{\"x\":{\"version\":\"0.27.0\"}}", v, sizeof(v)), "nested version ignored");
 }
 
+// One tag on a fake Spoolman. Faults fire once, on the first matching request;
+// `applied` means the server did the work and only the reply was lost.
+struct FakeTagServer {
+    enum Op { Post, Del, Get };
+    struct Fault { Op op; int32_t spool; int code; bool applied; bool used; };
+
+    int32_t holderSpool = -1;
+    int32_t holderFilament = -1;
+    bool archived[64] = {};
+    bool supported = true;
+    const char* conflictBody = nullptr;  // overrides the 409 body when set
+    Fault faults[4];
+    int faultCount = 0;
+    int posts = 0, dels = 0, gets = 0;
+    int32_t grabAfterDel = -1;  // another client links the tag here right after our DELETE
+
+    // Lets the first POST to `spool` through as normal, so a later fault on
+    // the same spool hits the move instead of the first attempt.
+    void passFirstPost(int32_t spool) { faults[faultCount++] = Fault{Post, spool, 409, true, false}; }
+    void fail(Op op, int32_t spool, int code, bool applied = false) {
+        faults[faultCount++] = Fault{op, spool, code, applied, false};
+    }
+    Fault* fault(Op op, int32_t spool) {
+        for (int i = 0; i < faultCount; i++) {
+            Fault& f = faults[i];
+            if (!f.used && f.op == op && f.spool == spool) { f.used = true; return &f; }
+        }
+        return nullptr;
+    }
+    int post(int32_t spool, char* conflict, size_t n) {
+        posts++;
+        Fault* f = fault(Post, spool);
+        if (f && !f->applied) return f->code;
+        int code;
+        if (holderFilament > 0) {
+            snprintf(conflict, n, "{\"message\":\"x\",\"spool_id\":null,\"filament_id\":%ld}", (long)holderFilament);
+            code = 409;
+        } else if (holderSpool > 0) {
+            snprintf(conflict, n, "{\"message\":\"x\",\"spool_id\":%ld,\"filament_id\":null}", (long)holderSpool);
+            code = 409;
+        } else {
+            holderSpool = spool;
+            code = 201;
+        }
+        if (code == 409 && conflictBody) snprintf(conflict, n, "%s", conflictBody);
+        return f ? f->code : code;
+    }
+    int del(int32_t spool) {
+        dels++;
+        Fault* f = fault(Del, spool);
+        if (f && !f->applied) return f->code;
+        int code = 404;
+        if (holderSpool == spool) { holderSpool = grabAfterDel; code = 204; }
+        return f ? f->code : code;
+    }
+    int isArchived(int32_t spool) {
+        gets++;
+        if (fault(Get, spool)) return -1;
+        return archived[spool] ? 1 : 0;
+    }
+    int requests() const { return posts + dels + gets; }
+
+    NativeTagResult link(int32_t spool, bool allowMove, NativeTagTrace* trace = nullptr) {
+        NativeTagTrace t;
+        NativeTagResult r = linkNativeTag(
+            spool, "DEADBEEF0001", "ntag", allowMove,
+            [this]() { return supported; },
+            [this](int32_t sp, const char* body, char* conflict, size_t n) {
+                (void)body;
+                return post(sp, conflict, n);
+            },
+            [this](int32_t sp, const char* key) {
+                (void)key;
+                return del(sp);
+            },
+            [this](int32_t sp) { return isArchived(sp); }, t);
+        if (trace) *trace = t;
+        return r;
+    }
+};
+
+static void testLinkFlow() {
+    printf("-- native tag link flow (fake Spoolman)\n");
+    using R = NativeTagResult;
+    using F = FakeTagServer;
+    {
+        F s;
+        CHECK(s.link(20, false) == R::Linked && s.holderSpool == 20 && s.posts == 1, "L1 free tag links");
+    }
+    {
+        F s; s.holderSpool = 20;
+        CHECK(s.link(20, false) == R::Linked && s.holderSpool == 20 && s.dels == 0, "L2 tag already on target");
+    }
+    {
+        F s; s.holderSpool = 8;
+        CHECK(s.link(20, false) == R::LeftAlone && s.holderSpool == 8 && s.dels == 0,
+              "L3 active holder, automatic link: left alone");
+    }
+    {
+        F s; s.holderSpool = 8;
+        CHECK(s.link(20, true) == R::Linked && s.holderSpool == 20 && s.dels == 1, "L4 active holder, user move");
+    }
+    {
+        F s; s.holderSpool = 8; s.archived[8] = true;
+        CHECK(s.link(20, false) == R::Linked && s.holderSpool == 20, "L5 archived holder gives the tag back");
+    }
+    {
+        F s; s.holderFilament = 9;
+        CHECK(s.link(20, true) == R::LeftAlone && s.holderFilament == 9 && s.dels == 0, "L6 filament holder kept");
+    }
+    {
+        F s; s.fail(F::Post, 20, -1);
+        CHECK(s.link(20, false) == R::Failed && s.holderSpool == -1, "L7 link transport error: failed, unchanged");
+    }
+    {
+        F s; s.fail(F::Post, 20, -11, true);
+        CHECK(s.link(20, false) == R::Failed, "L8 link reply lost: failed");
+        CHECK(s.link(20, false) == R::Linked && s.holderSpool == 20, "L8 retry finds it already ours");
+    }
+    {
+        F s; s.fail(F::Post, 20, 500);
+        CHECK(s.link(20, false) == R::Failed && s.holderSpool == -1, "L9 link HTTP 500: failed");
+    }
+    {
+        F s; s.holderSpool = 8; s.conflictBody = "{\"spool_id\":8,\"filament";
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8 && s.dels == 0 && s.gets == 0,
+              "L10 unreadable 409: failed, no DELETE");
+    }
+    {
+        F s; s.holderSpool = 8; s.conflictBody = "{\"message\":\"x\",\"spool_id\":null,\"filament_id\":null}";
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8 && s.dels == 0, "L11 409 without holder: failed");
+    }
+    {
+        F s; s.holderSpool = 8; s.fail(F::Get, 8, -1);
+        CHECK(s.link(20, false) == R::Failed && s.holderSpool == 8 && s.dels == 0,
+              "L12 holder state unknown: failed, no DELETE");
+    }
+    {
+        F s; s.holderSpool = 8; s.fail(F::Del, 8, 500);
+        NativeTagTrace t;
+        CHECK(s.link(20, true, &t) == R::Failed && s.holderSpool == 8 && s.posts == 1,
+              "L13 unlink HTTP 500: failed, tag stays on holder, no relink");
+        CHECK(t.code == 500 && t.holderSpool == 8, "L13 trace names the unlink status and holder");
+    }
+    {
+        F s; s.holderSpool = 8; s.fail(F::Del, 8, -1);
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8, "L14 unlink transport error: tag still on holder");
+    }
+    {
+        F s; s.holderSpool = 8; s.fail(F::Del, 8, -1, true);
+        NativeTagTrace t;
+        CHECK(s.link(20, true, &t) == R::Failed && s.holderSpool == 8,
+              "L15 unlink reply lost after it applied: tag put back on holder");
+        CHECK(strcmp(t.step, "unlink") == 0, "L15 trace keeps the unlink step");
+    }
+    {
+        // The bug from review round 3: the move POST fails after the unlink.
+        // Before the fix the tag was left on no spool and the move reported
+        // success to the user; now it goes back to the holder and fails.
+        F s; s.holderSpool = 8;
+        s.passFirstPost(20);
+        s.fail(F::Post, 20, 500);
+        NativeTagTrace t;
+        CHECK(s.link(20, true, &t) == R::Failed && s.holderSpool == 8, "L16 move HTTP 500: failed, tag restored");
+        CHECK(strcmp(t.step, "move failed, restored") == 0, "L16 trace says restored");
+    }
+    {
+        F s; s.holderSpool = 8;
+        s.passFirstPost(20);
+        s.fail(F::Post, 20, -11, true);
+        CHECK(s.link(20, true) == R::Linked && s.holderSpool == 20, "L17 move reply lost but applied: linked");
+    }
+    {
+        F s; s.holderSpool = 8;
+        s.passFirstPost(20);
+        s.fail(F::Post, 20, -1);
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8, "L18 move transport error: failed, restored");
+    }
+    {
+        F s; s.holderSpool = 8;
+        s.passFirstPost(20);
+        s.fail(F::Post, 20, 500);
+        s.fail(F::Post, 8, 500);
+        NativeTagTrace t;
+        CHECK(s.link(20, true, &t) == R::Failed && s.holderSpool == -1,
+              "L19 move and restore both fail: still failed, never success");
+        CHECK(strcmp(t.step, "move failed, tag not restored") == 0, "L19 trace says not restored");
+    }
+    {
+        // Another client takes the tag between our unlink and our link
+        F s; s.holderSpool = 8; s.grabAfterDel = 30;
+        NativeTagTrace t;
+        CHECK(s.link(20, true, &t) == R::Failed && s.holderSpool == 30,
+              "L20 tag taken by a third spool mid-move: failed, not claimed as linked");
+        CHECK(strcmp(t.step, "move failed, tag not restored") == 0, "L20 trace says not restored");
+    }
+    {
+        F s; s.supported = false; s.holderSpool = 8;
+        CHECK(s.link(20, true) == R::Skipped && s.requests() == 0, "L21 unsupported server: skipped, no requests");
+    }
+}
+
+// A Spoolman older than 0.27 sends no tags key. Everything must work as it
+// did before #334: nfc_id only, and not one native tag request.
+static void testPre027Server() {
+    printf("-- pre-0.27 Spoolman (no tags key)\n");
+    const char* list =
+        "[{\"id\":3,\"archived\":false,\"extra\":{\"nfc_id\":\"\\\"11223344\\\"\"}},"
+        "{\"id\":5,\"archived\":false,\"filament\":{\"id\":2,\"vendor\":{\"id\":1}},"
+        "\"extra\":{\"nfc_id\":\"\\\"AABBCCDD\\\"\",\"tag_format\":\"\\\"ntag\\\"\"}},"
+        "{\"id\":9,\"archived\":true,\"extra\":{\"nfc_id\":\"\\\"AABBCCDD\\\"\"}}]";
+    WalkResult r = walk(list, "AABBCCDD");
+    CHECK(r.ok && r.id == 5 && r.source == UidMatchSource::NfcId, "P1 nfc_id match on the active spool");
+    CHECK(!r.tagsKeySeen && r.spools == 3 && r.shadowedCount == 0, "P1 no tags key, nothing shadowed");
+    WalkResult miss = walk(list, "DEADBEEF");
+    CHECK(miss.ok && miss.id == -1 && miss.source == UidMatchSource::None, "P2 unknown UID: clean not-found");
+
+    NativeTagSupport support = nativeTagSupportAfterList(NativeTagSupport::Unknown, r.ok, r.spools, r.tagsKeySeen);
+    CHECK(support == NativeTagSupport::No, "P3 support decided from the list: No");
+    CHECK(nativeTagSupportAfterList(NativeTagSupport::Yes, r.ok, r.spools, r.tagsKeySeen) == NativeTagSupport::No,
+          "P3 a server downgraded to 0.26 turns support off");
+
+    FakeTagServer s;
+    s.supported = (support == NativeTagSupport::Yes);
+    CHECK(s.link(5, false) == NativeTagResult::Skipped && s.requests() == 0, "P4 automatic link: no request");
+    CHECK(s.link(5, true) == NativeTagResult::Skipped && s.requests() == 0, "P4 user move: no request");
+    CHECK(!spoolmanVersionAtLeast("0.26.2", 0, 27, 0), "P5 an empty 0.26 server decided by /info: no");
+
+    CHECK(spoolCandidateUsable(false, "\"AABBCCDD\"", 0, "AABBCCDD"), "P6 tier 2/3: own nfc_id usable as before");
+    CHECK(!spoolCandidateUsable(false, "\"11223344\"", 0, "AABBCCDD"), "P6 tier 2/3: other nfc_id stale as before");
+}
+
 int main() {
     printf("=== Spoolman native tag tests ===\n");
     testNormalize();
@@ -316,6 +549,8 @@ int main() {
     testLinkDecisions();
     testCandidate();
     testSmallBodies();
+    testLinkFlow();
+    testPre027Server();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }
