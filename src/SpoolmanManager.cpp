@@ -2253,10 +2253,22 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         // old link whole and the pick reports failure.
         const NativeTagResult nativeRes =
             fresh ? linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true) : NativeTagResult::Skipped;
-        if (fresh && !nativeTagLinkSettled(nativeRes)) {
-            Serial.printf("SpoolmanManager: Pending link failed, native tag not moved to spool %d\n", linkSpoolId);
+        const PendingLinkStep step = pendingLinkStep(fresh, nativeRes);
+        if (step == PendingLinkStep::Retry) {
+            // The tag may already sit on the pick (lost reply) or nowhere
+            // known: resolving now could archive the pick or create a spool.
+            // Stop here and re-arm the pick with its original timestamp, so
+            // the next sync retries it until PENDING_LINK_TIMEOUT_MS. A newer
+            // pick set meanwhile wins.
+            int32_t expected = -1;
+            pendingLinkSpoolId_.compare_exchange_strong(expected, linkSpoolId);
+            Serial.printf("SpoolmanManager: Pending link to spool %d not settled, sync stopped, retrying\n",
+                          linkSpoolId);
             recordLinkResult(linkSpoolId, false, req.spool_id);
-        } else if (fresh) {
+            xSemaphoreGive(httpMutex_);
+            return false;
+        }
+        if (step == PendingLinkStep::Proceed) {
             char patchPath[48];
             snprintf(patchPath, sizeof(patchPath), "/api/v1/spool/%d", linkSpoolId);
 
@@ -2381,7 +2393,14 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         }
 
         if (action == SpoolReconcileAction::ArchiveAndReplace) {
-            if (archiveSpool(r.spoolId)) {
+            const bool patchOk = archiveSpool(r.spoolId);
+            int rereadArchived = -1;
+            if (!patchOk) {
+                SpoolCore now;
+                if (fetchSpoolCore(r.spoolId, now)) rereadArchived = now.archived ? 1 : 0;
+            }
+            const ArchiveOutcome archived = archiveOutcome(patchOk, rereadArchived);
+            if (archived == ArchiveOutcome::Archived) {
                 // Archived spools keep their native tags: free the sticker. If
                 // this fails, the link below meets a 409 on the archived holder
                 // and moves the tag anyway.
@@ -2392,11 +2411,16 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 spoolId = createSpool(filamentId, req);
                 success = (spoolId >= 0) && nativeTagLinkSettled(
                     linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false));
-            } else {
+            } else if (archived == ArchiveOutcome::StillActive) {
                 // Archive failed — reuse rather than mint a duplicate
                 Serial.printf("SpoolmanManager: Archive failed, reusing spool %ld\n", (long)r.spoolId);
                 spoolId = r.spoolId;
-                success = updateSpool(spoolId, filamentId, req.remaining_weight_g);
+                const bool tagOk = nativeTagCatchUpNoLock(r, req);
+                success = updateSpool(spoolId, filamentId, req.remaining_weight_g) && tagOk;
+            } else {
+                Serial.printf("SpoolmanManager: Archive of spool %ld failed and its state is unreadable, sync stopped\n",
+                              (long)r.spoolId);
+                success = false;
             }
         } else {
             const bool tagOk = nativeTagCatchUpNoLock(r, req);

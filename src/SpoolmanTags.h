@@ -190,6 +190,24 @@ inline bool pendingLinkProtectsSpool(NativeTagResult nativeRes, bool nfcIdPatche
     return nfcIdPatched || nativeRes == NativeTagResult::Linked;
 }
 
+// What a sync does with the user's pending pick. Discard: expired. Retry: its
+// native link did not settle, so the sync stops before resolve, reconcile or
+// create, and the pick stays armed (same timestamp) for the next sync.
+enum class PendingLinkStep : uint8_t { Discard, Retry, Proceed };
+inline PendingLinkStep pendingLinkStep(bool fresh, NativeTagResult nativeRes) {
+    if (!fresh) return PendingLinkStep::Discard;
+    return nativeTagLinkSettled(nativeRes) ? PendingLinkStep::Proceed : PendingLinkStep::Retry;
+}
+
+// Where an archive attempt left the spool. A failed PATCH may still have
+// applied (lost reply), so the re-read decides: rereadArchived is 1 archived,
+// 0 active, -1 unreadable.
+enum class ArchiveOutcome : uint8_t { Archived, StillActive, Unknown };
+inline ArchiveOutcome archiveOutcome(bool patchOk, int rereadArchived) {
+    if (patchOk || rereadArchived == 1) return ArchiveOutcome::Archived;
+    return rereadArchived == 0 ? ArchiveOutcome::StillActive : ArchiveOutcome::Unknown;
+}
+
 enum class TagConflictAction : uint8_t { AlreadyOurs, UnlinkThenLink, LeaveAndWarn, Fail };
 
 // holderArchived: 1 archived, 0 active, -1 unknown (fetch failed)

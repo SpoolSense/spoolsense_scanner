@@ -670,6 +670,35 @@ static void testBadUid() {
           "B6 tier 2/3 never adopt a blank spool for a bad UID");
 }
 
+static void testSyncDecisions() {
+    printf("-- sync decisions around a pick and an archive\n");
+    using R = NativeTagResult;
+    using P = PendingLinkStep;
+    CHECK(pendingLinkStep(false, R::Skipped) == P::Discard, "S1 expired pick is discarded");
+    CHECK(pendingLinkStep(true, R::Linked) == P::Proceed && pendingLinkStep(true, R::Skipped) == P::Proceed &&
+          pendingLinkStep(true, R::LeftAlone) == P::Proceed, "S1 settled pick proceeds");
+    CHECK(pendingLinkStep(true, R::Failed) == P::Retry, "S2 failed pick stops the sync and stays armed");
+    CHECK(pendingLinkStep(true, R::NotChecked) == P::Retry, "S2 pick with unknown support stops the sync");
+    {
+        // L8's lost reply, seen from the sync: the POST landed but reads as
+        // Failed, so the sync must stop instead of resolving to the pick
+        FakeTagServer s; s.fail(FakeTagServer::Post, 20, -11, true);
+        R first = s.link(20, true);
+        CHECK(pendingLinkStep(true, first) == P::Retry && s.holderSpool == 20,
+              "S3 lost reply on the pick: sync stops though the tag landed");
+        CHECK(pendingLinkStep(true, s.link(20, true)) == P::Proceed, "S3 the retry sees it linked and proceeds");
+    }
+    {
+        FakeTagServer s; s.fail(FakeTagServer::Get, 20, -1);
+        CHECK(pendingLinkStep(true, s.link(20, true)) == P::Retry, "S4 unreadable pick: sync stops, nothing created");
+    }
+    using A = ArchiveOutcome;
+    CHECK(archiveOutcome(true, -1) == A::Archived, "S5 archive PATCH ok -> archived");
+    CHECK(archiveOutcome(false, 1) == A::Archived, "S5 archive reply lost but applied -> archived, never reused");
+    CHECK(archiveOutcome(false, 0) == A::StillActive, "S6 archive truly failed -> reuse the active spool");
+    CHECK(archiveOutcome(false, -1) == A::Unknown, "S7 archive failed and unreadable -> sync fails");
+}
+
 int main() {
     printf("=== Spoolman native tag tests ===\n");
     testNormalize();
@@ -681,6 +710,7 @@ int main() {
     testLinkFlow();
     testPre027Server();
     testBadUid();
+    testSyncDecisions();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }
