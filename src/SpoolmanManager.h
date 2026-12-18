@@ -180,6 +180,11 @@ private:
 
     QueueHandle_t syncQueue = nullptr;
     SemaphoreHandle_t httpMutex_ = nullptr;
+    // A use call whose reply was lost and could not be checked; the next
+    // deduct for that spool settles it first. Guarded by httpMutex_.
+    int32_t unsureUseSpool_ = -1;
+    float unsureUseGrams_ = 0.0f;
+    float unsureUseBefore_ = 0.0f;
     TaskHandle_t taskHandle = nullptr;
     SpoolIdCacheEntry spoolIdCache_[8] = {};
     uint8_t spoolIdCacheWriteIndex_ = 0;

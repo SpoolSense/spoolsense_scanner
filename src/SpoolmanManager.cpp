@@ -2114,10 +2114,31 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
     }
     float currentRemaining = doc["remaining_weight"] | 0.0f;
     doc.clear();
-    float deduction = (grams > currentRemaining) ? currentRemaining : grams;
+
+    // Settle an earlier use whose reply was lost before sending another.
+    float alreadyUsed = 0.0f;
+    if (unsureUseSpool_ == spoolId) {
+        float tol = fminf(0.05f, unsureUseGrams_ * 0.5f);
+        if (fabsf(currentRemaining - (unsureUseBefore_ - unsureUseGrams_)) < tol) {
+            alreadyUsed = unsureUseGrams_;
+            Serial.printf("SpoolmanManager: earlier use of %.1fg on spool %d was applied\n", alreadyUsed, spoolId);
+        } else if (fabsf(currentRemaining - unsureUseBefore_) >= tol) {
+            Serial.printf("SpoolmanManager: spool %d changed since a lost use reply, treating it as not applied\n", spoolId);
+            LogBuffer::getInstance().logPrintf("WARN: Spoolman spool %d changed after a lost use reply\n", spoolId);
+        }
+        unsureUseSpool_ = -1;
+    }
+    float want = grams - alreadyUsed;
+    if (want < 0.0f) want = 0.0f;
+    float deduction = (want > currentRemaining) ? currentRemaining : want;
     float newRemaining = currentRemaining - deduction;
     if (newRemaining < 0.0f) newRemaining = 0.0f;
 
+    if (deduction <= 0.0f && alreadyUsed > 0.0f) {
+        xSemaphoreGive(httpMutex_);
+        if (success) *success = true;
+        return alreadyUsed;
+    }
     if (deduction <= 0.0f) {
         // Spool is already at 0 g — the deduction is absorbed as nothing to
         // subtract. That is a SUCCESS (the pending record must clear), and
@@ -2146,19 +2167,26 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
     if (code < 0) {
         String check;
         JsonDocument now;
+        // Under half the deduction, so an unchanged weight never matches.
+        float tol = fminf(0.05f, deduction * 0.5f);
         if (httpGet(path, check) == 200 &&
             !deserializeJson(now, check, DeserializationOption::Filter(weightOnly)) &&
             !now["remaining_weight"].isNull()) {
             float seen = now["remaining_weight"] | 0.0f;
-            if (fabsf(seen - newRemaining) < 0.05f) {
+            if (fabsf(seen - newRemaining) < tol) {
                 Serial.printf("SpoolmanManager: use reply lost (%d), spool %d shows it applied\n", code, spoolId);
                 code = 200;
                 response = check;
-            } else if (fabsf(seen - currentRemaining) >= 0.05f) {
+            } else if (fabsf(seen - currentRemaining) >= tol) {
                 Serial.printf("SpoolmanManager: use reply lost (%d), spool %d changed to %.1fg, cannot tell if applied\n",
                               code, spoolId, seen);
                 LogBuffer::getInstance().logPrintf("WARN: Spoolman use reply lost for spool %d, kept pending\n", spoolId);
             }
+        } else {
+            unsureUseSpool_ = spoolId;
+            unsureUseGrams_ = deduction;
+            unsureUseBefore_ = currentRemaining;
+            Serial.printf("SpoolmanManager: use reply lost (%d) and spool %d unreadable, settled on next deduct\n", code, spoolId);
         }
     }
     xSemaphoreGive(httpMutex_);
@@ -2178,7 +2206,7 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         spoolCacheRefreshRequested_.store(true);  // picker must not serve the pre-deduct weight
 #endif
         if (success) *success = true;
-        return deduction;
+        return deduction + alreadyUsed;
     }
 
     Serial.printf("SpoolmanManager: deductFromSpoolman — use failed (HTTP %d)\n", code);
