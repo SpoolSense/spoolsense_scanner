@@ -42,11 +42,17 @@ jobs:
         run: pio run -e ${{ matrix.env }}
       - name: Flash budget
         run: python scripts/check_flash_budget.py ${{ matrix.env }}
-      # Needs the ArduinoJson that the build above fetched, so it runs here
-      # and not in the native job, where it would be skipped.
+      # These need the ArduinoJson that the build above fetched, so they run
+      # here and not in the native job, where they would be skipped.
       - name: Bambu settings request tests
         if: matrix.env == 'esp32s3devkitc_bambu'
         run: |
           set -o pipefail
           make -C test/native test_bambu_config_request | tee request-tests.log
           if grep -q "SKIPPED" request-tests.log; then exit 1; fi
+      - name: Spoolman pick stamp tests
+        if: matrix.env == 'esp32s3devkitc_bambu'
+        run: |
+          set -o pipefail
+          make -C test/native test_spoolman_pick_stamp | tee stamp-tests.log
+          if grep -q "SKIPPED" stamp-tests.log; then exit 1; fi

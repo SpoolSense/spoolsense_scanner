@@ -745,6 +745,24 @@ static void testPickPhase() {
           "G7 nextPickGen never returns 0, also across a wrap");
 }
 
+static void testClockAndBody() {
+    printf("-- elapsedSince and the link body bound\n");
+    CHECK(elapsedSince(1000, 1001) == 0, "C1 a time stamped after now reads as age 0, not expired");
+    CHECK(elapsedSince(5000, 1000) == 4000, "C1 ordinary age");
+    CHECK(elapsedSince(0x00000100u, 0xFFFFFF00u) == 0x200, "C1 age across a millis() wrap");
+    NativeTagTrace t;
+    int posts = 0;
+    char longFormat[140];
+    memset(longFormat, 'x', sizeof(longFormat) - 1);
+    longFormat[sizeof(longFormat) - 1] = '\0';
+    NativeTagResult r = linkNativeTag(
+        20, "DEADBEEF0001", longFormat, false, []() { return NativeTagSupport::Yes; },
+        [&](int32_t, const char*, char*, size_t) { posts++; return 201; },
+        [](int32_t, const char*) { return 204; }, [](int32_t) { return 0; }, t);
+    CHECK(r == NativeTagResult::Failed && posts == 0 && strcmp(t.step, "body too long") == 0,
+          "C2 a link body that does not fit is never sent cut short");
+}
+
 int main() {
     printf("=== Spoolman native tag tests ===\n");
     testNormalize();
@@ -758,6 +776,7 @@ int main() {
     testBadUid();
     testSyncDecisions();
     testPickPhase();
+    testClockAndBody();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

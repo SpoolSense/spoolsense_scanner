@@ -52,7 +52,11 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
     }
 
     char body[128];
-    snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format);
+    const int bodyLen = snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format);
+    if (bodyLen < 0 || static_cast<size_t>(bodyLen) >= sizeof(body)) {
+        t.step = "body too long";
+        return NativeTagResult::Failed;
+    }
     char conflict[256];
     conflict[0] = '\0';
 

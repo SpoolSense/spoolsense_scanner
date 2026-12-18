@@ -295,6 +295,7 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@$(PYTHON) -B test_gen_gzip_assets.py
 	@$(PYTHON) -B test_check_flash_budget.py
 	@$(PYTHON) -B test_bambu_page_rules.py
+	@$(PYTHON) -B test_link_only_page.py
 	@echo ""
 	@echo "=== Running Spoolman native tag tests ==="
 	@./test_spoolman_tags

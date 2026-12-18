@@ -191,6 +191,13 @@ struct PendingPick {
     uint32_t gen = 0;
 };
 
+// Milliseconds from `at` to `now` across a millis() wrap; a time stamped
+// after `now` was sampled counts as 0, never as a huge age.
+inline uint32_t elapsedSince(uint32_t now, uint32_t at) {
+    const int32_t d = static_cast<int32_t>(now - at);
+    return d < 0 ? 0 : static_cast<uint32_t>(d);
+}
+
 // Next pick number; 0 stays "no pick yet", also across a wrap.
 inline uint32_t nextPickGen(uint32_t gen) { return gen + 1 == 0 ? 1 : gen + 1; }
 

@@ -458,52 +458,67 @@ function renderLinkOnlyBar(spoolId) {
     results.parentNode.insertBefore(bar, results.nextSibling);
   }
   bar.innerHTML = 'Spool #' + spoolId + ' selected \u2014 '
-    + '<button type="button" onclick="linkTagOnly(' + spoolId + ')" '
+    + '<button type="button" onclick="linkTagOnly(' + spoolId + ', this)" '
     + 'style="padding:6px 12px;border-radius:8px;border:1px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer">'
     + 'Link tag (no write)</button>'
     + '<div id="linkOnlyStatus" style="margin-top:6px;opacity:0.75"></div>';
 }
 
-async function linkTagOnly(spoolId) {
+// Each click starts a new attempt; an older one stops at its next step and
+// never writes the status, so a late answer cannot overwrite a newer one.
+var _linkAttempt = 0;
+
+async function linkTagOnly(spoolId, btn) {
   spoolId = Number(spoolId);
   if (!isFinite(spoolId) || spoolId <= 0) return;
+  var attempt = ++_linkAttempt;
+  var current = function() { return attempt === _linkAttempt; };
   var status = document.getElementById('linkOnlyStatus');
-  var armed = null;
+  var show = function(text) { if (current() && status) status.textContent = text; };
+  if (btn) btn.disabled = true;
   try {
-    armed = await api('/api/spoolman/pending-link', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({spool_id: spoolId})
-    });
-  } catch (e) {
-    if (status) status.textContent = 'Could not arm the link \u2014 is the scanner reachable?';
-    return;
-  }
-  _selectedSpoolId = -1;  // consumed by this flow — do not re-arm on Write Tag
-  // gen ties the result to this pick, never to an earlier one for the same spool
-  var gen = armed.gen;
-  var deadline = Date.now() + 135000;
-  while (Date.now() < deadline) {
-    var st = null;
-    try { st = await api('/api/spoolman/pending-link'); } catch (e) {}
-    if (st && st.state === 'consumed' && st.spool_id === spoolId && (gen === undefined || st.gen === gen)) {
-      if (status) status.textContent = st.link_ok
-        ? ('\u2713 Tag ' + (st.uid || '') + ' linked to spool #' + spoolId + '.')
-        : ('\u2717 Link failed \u2014 Spoolman rejected the update. Try again.');
+    var armed = null;
+    try {
+      armed = await api('/api/spoolman/pending-link', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({spool_id: spoolId})
+      });
+    } catch (e) {
+      show('Could not arm the link \u2014 is the scanner reachable?');
       return;
     }
-    if (st && (st.state === 'expired' || st.state === 'idle')) {
-      if (status) status.textContent = 'Link window expired \u2014 select the spool and try again.';
-      return;
+    if (!current()) return;
+    _selectedSpoolId = -1;  // consumed by this flow — do not re-arm on Write Tag
+    // gen ties the result to this pick, never to an earlier one for the same spool
+    var gen = armed.gen;
+    var deadline = Date.now() + 135000;
+    while (Date.now() < deadline) {
+      var st = null;
+      try { st = await api('/api/spoolman/pending-link'); } catch (e) {}
+      if (!current()) return;
+      if (st && st.state === 'consumed' && st.spool_id === spoolId && (gen === undefined || st.gen === gen)) {
+        show(st.link_ok
+          ? ('\u2713 Tag ' + (st.uid || '') + ' linked to spool #' + spoolId + '.')
+          : ('\u2717 Link failed \u2014 Spoolman rejected the update. Try again.'));
+        return;
+      }
+      if (st && (st.state === 'expired' || st.state === 'idle')) {
+        show('Link window expired \u2014 select the spool and try again.');
+        return;
+      }
+      var secs = st && st.remaining_ms ? Math.ceil(st.remaining_ms / 1000) : Math.ceil((deadline - Date.now()) / 1000);
+      show((st && st.state === 'linking' && st.gen === gen)
+        ? 'Linking the tag in Spoolman\u2026'
+        : ('Place the tag on the reader now (' + secs + 's). '
+           + 'If it\u2019s already sitting there, lift it off and set it back down.'));
+      await sleep(1000);
+      if (!current()) return;
     }
-    var secs = st && st.remaining_ms ? Math.ceil(st.remaining_ms / 1000) : Math.ceil((deadline - Date.now()) / 1000);
-    if (status) status.textContent = (st && st.state === 'linking' && st.gen === gen)
-      ? 'Linking the tag in Spoolman\u2026'
-      : ('Place the tag on the reader now (' + secs + 's). '
-         + 'If it\u2019s already sitting there, lift it off and set it back down.');
-    await sleep(1000);
+    show('Link window expired \u2014 select the spool and try again.');
+  } finally {
+    if (btn && current()) btn.disabled = false;
   }
-  if (status) status.textContent = 'Link window expired \u2014 select the spool and try again.';
 }
 
 function fillFromSpoolman(spool, fieldMap) {

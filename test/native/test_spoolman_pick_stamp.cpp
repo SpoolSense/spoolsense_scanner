@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 static int failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("  FAIL %s\n", msg); failures++; } \
@@ -35,6 +36,39 @@ static bool complete(JsonDocument& patch) {
     JsonObject e = patch["extra"];
     return e["nfc_id"] == "\"04A2B3C4\"" && e["nfc_link"] == "\"user\"" && e["tag_format"] == "\"ntag\"" &&
            e["spoolsense_lane"] == "\"2\"" && e["note"].is<const char*>() && e.size() == 5;
+}
+
+// Takes every byte but one, and says it took them all: ArduinoJson's String
+// writer behaves like this when one append fails.
+struct LossyOut {
+    std::string s;
+    size_t dropAt;
+    size_t seen = 0;
+    explicit LossyOut(size_t d) : dropAt(d) {}
+    size_t write(uint8_t c) { if (seen++ != dropAt) s += static_cast<char>(c); return 1; }
+    size_t write(const uint8_t* b, size_t n) { for (size_t i = 0; i < n; i++) write(b[i]); return n; }
+    size_t length() const { return s.size(); }
+};
+
+static void testWholeBody() {
+    CHECK(serializedWhole(42, 42) && !serializedWhole(41, 42) && !serializedWhole(0, 0),
+          "T6 serializedWhole: exact length only, never empty");
+    JsonDocument patch;
+    build(ACTIVE, patch);
+    std::string body;
+    CHECK(serializeWhole(patch, body) && body.find("\"nfc_link\":\"\\\"user\\\"\"") != std::string::npos,
+          "T6 serializeWhole: a whole body passes");
+    const size_t len = measureJson(patch);
+    const size_t at = body.find("user");
+    LossyOut lossy(at);
+    CHECK(!serializeWhole(patch, lossy) && lossy.s.find("\\\"ser\\\"") != std::string::npos,
+          "T6 serializeWhole: a dropped byte (\"user\" -> \"ser\") is refused");
+    bool allRefused = true;
+    for (size_t i = 0; i < len; i++) {
+        LossyOut l(i);
+        if (serializeWhole(patch, l)) allRefused = false;
+    }
+    CHECK(allRefused, "T6 serializeWhole: a byte dropped anywhere is refused");
 }
 
 int main() {
@@ -101,6 +135,8 @@ int main() {
                                          [&]() { moves++; return NativeTagResult::Skipped; });
         CHECK(r == UserPickResult::Linked && moves == 1, "T5 active pick, no native tags: stamped and linked");
     }
+
+    testWholeBody();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

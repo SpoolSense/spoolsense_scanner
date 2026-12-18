@@ -1813,17 +1813,6 @@ void SpoolmanManager::requestSpoolCacheRefresh() {}
 
 SpoolmanManager::PendingLinkStatus SpoolmanManager::getPendingLinkStatus() {
     PendingLinkStatus st;
-    PendingPick pick;
-    uint32_t newestGen, takenGen;
-    portENTER_CRITICAL(&pendingPickMux_);
-    pick = pendingPick_;
-    newestGen = pickGen_;
-    takenGen = pickTakenGen_;
-    portEXIT_CRITICAL(&pendingPickMux_);
-    const uint32_t now = millis();
-    const uint32_t age = now - pick.setAt;
-    st.gen = newestGen;
-
     // The result is reported only while fresh enough for the UI's polling
     // window to care about (2x the link window)
     LinkResult result;
@@ -1833,7 +1822,21 @@ SpoolmanManager::PendingLinkStatus SpoolmanManager::getPendingLinkStatus() {
         haveResult = true;
         xSemaphoreGive(cacheMutex_);
     }
-    const bool resultFresh = haveResult && result.spoolId > 0 && (now - result.atMs) < (2 * PENDING_LINK_TIMEOUT_MS);
+    PendingPick pick;
+    uint32_t newestGen, takenGen;
+    portENTER_CRITICAL(&pendingPickMux_);
+    pick = pendingPick_;
+    newestGen = pickGen_;
+    takenGen = pickTakenGen_;
+    portEXIT_CRITICAL(&pendingPickMux_);
+    // Sampled after both copies, so neither time is newer than now; the
+    // result's age is clamped anyway (a result is only Done for the newest
+    // pick, so the clamp can never revive an old one)
+    const uint32_t now = millis();
+    const uint32_t age = now - pick.setAt;
+    st.gen = newestGen;
+    const bool resultFresh = haveResult && result.spoolId > 0 &&
+                             elapsedSince(now, result.atMs) < (2 * PENDING_LINK_TIMEOUT_MS);
 
     switch (pickPhase(pick.spoolId > 0, age < PENDING_LINK_TIMEOUT_MS, newestGen, takenGen,
                       haveResult ? result.gen : 0, resultFresh)) {
@@ -2263,7 +2266,11 @@ bool SpoolmanManager::stampUserPickNoLock(int32_t spoolId, const char* uid) {
     }
 
     String patchBody;
-    serializeJson(patchDoc, patchBody);
+    if (!serializeWhole(patchDoc, patchBody)) {
+        LogBuffer::getInstance().logPrintf("ERROR: Spoolman pick of spool %ld refused: body incomplete, nothing written\n",
+                                           (long)spoolId);
+        return false;
+    }
     patchDoc.clear();
     String patchResp;
     int patchCode = httpPatch(patchPath, patchBody.c_str(), patchResp);

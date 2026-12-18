@@ -35,3 +35,16 @@ inline PickStampBuild buildPickStamp(bool readOk, const char* spoolJson, size_t 
     if (patch.overflowed()) return PickStampBuild::TooLarge;
     return PickStampBuild::Ok;
 }
+
+// ArduinoJson's String writer drops a byte whose append fails and goes on, so
+// a short body can still be valid JSON ("user" turning into "ser"). A body is
+// sent only when it is exactly as long as the document measures.
+inline bool serializedWhole(size_t bodyLength, size_t measured) {
+    return measured > 0 && bodyLength == measured;
+}
+
+template <typename Out>
+inline bool serializeWhole(const JsonDocument& doc, Out& out) {
+    serializeJson(doc, out);
+    return serializedWhole(out.length(), measureJson(doc));
+}
