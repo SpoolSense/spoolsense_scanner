@@ -825,6 +825,8 @@ void NFCManager::scanLoop() {
     connection_->setupRF();
     connection_->logDiagnostics();
 
+    // True from the end of a pause until the loop does reader work again.
+    bool justResumed = false;
     while (true) {
 #ifndef NATIVE_TEST
         esp_task_wdt_reset();
@@ -835,7 +837,10 @@ void NFCManager::scanLoop() {
         // can take exclusive ownership of the reader without a mid-transaction
         // suspend. We keep feeding the watchdog while idle.
         if (pauseHolders_.load() > 0) {
-            connection_->endTagSession();
+            // Right after a pause the session is already ended, and a new
+            // holder may hold the reader on the old acknowledgement: no
+            // reader call here then.
+            if (!justResumed) connection_->endTagSession();
             scanPaused_ = true;
             while (pauseHolders_.load() > 0) {
 #ifndef NATIVE_TEST
@@ -844,10 +849,12 @@ void NFCManager::scanLoop() {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
             scanPaused_ = false;
+            justResumed = true;
             // Look again before any work: a holder that arrived just now may
             // have read scanPaused_ before it was cleared.
             continue;
         }
+        justResumed = false;
         SCAN_PHASE(1);
         uint8_t uid[8];
         uint8_t uidLength = 0;
