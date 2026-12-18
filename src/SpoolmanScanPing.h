@@ -206,6 +206,20 @@ public:
         return any;
     }
 
+    // Puts a taken report back as the oldest one, when the ring has room;
+    // false (report dropped) when newer scans filled it meanwhile.
+    bool requeueFront(const ScanPingEntry& e) {
+        lock_.lock();
+        const bool room = count_ < SCAN_PING_SLOTS;
+        if (room) {
+            head_ = (head_ + SCAN_PING_SLOTS - 1) % SCAN_PING_SLOTS;
+            slots_[head_] = e;
+            ++count_;
+        }
+        lock_.unlock();
+        return room;
+    }
+
     // Drops every waiting report; the debounce memory stays.
     size_t clear() {
         lock_.lock();

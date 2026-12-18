@@ -1545,7 +1545,9 @@ void SpoolmanManager::sendScanPings() {
                 return false;
             }
             if (web.otaExclusive()) {
+                // OTA began while this waited: the report waits it out too
                 xSemaphoreGive(httpMutex_);
+                scanPings_.requeueFront(e);
                 return false;
             }
             const NativeTagSupport support = nativeTagSupportNoLock();
@@ -1558,6 +1560,13 @@ void SpoolmanManager::sendScanPings() {
                                                        "/api/v1/info failed\n", (unsigned)n);
                 }
                 return false;
+            }
+            const uint32_t sendAt = millis();
+            if (!scanPingFresh(sendAt, e.at, SCAN_PING_MAX_AGE_MS)) {
+                xSemaphoreGive(httpMutex_);
+                Serial.printf("SpoolmanManager: scan report %s dropped, %lu ms old\n", e.uid,
+                              (unsigned long)(sendAt - e.at));
+                return true;
             }
             const int code = httpTagRequest("POST", "/api/v1/tag/scan", body, nullptr, 0);
             xSemaphoreGive(httpMutex_);

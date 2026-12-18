@@ -303,6 +303,39 @@ static void testDrain() {
         CHECK(taken == 1 && strcmp(first.uid, "01") == 0 && m.size() == 1,
               "send() false stops after that report, oldest first");
     }
+    {
+        // OTA found after the pop: the report goes back to the front and is sent first later
+        Mailbox m;
+        m.push("01", "OpenSpool", 7);
+        m.push("02", nullptr, 8);
+        size_t taken = scanPingDrain(m, 2, yes, [&](const ScanPingEntry& e) { m.requeueFront(e); return false; });
+        ScanPingEntry e{};
+        CHECK(taken == 1 && m.size() == 2 && m.pop(e) && strcmp(e.uid, "01") == 0 && e.at == 7 &&
+                  e.format != nullptr && strcmp(e.format, "openspool") == 0 && m.pop(e) && strcmp(e.uid, "02") == 0,
+              "stop after pop keeps the report: requeued as the oldest, unchanged");
+    }
+    {
+        Mailbox m;
+        ScanPingEntry e{};
+        m.push("01", nullptr, 0);
+        CHECK(m.pop(e) && m.requeueFront(e) && m.size() == 1 && m.pop(e) && strcmp(e.uid, "01") == 0,
+              "requeue into an empty ring (head wraps backwards)");
+        m.push("0A", nullptr, 100);
+        m.pop(e);
+        for (int i = 0; i < 4; ++i) {
+            char u[4];
+            snprintf(u, sizeof(u), "%02X", 0x10 + i);
+            m.push(u, nullptr, 200 + i);
+        }
+        CHECK(!m.requeueFront(e) && m.size() == SCAN_PING_SLOTS, "ring refilled meanwhile: requeue refused, ring intact");
+        bool order = true;
+        for (int i = 0; i < 4; ++i) {
+            char u[4];
+            snprintf(u, sizeof(u), "%02X", 0x10 + i);
+            order = order && m.pop(e) && strcmp(e.uid, u) == 0;
+        }
+        CHECK(order, "refused requeue leaves the order alone");
+    }
 }
 
 static void testBodyFromEntry() {
