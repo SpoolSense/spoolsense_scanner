@@ -71,15 +71,12 @@ float DeductionManager::readPendingLocked(const char* uid) {
 #endif
 }
 
-bool DeductionManager::readStoredLocked(const char* uid, float* out) {
 #ifndef NATIVE_TEST
-    char key[16];
-    makeNvsKey(uid, key, sizeof(key));
-
-    // The raw NVS calls, for their error codes: Preferences answers a failed
-    // read the same way as a missing key. Only ESP_ERR_NVS_NOT_FOUND, for
-    // the namespace or the key, means nothing is stored. Preferences stores
-    // a float as a 4-byte blob.
+// The raw NVS calls, for their error codes: Preferences answers a failed read
+// or probe the same way as a missing key. Only ESP_ERR_NVS_NOT_FOUND, for the
+// namespace or the key, means nothing is stored. Preferences stores a float
+// as a 4-byte blob, so the same form is read and written here.
+static bool nvsReadTotal(const char* key, float* out) {
     float value = 0.0f;
     nvs_handle_t handle;
     esp_err_t err = nvs_open("deductions", NVS_READONLY, &handle);
@@ -94,6 +91,34 @@ bool DeductionManager::readStoredLocked(const char* uid, float* out) {
     } else if (err != ESP_OK) {
         return false;
     }
+    *out = value;
+    return true;
+}
+
+// grams <= 0 erases the key; a key already gone counts as erased. True only
+// when the change is committed.
+static bool nvsWriteTotal(const char* key, float grams) {
+    nvs_handle_t handle;
+    if (nvs_open("deductions", NVS_READWRITE, &handle) != ESP_OK) return false;
+    esp_err_t err;
+    if (grams > 0.0f) {
+        err = nvs_set_blob(handle, key, &grams, sizeof(grams));
+    } else {
+        err = nvs_erase_key(handle, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    }
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err == ESP_OK;
+}
+#endif
+
+bool DeductionManager::readStoredLocked(const char* uid, float* out) {
+#ifndef NATIVE_TEST
+    char key[16];
+    makeNvsKey(uid, key, sizeof(key));
+    float value = 0.0f;
+    if (!nvsReadTotal(key, &value)) return false;
     value -= holdBack_.grams(key);
     *out = value > 0.0f ? value : 0.0f;
     return true;
@@ -108,23 +133,26 @@ bool DeductionManager::writePendingLocked(const char* uid, float grams) {
 #ifndef NATIVE_TEST
     char key[16];
     makeNvsKey(uid, key, sizeof(key));
-
-    Preferences prefs;
-    if (!prefs.begin("deductions", false)) return false;  // RW mode
-    bool ok;
-    if (grams > 0.0f) {
-        ok = prefs.putFloat(key, grams) == sizeof(float);
-    } else {
-        // remove() is also false for a key that is not there, which is the goal.
-        ok = !prefs.isKey(key) || prefs.remove(key);
-    }
-    prefs.end();
+    const bool ok = nvsWriteTotal(key, grams);
     if (ok) holdBack_.drop(key);  // the stored total is the true one again
     return ok;
 #else
     (void)uid;
     (void)grams;
     return true;
+#endif
+}
+
+void DeductionManager::persistHeldBackLocked() {
+#ifndef NATIVE_TEST
+    const size_t saved = holdBack_.persistAll([](const char* key, float held) {
+        float stored = 0.0f;
+        return nvsReadTotal(key, &stored) && nvsWriteTotal(key, stored > held ? stored - held : 0.0f);
+    });
+    if (saved > 0) {
+        LogBuffer::getInstance().logPrintf("Deduction: NVS took %u held-back settlement%s\n",
+                                           static_cast<unsigned>(saved), saved == 1 ? "" : "s");
+    }
 #endif
 }
 
@@ -455,6 +483,11 @@ float DeductionManager::applyInternal(const char* uid, TagKind kind, bool prefer
             return 0.0f;
         }
     }
+
+    // Held-back settlements are saved first when NVS takes them now: a spool
+    // whose grams were held back reads as nothing pending, so its own scans
+    // would never save them, and its place would stay taken.
+    persistHeldBackLocked();
 
     float pending = readPendingLocked(uid);
     if (pending <= 0.0f) {
