@@ -397,19 +397,23 @@ struct FakeTagServer {
     int posts = 0, dels = 0, gets = 0;
     int32_t grabAfterDel = -1;  // another client links the tag here right after our DELETE
     const char* linkFormat = "ntag";  // format the caller passes to linkNativeTag
-    char format[64] = "";             // stored format of the tag row; a DELETE drops the row
-    char bodies[8][128] = {};         // POST bodies in order
+    char format[160] = "";            // stored format of the tag row; a DELETE drops the row
+    char bodies[8][256] = {};         // POST bodies in order
     int32_t bodySpool[8] = {};
 
-    // The "format" value of a POST body, "" when it has none.
-    static void bodyFormat(const char* body, char* out, size_t n) {
+    // The unescaped "format" value of a POST body; false, out "", when it has none.
+    static bool bodyFormat(const char* body, char* out, size_t n) {
         out[0] = '\0';
         const char* p = strstr(body, "\"format\":\"");
-        if (p == nullptr) return;
+        if (p == nullptr) return false;
         p += 10;
         size_t i = 0;
-        while (p[i] != '\0' && p[i] != '"' && i + 1 < n) { out[i] = p[i]; i++; }
+        while (*p != '\0' && *p != '"' && i + 1 < n) {
+            if (*p == '\\' && p[1] != '\0') p++;
+            out[i++] = *p++;
+        }
         out[i] = '\0';
+        return true;
     }
 
     // Lets the first POST to `spool` through as normal, so a later fault on
@@ -437,6 +441,12 @@ struct FakeTagServer {
         if (holderFilament > 0) {
             snprintf(conflict, n, "{\"message\":\"x\",\"spool_id\":null,\"filament_id\":%ld}", (long)holderFilament);
             code = 409;
+        } else if (holderSpool == spool) {
+            // Spoolman 0.27: the holder links again fine; a sent format replaces
+            // the stored one, no format keeps it
+            char sent[160];
+            if (bodyFormat(body, sent, sizeof(sent))) snprintf(format, sizeof(format), "%s", sent);
+            code = 200;
         } else if (holderSpool > 0) {
             snprintf(conflict, n, "{\"message\":\"x\",\"spool_id\":%ld,\"filament_id\":null}", (long)holderSpool);
             code = 409;
@@ -848,17 +858,39 @@ static void testStoredFormat() {
     CHECK(!storedTagFormatFor("DEADBEEF0001", "11223344", "openprinttag", out, sizeof(out)) && strcmp(out, "x") == 0,
           "F3 another uid's row is ignored");
     CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "", out, sizeof(out)), "F3 empty format is unknown");
-    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "Open\"Print", out, sizeof(out)),
-          "F3 a quote is not JSON-safe: unknown");
-    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "OpenPrintTag", out, sizeof(out)),
-          "F3 uppercase is outside [a-z0-9_-]: unknown");
-    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "my_tag-2", out, sizeof(out)) &&
-          strcmp(out, "my_tag-2") == 0, "F3 [a-z0-9_-] accepted");
-    char fmt32[40];
-    memset(fmt32, 'a', 32); fmt32[32] = '\0';
-    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt32, out, sizeof(out)), "F3 32 chars (Spoolman max) fit");
-    memset(fmt32, 'a', 33); fmt32[33] = '\0';
-    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt32, out, sizeof(out)), "F3 33 chars: unknown, never cut");
+    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "custom.v2", out, sizeof(out)) &&
+          strcmp(out, "custom.v2") == 0, "F3 any format Spoolman stores is read (custom.v2)");
+    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "my \"tag\" \\ 2", out, sizeof(out)) &&
+          strcmp(out, "my \"tag\" \\ 2") == 0, "F3 quote and backslash are read as they are");
+    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "bad\tfmt", out, sizeof(out)),
+          "F3 a control character: unknown");
+    char fmt[200];
+    memset(fmt, 'a', 32); fmt[32] = '\0';
+    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt, out, sizeof(out)), "F3 32 chars (Spoolman max) fit");
+    memset(fmt, 'a', 33); fmt[33] = '\0';
+    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt, out, sizeof(out)), "F3 33 chars: unknown, never cut");
+    fmt[0] = '\0';
+    for (int i = 0; i < 32; i++) strcat(fmt, "\xF0\x9F\x8F\xB7");  // 32 four-byte characters
+    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt, out, sizeof(out)) && strlen(out) == 128,
+          "F3 32 characters counted as characters, not bytes");
+    strcat(fmt, "a");
+    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt, out, sizeof(out)), "F3 33 characters: unknown");
+    char small[8];
+    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "openprinttag", small, sizeof(small)),
+          "F3 a format that does not fit the buffer: unknown, never cut");
+
+    char body[224];
+    CHECK(nativeTagBody(body, sizeof(body), "DEADBEEF0001", "my \"tag\" \\ 2") &&
+          strcmp(body, "{\"uid\":\"DEADBEEF0001\",\"format\":\"my \\\"tag\\\" \\\\ 2\"}") == 0,
+          "F3 body escapes quote and backslash");
+    CHECK(!nativeTagBody(body, sizeof(body), "DEADBEEF0001", "bad\nfmt"), "F3 body refuses a control character");
+    CHECK(!nativeTagBody(body, 30, "DEADBEEF0001", "openprinttag"), "F3 body that does not fit is refused");
+    char uid64[65];
+    memset(uid64, 'A', 64); uid64[64] = '\0';
+    char worst[40];
+    memset(worst, '"', 32); worst[32] = '\0';
+    CHECK(nativeTagBody(body, sizeof(body), uid64, worst), "F3 64-char uid with 32 escaped quotes fits");
+    CHECK(nativeTagBody(body, sizeof(body), uid64, out), "F3 64-char uid with 128-byte format fits");
 
     using R = NativeTagResult;
     using F = FakeTagServer;
@@ -893,10 +925,16 @@ static void testStoredFormat() {
         CHECK(r == R::Linked && strcmp(s.format, "openprinttag") == 0, "F3 archived holder: format follows the tag");
     }
     {
-        F s; s.holderSpool = 8; strcpy(s.format, "Odd Format"); s.linkFormat = nullptr;
+        F s; s.holderSpool = 8; strcpy(s.format, "custom \"v2\""); s.linkFormat = nullptr;
+        R r = s.link(20, true);
+        CHECK(r == R::Linked && strcmp(s.format, "custom \"v2\"") == 0,
+              "F3 holder format with quotes survives the move, escaped and read back");
+    }
+    {
+        F s; s.holderSpool = 8; strcpy(s.format, "bad\tfmt"); s.linkFormat = nullptr;
         R r = s.link(20, true);
         CHECK(r == R::Linked && strcmp(s.bodies[1], "{\"uid\":\"DEADBEEF0001\"}") == 0,
-              "F3 holder with an unsafe format: move has no format key");
+              "F3 holder format with a control character: move has no format key");
     }
     {
         F s; s.holderSpool = 8; s.linkFormat = nullptr;
@@ -909,8 +947,14 @@ static void testStoredFormat() {
     }
     {
         F s; s.holderSpool = 20; strcpy(s.format, "openprinttag"); s.linkFormat = nullptr;
-        CHECK(s.link(20, true) == R::Linked && s.posts == 1 && s.dels == 0 && strcmp(s.format, "openprinttag") == 0,
-              "F3 holder is the target: already linked, nothing rewritten");
+        CHECK(s.link(20, true) == R::Linked && s.posts == 1 && s.dels == 0 && s.gets == 1 &&
+              strcmp(s.format, "openprinttag") == 0,
+              "F3 holder is the target, unknown format: linked, stored format kept");
+    }
+    {
+        F s; s.holderSpool = 20; strcpy(s.format, "openprinttag"); s.linkFormat = "tigertag";
+        CHECK(s.link(20, true) == R::Linked && s.posts == 1 && s.dels == 0 && strcmp(s.format, "tigertag") == 0,
+              "F3 holder is the target, known format: linked, format updated");
     }
     {
         F s; s.holderFilament = 9; s.linkFormat = nullptr;
@@ -926,7 +970,7 @@ static void testClockAndBody() {
     CHECK(elapsedSince(0x00000100u, 0xFFFFFF00u) == 0x200, "C1 age across a millis() wrap");
     NativeTagTrace t;
     int posts = 0;
-    char longFormat[140];
+    char longFormat[240];
     memset(longFormat, 'x', sizeof(longFormat) - 1);
     longFormat[sizeof(longFormat) - 1] = '\0';
     NativeTagResult r = linkNativeTag(

@@ -2386,12 +2386,15 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 xSemaphoreGive(httpMutex_);
                 return tagOk;
             }
-            success = updateSpool(r.spoolId, -1, req.remaining_weight_g) && tagOk;
-            if (success) {
-                resolvedSpoolmanId = r.spoolId;
-                storeCachedSpoolmanId(req.spool_id, resolvedSpoolmanId);
-                storeSyncState(req.spool_id, resolvedSpoolmanId, -1, req.remaining_weight_g);
+            // A written weight is recorded even when the tag link failed, so
+            // a rescan does not PATCH it again over usage booked since
+            const bool updateOk = updateSpool(r.spoolId, -1, req.remaining_weight_g);
+            if (updateOk) {
+                storeCachedSpoolmanId(req.spool_id, r.spoolId);
+                storeSyncState(req.spool_id, r.spoolId, -1, req.remaining_weight_g);
             }
+            success = updateOk && tagOk;
+            if (success) resolvedSpoolmanId = r.spoolId;
             xSemaphoreGive(httpMutex_);
             return success;
         }
@@ -2402,6 +2405,7 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
     }
 
     int spoolId = -1;
+    bool weightWritten = false;  // spoolId holds req's weight, even if the tag link failed
     if (r.spoolId >= 0) {
         // Existing spool — reconcile decides keep vs archive-and-replace.
         // A spool the user just picked this sync is never archived/re-pointed;
@@ -2430,14 +2434,16 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 // and moves the tag, so a failed create leaves it where it was.
                 invalidateCachedSpoolmanId(req.spool_id);
                 spoolId = createSpool(filamentId, req);
-                success = (spoolId >= 0) && nativeTagLinkSettled(
+                weightWritten = spoolId >= 0;
+                success = weightWritten && nativeTagLinkSettled(
                     linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false));
             } else if (archived == ArchiveOutcome::StillActive) {
                 // Archive failed — reuse rather than mint a duplicate
                 Serial.printf("SpoolmanManager: Archive failed, reusing spool %ld\n", (long)r.spoolId);
                 spoolId = r.spoolId;
                 const bool tagOk = nativeTagCatchUpNoLock(r, req);
-                success = updateSpool(spoolId, filamentId, req.remaining_weight_g) && tagOk;
+                weightWritten = updateSpool(spoolId, filamentId, req.remaining_weight_g);
+                success = weightWritten && tagOk;
             } else {
                 Serial.printf("SpoolmanManager: Archive of spool %ld failed and its state is unreadable, sync stopped\n",
                               (long)r.spoolId);
@@ -2453,12 +2459,13 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 return tagOk;
             }
             spoolId = r.spoolId;
-            success = updateSpool(spoolId, syncFilamentId, req.remaining_weight_g) && tagOk;
-            if (success) {
-                resolvedSpoolmanId = spoolId;
-                storeCachedSpoolmanId(req.spool_id, resolvedSpoolmanId);
-                storeSyncState(req.spool_id, resolvedSpoolmanId, syncFilamentId, req.remaining_weight_g);
+            const bool updateOk = updateSpool(spoolId, syncFilamentId, req.remaining_weight_g);
+            if (updateOk) {
+                storeCachedSpoolmanId(req.spool_id, spoolId);
+                storeSyncState(req.spool_id, spoolId, syncFilamentId, req.remaining_weight_g);
             }
+            success = updateOk && tagOk;
+            if (success) resolvedSpoolmanId = spoolId;
             xSemaphoreGive(httpMutex_);
             return success;
         }
@@ -2470,15 +2477,18 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         spoolId = createSpool(filamentId, req);
         // A failed link fails the sync: the next one finds the spool by
         // nfc_id and links it then
-        success = (spoolId >= 0) && nativeTagLinkSettled(
+        weightWritten = spoolId >= 0;
+        success = weightWritten && nativeTagLinkSettled(
             linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false));
     }
 
-    if (success && spoolId > 0) {
-        resolvedSpoolmanId = spoolId;
-        storeCachedSpoolmanId(req.spool_id, resolvedSpoolmanId);
-        storeSyncState(req.spool_id, resolvedSpoolmanId, filamentId, req.remaining_weight_g);
+    // Recorded even when the tag link failed: a rescan must not write the
+    // same weight again over usage booked since
+    if (weightWritten && spoolId > 0) {
+        storeCachedSpoolmanId(req.spool_id, spoolId);
+        storeSyncState(req.spool_id, spoolId, filamentId, req.remaining_weight_g);
     }
+    if (success && spoolId > 0) resolvedSpoolmanId = spoolId;
 
     xSemaphoreGive(httpMutex_);
     return success;
