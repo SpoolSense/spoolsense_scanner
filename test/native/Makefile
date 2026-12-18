@@ -16,7 +16,7 @@ FWB_VARIANTS = test_firmware_build test_firmware_build_xiao test_firmware_build_
 
 .PHONY: all clean test test_deduction_manager_compile
 
-all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS)
+all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor
 
 openprinttag_lib.o: ../../lib/openprinttag/openprinttag_lib.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -114,7 +114,16 @@ test_bambu_inflate: test_bambu_inflate.cpp bambu_inflate_vectors.h ../../src/Bam
 test_bambu_zip: test_bambu_zip.cpp bambu_zip_vectors.h ../../src/BambuZip.h ../../src/BambuInflate.h ../../src/BambuCrc32.h ../../src/BambuGcodeUsage.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_zip.cpp
 
-test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS)
+test_bambu_json_scan: test_bambu_json_scan.cpp ../../src/BambuJsonScan.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_json_scan.cpp
+
+test_bambu_report: test_bambu_report.cpp ../../src/BambuReport.h ../../src/BambuJsonScan.h ../../src/BambuTray.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_report.cpp
+
+test_bambu_print_monitor: test_bambu_print_monitor.cpp ../../src/BambuPrintMonitor.h ../../src/BambuReport.h ../../src/BambuJsonScan.h ../../src/BambuTray.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_print_monitor.cpp
+
+test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor
 	@echo ""
 	@echo "=== Running PrinterManager tests ==="
 	@./test_printer_manager
@@ -168,6 +177,9 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@./test_bambu_usage_tracker
 	@./test_bambu_inflate
 	@./test_bambu_zip
+	@./test_bambu_json_scan
+	@./test_bambu_report
+	@./test_bambu_print_monitor
 	@echo ""
 	@echo "=== Running firmware build info tests ==="
 	@./test_firmware_build
@@ -185,4 +197,4 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 clean:
 	rm -f test_printer_manager test_opt_ndef_bounds test_diagnostics \
 	      test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser \
-	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) *.o
+	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) *.o test_bambu_json_scan test_bambu_report test_bambu_print_monitor
