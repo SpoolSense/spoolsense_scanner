@@ -29,7 +29,11 @@
 // finds no room makes the filaments it would have moved uncertain from its
 // cut on. Rows of an uncertain filament from there belong to no tray, since
 // nobody knows any more which tray fed them; an uncertain filament takes part
-// in no later switch.
+// in no later switch. The trays such a switch touched (where it went, and
+// where its filaments were) stay shaky for the rest of the print: they may
+// feed an uncertain filament, so a switch to one is never taken for a backup,
+// and a switch that would move a filament to or from one makes that filament
+// uncertain instead.
 //
 // Pure logic: no heap, no Arduino.
 
@@ -43,6 +47,8 @@ public:
     void clear() {
         count_ = 0;
         dropped_ = false;
+        shakyCount_ = 0;
+        allShaky_ = false;
         for (uint32_t& from : uncertainFrom_) from = CERTAIN;
     }
 
@@ -79,23 +85,26 @@ public:
             if (BambuTray::same(current(f, planned[f]), to)) return 0;
             if (BambuTray::same(planned[f], to)) plannedHere = true;
         }
-        if (!plannedHere && !from.valid) return 0;
+        if (!plannedHere && (!from.valid || shaky(to))) return 0;
         const uint32_t fromTableLayer = layer > 1 ? static_cast<uint32_t>(layer - 1) : 0;
         size_t needed = 0;
         for (size_t f = 0; f < filamentCount; f++) {
             if (moves(planned, f, plannedHere, from, to)) needed++;
         }
-        const bool room = count_ + needed <= MAX_SWAPS;
+        if (needed == 0) return 0;
+        const bool keep = count_ + needed <= MAX_SWAPS && !shaky(to) && !shaky(from);
+        if (!keep) markShaky(to);
         for (size_t f = 0; f < filamentCount; f++) {
             if (!moves(planned, f, plannedHere, from, to)) continue;
-            if (room) {
+            if (keep) {
                 swaps_[count_++] = {static_cast<uint8_t>(f), to, fromTableLayer};
             } else {
+                markShaky(current(f, planned[f]));
                 uncertainFrom_[f] = fromTableLayer;
                 dropped_ = true;
             }
         }
-        return room ? needed : 0;
+        return keep ? needed : 0;
     }
 
 private:
@@ -111,6 +120,26 @@ private:
     size_t count_ = 0;
     bool dropped_ = false;
     uint32_t uncertainFrom_[MAX_FILAMENTS];  // CERTAIN, or the first table layer nobody knows the tray of
+    BambuSlot shaky_[MAX_SWAPS] = {};
+    size_t shakyCount_ = 0;
+    bool allShaky_ = false;  // a tray found no room in shaky_: every tray is shaky
+
+    bool shaky(const BambuSlot& slot) const {
+        if (allShaky_) return slot.valid;
+        for (size_t i = 0; i < shakyCount_; i++) {
+            if (BambuTray::same(shaky_[i], slot)) return true;
+        }
+        return false;
+    }
+
+    void markShaky(const BambuSlot& slot) {
+        if (!slot.valid || shaky(slot)) return;
+        if (shakyCount_ < MAX_SWAPS) {
+            shaky_[shakyCount_++] = slot;
+        } else {
+            allShaky_ = true;
+        }
+    }
 
     // The tray feeding the filament now; not valid once it is uncertain.
     BambuSlot current(size_t filament, const BambuSlot& planned) const {

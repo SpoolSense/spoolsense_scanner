@@ -21,6 +21,8 @@ static bool near(double a, double b) { return std::fabs(a - b) <= 1e-4; }
 static const BambuSlot T1 = BambuTray::fromMapping2(0, 0);
 static const BambuSlot T2 = BambuTray::fromMapping2(0, 1);
 static const BambuSlot T3 = BambuTray::fromMapping2(0, 2);
+static const BambuSlot T4 = BambuTray::fromMapping2(0, 3);
+static const BambuSlot T5 = BambuTray::fromMapping2(1, 0);
 
 using Grams = std::map<std::string, double>;
 
@@ -427,6 +429,70 @@ static void testSwitchTooBig(bool tableAtStart, const char* what) {
     CHECK(is(f.settle(), {{"0A", 18.0}, {"?", 27.0}}), "T1 keeps layers 1 and 2, the rest goes to nobody");
 }
 
+// Nine filaments on T1, filament 9 on T2, filament 10 on T4 (when `third`).
+static void setNineOnT1(Follow& f, bool third) {
+    std::vector<BambuUsageRow> rows;
+    for (uint16_t n = 0; n < 5; n++) {
+        for (uint8_t fil = 0; fil < 9; fil++) rows.push_back({n, fil, 1.0f});
+        rows.push_back({n, 9, 10.0f});
+        if (third) rows.push_back({n, 10, 100.0f});
+    }
+    f.setRows(rows);
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    f.link(T3, "0C");
+    f.link(T4, "0D");
+    f.link(T5, "0E");
+    startPrint(f, third ? "[0,0,0,0,0,0,0,0,0,1,3]" : "[0,0,0,0,0,0,0,0,0,1]");
+}
+
+// Review: after T1 ran out onto T3 and that switch found no room, the colour
+// changes T3 -> T2 -> T3 must not move filament 9 from T2 to T3.
+static void testShakyBackupTray(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    setNineOnT1(f, false);
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0000, 2));
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0000, 3));
+    f.send(source(0x0002));  // T1 ran out: nine filaments to T3, no room
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0002, 4));  // T3 prints across the layer change
+    f.send(sourceLayer(0x0001, 5));
+    f.send(source(0x0002));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 0 && f.swaps().dropped(), what);
+    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 50.0}, {"?", 27.0}}),
+          "filament 9 stays on T2's spool, the nine uncertain filaments' later grams are not booked");
+}
+
+// After the overflow, colour changes between two certain trays and a backup
+// of a certain tray are still followed.
+static void testCertainTraysAfterOverflow(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    setNineOnT1(f, true);
+    f.send(source(0x0001));
+    f.send(source(0x0003));
+    f.send(sourceLayer(0x0000, 2));
+    f.send(source(0x0001));
+    f.send(source(0x0003));
+    f.send(sourceLayer(0x0000, 3));
+    f.send(source(0x0002));  // T1 ran out: nine filaments to T3, no room
+    f.send(source(0x0001));
+    f.send(source(0x0003));
+    f.send(sourceLayer(0x0002, 4));  // T3 prints across the layer change
+    f.send(sourceLayer(0x0001, 5));
+    f.send(source(0x0003));
+    f.send(source(0x0100));  // T4 ran out: T5 takes filament 10
+    f.send(source(0x0002));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 1 && f.swaps().dropped(), what);
+    CHECK(is(f.settle(), {{"0A", 18.0}, {"0B", 50.0}, {"0D", 400.0}, {"0E", 100.0}, {"?", 27.0}}),
+          "T2 and T4 keep their filaments, T5 takes filament 10 from layer 5 on");
+}
+
 static void testNoSwapOutsidePrinting() {
     Follow f;
     f.setRows(oneFilament());
@@ -477,6 +543,25 @@ static void testSwapRules() {
           "an uncertain filament takes part in no later switch");
     full.clear();
     CHECK(!full.dropped() && !full.uncertain(0, 9) && full.count() == 0, "clear forgets the uncertainty");
+
+    // Filaments 0 and 1 on T1 get uncertain going to T3; filament 2 is on T2.
+    const BambuSlot two[] = {T1, T1, T2};
+    BambuFeedSwaps shaky;
+    for (size_t i = 0; i < 4; i++) shaky.onFeed(two, 2, i % 2 ? T3 : T1, i % 2 ? T1 : T3, 2);
+    CHECK(shaky.count() == BambuFeedSwaps::MAX_SWAPS, "two filaments fill the history in four switches");
+    CHECK(shaky.onFeed(two, 3, T1, T3, 3) == 0 && shaky.uncertain(0, 2) && shaky.uncertain(1, 2), "the fifth is dropped");
+    shaky.clear();
+    shaky.onFeed(two, 3, T1, T4, 2);
+    CHECK(shaky.count() == 2, "a fresh history takes the switch");
+    BambuFeedSwaps fromShaky;
+    const BambuSlot nine[] = {T1, T1, T1, T1, T1, T1, T1, T1, T1, T2};
+    CHECK(fromShaky.onFeed(nine, 10, T1, T3, 3) == 0 && fromShaky.dropped(), "nine on T1 do not fit");
+    CHECK(fromShaky.onFeed(nine, 10, T2, T3, 4) == 0 && !fromShaky.uncertain(9, 9),
+          "a switch to a shaky tray is no backup and moves nothing");
+    CHECK(fromShaky.onFeed(nine, 10, T3, T5, 4) == 0 && !fromShaky.uncertain(9, 9),
+          "a switch from a shaky tray moves no certain filament that was not on it");
+    CHECK(fromShaky.onFeed(nine, 10, T2, T5, 5) == 1 && BambuTray::same(fromShaky.trayFor(9, T2, 4), T5),
+          "a certain tray's backup is still followed");
 }
 
 static void testTrackerWithSwaps() {
@@ -511,6 +596,10 @@ int main() {
     testSwitchHistoryFull(false, "also when the table comes after the print");
     testSwitchTooBig(true, "a switch bigger than the room is not kept in part");
     testSwitchTooBig(false, "also when the table comes after the print");
+    testShakyBackupTray(true, "a tray that got a dropped switch is never taken for a backup");
+    testShakyBackupTray(false, "also when the table comes after the print");
+    testCertainTraysAfterOverflow(true, "certain trays are still followed after a dropped switch");
+    testCertainTraysAfterOverflow(false, "also when the table comes after the print");
     testNoSwapOutsidePrinting();
     testSwapRules();
     testTrackerWithSwaps();
