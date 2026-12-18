@@ -480,6 +480,15 @@ void WebServerManager::handleApiRegisterUid() {
         sendError(400, "UID is required");
         return;
     }
+    // One canonical UID from here on. One that does not normalize is refused
+    // before any lookup or create: no lookup could find its spool again, so
+    // every call would create another one.
+    char uidKey[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, uidKey, sizeof(uidKey))) {
+        sendError(400, "UID must be hex");
+        return;
+    }
+    uid = uidKey;
     if (strlen(manufacturer) == 0) {
         sendError(400, "Manufacturer is required");
         return;
@@ -607,10 +616,18 @@ void WebServerManager::handleApiRegisterUid() {
         }
     }
 
-    // --- Success ---
 #ifndef BOARD_NO_SPOOL_CACHE
     SpoolmanManager::getInstance().requestSpoolCacheRefresh();
 #endif
+    // Dual-write the native tag (#334); a re-link of the same spool is
+    // idempotent, so a retry after a failed link finds the spool and links it
+    if (spoolId > 0 && !nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, "", false))) {
+        xSemaphoreGive(g_httpMutex);
+        sendError(502, "Spool saved, but the Spoolman tag link failed: try again");
+        return;
+    }
+
+    // --- Success ---
     JsonDocument result;
     result["success"] = true;
     result["spool_id"] = spoolId;
@@ -737,6 +754,12 @@ void WebServerManager::handleApiSpoolmanLink() {
             return;
         }
     }
+    char nfcKey[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(nfcId, nfcKey, sizeof(nfcKey))) {
+        sendError(400, "nfc_id must be hex characters only");
+        return;
+    }
+    nfcId = nfcKey;
 
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     if (!baseUrl || strlen(baseUrl) == 0) {
@@ -746,6 +769,15 @@ void WebServerManager::handleApiSpoolmanLink() {
 
     if (xSemaphoreTake(g_httpMutex, HTTP_MUTEX_TIMEOUT) != pdTRUE) {
         sendError(503, "Busy — try again");
+        return;
+    }
+
+    // Explicit re-assign: the native tag follows, even off another active
+    // spool (#334). It moves first; if it fails, nfc_id is not touched and
+    // the user can try again. A failed move may have left the tag on no spool.
+    if (!nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true))) {
+        xSemaphoreGive(g_httpMutex);
+        sendError(502, "Spoolman tag link failed, check the spool's tags and try again");
         return;
     }
 
@@ -828,13 +860,15 @@ void WebServerManager::handleApiSpoolmanPendingLink() {
             case SpoolmanManager::PendingLinkState::Armed:    stateStr = "armed"; break;
             case SpoolmanManager::PendingLinkState::Consumed: stateStr = "consumed"; break;
             case SpoolmanManager::PendingLinkState::Expired:  stateStr = "expired"; break;
+            case SpoolmanManager::PendingLinkState::Linking:  stateStr = "linking"; break;
             default: break;
         }
-        char body[160];
+        char body[192];
         snprintf(body, sizeof(body),
-                 "{\"state\":\"%s\",\"spool_id\":%ld,\"remaining_ms\":%lu,\"link_ok\":%s,\"uid\":\"%s\"}",
+                 "{\"state\":\"%s\",\"spool_id\":%ld,\"remaining_ms\":%lu,\"link_ok\":%s,\"uid\":\"%s\","
+                 "\"gen\":%lu}",
                  stateStr, (long)st.spoolId, (unsigned long)st.remainingMs,
-                 st.linkOk ? "true" : "false", st.uid);
+                 st.linkOk ? "true" : "false", st.uid, (unsigned long)st.gen);
         _server.send(200, "application/json", body);
         return;
     }
@@ -851,9 +885,11 @@ void WebServerManager::handleApiSpoolmanPendingLink() {
         return;
     }
 
-    SpoolmanManager::getInstance().setPendingLink(spoolId);
+    const uint32_t gen = SpoolmanManager::getInstance().setPendingLink(spoolId);
     Serial.printf("WebServerManager: Pending link set for spool %d\n", spoolId);
-    _server.send(200, "application/json", "{\"success\":true}");
+    char body[48];
+    snprintf(body, sizeof(body), "{\"success\":true,\"gen\":%lu}", (unsigned long)gen);
+    _server.send(200, "application/json", body);
 }
 
 // --- Self-test wizard (#253) ---------------------------------------------
@@ -2745,6 +2781,14 @@ void WebServerManager::handleApiSpoolmanSaveEnrichment() {
         _server.send(400, "application/json", "{\"error\":\"uid required\"}");
         return;
     }
+    // Canonical UID, refused before any lookup or create when it does not
+    // normalize (it would mint a new spool on every save)
+    char uidKey[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, uidKey, sizeof(uidKey))) {
+        _server.send(400, "application/json", "{\"error\":\"uid must be hex\"}");
+        return;
+    }
+    uid = uidKey;
 
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     if (xSemaphoreTake(g_httpMutex, HTTP_MUTEX_TIMEOUT) != pdTRUE) {
@@ -2810,13 +2854,16 @@ void WebServerManager::handleApiSpoolmanSaveEnrichment() {
     } else {
         spoolId = enrichCreateSpool(client, http, baseUrl, filamentId, remainingG, quotedUid, tagFormat);
     }
+    const bool tagOk = spoolId <= 0 ||
+        nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, tagFormat, false));
 
 #ifndef BOARD_NO_SPOOL_CACHE
     if (spoolId > 0) SpoolmanManager::getInstance().requestSpoolCacheRefresh();
 #endif
 
     JsonDocument result;
-    result["success"] = spoolId > 0;
+    result["success"] = spoolId > 0 && tagOk;
+    if (!tagOk) result["error"] = "Spoolman tag link failed, try again";
     result["spool_id"] = spoolId;
     result["filament_id"] = filamentId;
     String out;

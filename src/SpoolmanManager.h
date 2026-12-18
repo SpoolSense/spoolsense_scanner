@@ -9,6 +9,7 @@
 #include <string>
 
 #include "SpoolCacheJson.h"
+#include "SpoolmanTags.h"
 
 struct AppMessage;
 
@@ -64,15 +65,18 @@ public:
     void invalidateCachedSpoolmanId(const char* spoolId);
     // Pre-emptively link the next detected tag to an existing spool instead of auto-creating.
     // Set before write flow starts; consumed on first tag sync within PENDING_LINK_TIMEOUT_MS.
-    void setPendingLink(int32_t spoolId);
+    // Returns the pick's number, which the status reports alongside its result.
+    uint32_t setPendingLink(int32_t spoolId);
 
     // Pending-link state machine for the web UI's link-only flow. Distinguishes
     // a link consumed by a sync (with the actual PATCH outcome and the tag that
     // took it) from one that expired unconsumed — the UI must never claim
     // "linked" on an expiry or a failed PATCH.
-    enum class PendingLinkState : uint8_t { Idle, Armed, Consumed, Expired };
+    // Linking: a sync took the pick and has not recorded its result yet.
+    enum class PendingLinkState : uint8_t { Idle, Armed, Consumed, Expired, Linking };
     struct PendingLinkStatus {
         PendingLinkState state = PendingLinkState::Idle;
+        uint32_t gen = 0;           // number of the newest pick; results are for that pick only
         int32_t spoolId = -1;       // armed target, or consumed link's spool
         uint32_t remainingMs = 0;   // Armed only
         bool linkOk = false;        // Consumed only: did the nfc_id PATCH succeed
@@ -89,6 +93,8 @@ public:
         int32_t filamentId = -1;
         float remainingWeight = -1.0f;
         char nfcId[40] = {0};            // stored double-quoted in Spoolman
+        bool nfcIdTruncated = false;     // stored nfc_id longer than nfcId
+        uint8_t nativeTagCount = 0;      // Spoolman v0.27+ tags[] on this spool (#334)
         char filamentMaterial[32] = {0};
         char filamentColor[16] = {0};
     };
@@ -105,12 +111,13 @@ public:
         bool lookupFailed = false; // transport/parse failure — do not create
         bool coreValid = false;    // core below holds a fresh spool snapshot
         SpoolCore core;
-        enum class Source : uint8_t { None, UserPick, NfcId, TagId, Cache } source = Source::None;
+        enum class Source : uint8_t { None, UserPick, NativeTag, NfcId, TagId, Cache } source = Source::None;
     };
 
     // THE identity resolver (#224): one precedence for every tag→spool client
     // (sync, enrichment, registration, deduction, reader lookup):
-    //   1. global nfc_id match (active spools only, streamed)
+    //   1. global match (active spools only, streamed): a native Spoolman tag
+    //      wins, else extra.nfc_id — same winner rule as the middleware (#334)
     //   2. tag-stored spoolman_id — validated (exists, unarchived, nfc_id
     //      empty-or-matching); a tag pointing at another tag's spool is stale
     //   3. cached uid→id — validated identically; invalid entries are evicted
@@ -119,8 +126,8 @@ public:
     // HTTP mutex — caller must hold g_httpMutex.
     SpoolResolution resolveSpoolByUidNoLock(const char* uid, int32_t tagSpoolmanId = -1);
 
-    // Streaming nfc_id → spool id lookup (no spool-count cap, archived spools
-    // excluded). Does NOT take the HTTP mutex — the caller must already hold the
+    // Streaming UID → spool id lookup, native tag or nfc_id (no spool-count
+    // cap, archived spools excluded). Does NOT take the HTTP mutex — the caller must already hold the
     // shared g_httpMutex. Returns id >= 0 on match, -1 not found, -2 lookup
     // failed (transport/parse) — callers must not create on -2.
     int findSpoolIdByUidNoLock(const char* uid);
@@ -136,6 +143,15 @@ public:
     // Does NOT take the HTTP mutex — caller must hold g_httpMutex. Returns
     // id >= 0, -1 not found, -2 lookup failed — callers must not create on -2.
     int findFilamentNoLock(int vendorId, const char* material, const char* colorHex6, const char* name);
+
+    // Spoolman v0.27+ native tags (#334), dual-written beside extra.nfc_id.
+    // Caller holds g_httpMutex. No-op (Skipped) on servers without native tags.
+    // allowMoveFromActive: only an explicit user action may take a tag from
+    // another active spool; an archived holder always gives it up. Failed
+    // means the tag is not on spoolId: report it so the caller retries.
+    using NativeTagResult = ::NativeTagResult;
+    NativeTagResult linkNativeTagNoLock(int32_t spoolId, const char* uid, const char* tagFormat,
+                                        bool allowMoveFromActive);
 
     // Deduct weight directly in Spoolman for non-writable tags.
     // Returns grams actually deducted. `success` (optional) reports whether
@@ -173,8 +189,18 @@ private:
     bool syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpoolmanId);
     bool lookupSpoolByUid(const char* uid, SpoolDetails& outDetails);
     // Bounded single-spool GET filling SpoolCore. Returns false on HTTP/parse failure.
-    bool fetchSpoolCore(int32_t spoolId, SpoolCore& out);
+    // With tagKey set, also copies that tag's stored format into tagFormat
+    // ("" when the spool has no such tag or the format is not a safe token).
+    bool fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char* tagKey = nullptr,
+                        char* tagFormat = nullptr, size_t tagFormatSize = 0);
     static bool spoolUsableForUid(const SpoolCore& core, const char* uid);
+    // Tier-1 match over the streamed spool list. Returns id >= 0, -1 not found,
+    // -2 lookup failed; source reports which tier matched.
+    int matchSpoolListNoLock(const char* uid, UidMatchSource* source);
+    NativeTagSupport nativeTagSupportNoLock();
+    bool nativeTagCatchUpNoLock(const SpoolResolution& r, const SpoolmanSyncRequest& req);
+    bool stampUserPickNoLock(int32_t spoolId, const char* uid);
+    void noteSpoolList(bool complete, uint32_t spools, bool tagsKeySeen);
 
     int32_t lookupCachedSpoolmanId(const char* spoolId) const;
     void storeCachedSpoolmanId(const char* spoolId, int32_t spoolmanId);
@@ -201,8 +227,12 @@ private:
     static constexpr uint32_t SYNC_CACHE_TTL_MS = 2 * 60 * 60 * 1000;  // 2 hours
     static constexpr uint32_t PENDING_LINK_TIMEOUT_MS = 120000;         // 2 minutes
 
-    std::atomic<int32_t> pendingLinkSpoolId_{-1};
-    std::atomic<uint32_t> pendingLinkSetAt_{0};
+    std::atomic<uint8_t> nativeTagSupport_{static_cast<uint8_t>(NativeTagSupport::Unknown)};
+
+    PendingPick pendingPick_;
+    uint32_t pickGen_ = 0;       // newest pick set
+    uint32_t pickTakenGen_ = 0;  // newest pick a sync took
+    portMUX_TYPE pendingPickMux_ = portMUX_INITIALIZER_UNLOCKED;  // guards the three above
 
     // Outcome of the most recent consumed link — written by the sync task,
     // read by the web task; guarded by cacheMutex_ (multi-field consistency)
@@ -211,9 +241,10 @@ private:
         bool ok = false;
         uint32_t atMs = 0;
         char uid[17] = {0};
+        uint32_t gen = 0;  // the pick this result belongs to
     };
     LinkResult lastLinkResult_;
-    void recordLinkResult(int32_t spoolId, bool ok, const char* uid);
+    void recordLinkResult(int32_t spoolId, bool ok, const char* uid, uint32_t gen);
 
     bool spoolCacheEnsureAllocated();
     bool parseSpoolCacheStream();  // caller holds httpMutex_ and cacheMutex_
