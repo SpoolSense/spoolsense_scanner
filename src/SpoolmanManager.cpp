@@ -1505,33 +1505,16 @@ void SpoolmanManager::reportScan(const char* uid, const char* tagFormat) {
 }
 
 // One try per report, no retry: a failure is logged and dropped. Reports wait
-// out an OTA in the mailbox and are dropped once older than 10 s.
+// out an OTA in the mailbox and are dropped once older than 10 s. A call sends
+// at most the reports present when it started, and takes httpMutex_ per report
+// so other HTTP users get in between.
 void SpoolmanManager::sendScanPings() {
-    if (scanPings_.size() == 0) return;
-    if (WebServerManager::getInstance().otaExclusive()) return;
+    const size_t present = scanPings_.size();
+    if (present == 0) return;
+    auto& web = WebServerManager::getInstance();
+    if (web.otaExclusive()) return;
     if (!isConfigured()) {
         scanPings_.clear();
-        return;
-    }
-    if (xSemaphoreTake(httpMutex_, SCAN_PING_MUTEX_TIMEOUT) != pdTRUE) {
-        const size_t n = scanPings_.clear();
-        LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report dropped (%u), HTTP busy\n", (unsigned)n);
-        return;
-    }
-    if (WebServerManager::getInstance().otaExclusive()) {
-        xSemaphoreGive(httpMutex_);
-        return;
-    }
-
-    const NativeTagSupport support = nativeTagSupportNoLock();
-    if (support != NativeTagSupport::Yes) {
-        // Older Spoolman has no scan endpoint: skip quietly
-        const size_t n = scanPings_.clear();
-        if (support == NativeTagSupport::Unknown) {
-            LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report dropped (%u), "
-                                               "/api/v1/info failed\n", (unsigned)n);
-        }
-        xSemaphoreGive(httpMutex_);
         return;
     }
 
@@ -1544,26 +1527,47 @@ void SpoolmanManager::sendScanPings() {
                  sizeof(name));
     char body[SCAN_PING_BODY_BUF];
 
-    ScanPingEntry e;
-    while (scanPings_.pop(e)) {
-        const uint32_t now = millis();
-        if (!scanPingFresh(now, e.at, SCAN_PING_MAX_AGE_MS)) {
-            Serial.printf("SpoolmanManager: scan report %s dropped, %lu ms old\n", e.uid,
-                          (unsigned long)(now - e.at));
-            continue;
-        }
-        if (!scanPingBody(body, sizeof(body), e.uid, readerId, name, e.format)) {
-            LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s, body too long\n", e.uid);
-            continue;
-        }
-        const int code = httpTagRequest("POST", "/api/v1/tag/scan", body, nullptr, 0);
-        Serial.printf("SpoolmanManager: scan report %s -> HTTP %d\n", e.uid, code);
-        if (!scanPingStatusOk(code)) {
-            LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s failed, HTTP %d\n", e.uid, code);
-        }
-        if (WebServerManager::getInstance().otaExclusive()) break;
-    }
-    xSemaphoreGive(httpMutex_);
+    scanPingDrain(
+        scanPings_, present, [&]() { return !web.otaExclusive(); },
+        [&](const ScanPingEntry& e) {
+            const uint32_t now = millis();
+            if (!scanPingFresh(now, e.at, SCAN_PING_MAX_AGE_MS)) {
+                Serial.printf("SpoolmanManager: scan report %s dropped, %lu ms old\n", e.uid,
+                              (unsigned long)(now - e.at));
+                return true;
+            }
+            if (!scanPingBody(body, sizeof(body), e.uid, readerId, name, e.format)) {
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s, body too long\n", e.uid);
+                return true;
+            }
+            if (xSemaphoreTake(httpMutex_, SCAN_PING_MUTEX_TIMEOUT) != pdTRUE) {
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s dropped, HTTP busy\n", e.uid);
+                return false;
+            }
+            if (web.otaExclusive()) {
+                xSemaphoreGive(httpMutex_);
+                return false;
+            }
+            const NativeTagSupport support = nativeTagSupportNoLock();
+            if (support != NativeTagSupport::Yes) {
+                // Older Spoolman has no scan endpoint: skip quietly
+                xSemaphoreGive(httpMutex_);
+                const size_t n = scanPings_.clear() + 1;
+                if (support == NativeTagSupport::Unknown) {
+                    LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report dropped (%u), "
+                                                       "/api/v1/info failed\n", (unsigned)n);
+                }
+                return false;
+            }
+            const int code = httpTagRequest("POST", "/api/v1/tag/scan", body, nullptr, 0);
+            xSemaphoreGive(httpMutex_);
+            Serial.printf("SpoolmanManager: scan report %s -> HTTP %d\n", e.uid, code);
+            if (!scanPingStatusOk(code)) {
+                LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s failed, HTTP %d\n", e.uid,
+                                                   code);
+            }
+            return true;
+        });
 }
 
 bool SpoolmanManager::lookupSpoolByUid(const char* uid, SpoolDetails& outDetails) {

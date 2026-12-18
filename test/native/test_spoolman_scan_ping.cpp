@@ -180,8 +180,11 @@ static void testMailbox() {
           "uid longer than 16 hex dropped, never cut");
     CHECK(m.push("0102030405060708A", nullptr, 3000) == ScanPingPush::BadUid, "17 hex dropped");
     CHECK(m.push("0102030405060708", nullptr, 3000) == ScanPingPush::Queued, "16 hex fits");
-    CHECK(m.push("04A651AD", nullptr, 3001) == ScanPingPush::Queued,
-          "bad uid did not touch the debounce memory of the last good one");
+    m.clear();
+    CHECK(m.push("0A0B0C0D", nullptr, 3500) == ScanPingPush::Queued, "valid uid reported");
+    CHECK(m.push("not-hex", nullptr, 3600) == ScanPingPush::BadUid, "then a rejected uid");
+    CHECK(m.push("0A0B0C0D", nullptr, 3700) == ScanPingPush::Debounced,
+          "a rejected uid keeps the debounce history: same valid uid inside 2 s debounced");
     m.clear();
 
     // Fill past capacity: oldest dropped, order kept
@@ -231,6 +234,77 @@ static void testMailbox() {
     CHECK(lockBalanced() && CountingLock::locks > 0, "every lock released, never nested");
 }
 
+static void testDrain() {
+    printf("-- drain\n");
+    auto yes = []() { return true; };
+    {
+        Mailbox m;
+        size_t sent = 0;
+        CHECK(scanPingDrain(m, 4, yes, [&](const ScanPingEntry&) { ++sent; return true; }) == 0 && sent == 0,
+              "empty ring: nothing sent");
+    }
+    {
+        // Each send lets a new scan in, as if one arrived during every POST
+        Mailbox m;
+        m.push("01", nullptr, 0);
+        m.push("02", nullptr, 0);
+        uint32_t t = 10000;
+        unsigned next = 0x100;
+        size_t sent = 0;
+        const size_t present = m.size();
+        size_t taken = scanPingDrain(m, present, yes, [&](const ScanPingEntry&) {
+            char u[8];
+            snprintf(u, sizeof(u), "%04X", next++);
+            m.push(u, nullptr, t += 3000);
+            ++sent;
+            return true;
+        });
+        CHECK(taken == 2 && sent == 2 && m.size() == 2,
+              "refilled while draining: stops after the reports present at the start");
+    }
+    {
+        Mailbox m;
+        for (int i = 0; i < 4; ++i) {
+            char u[4];
+            snprintf(u, sizeof(u), "%02X", i + 1);
+            m.push(u, nullptr, 100 * i);
+        }
+        size_t sent = 0;
+        size_t taken = scanPingDrain(m, 1000, yes, [&](const ScanPingEntry&) {
+            m.push("FF", nullptr, 50000 + (uint32_t)sent * 3000);
+            ++sent;
+            return true;
+        });
+        CHECK(taken == SCAN_PING_SLOTS && sent == SCAN_PING_SLOTS, "limit capped at the ring size");
+    }
+    {
+        Mailbox m;
+        m.push("01", nullptr, 0);
+        m.push("02", nullptr, 0);
+        size_t sent = 0;
+        size_t taken = scanPingDrain(m, 2, []() { return false; }, [&](const ScanPingEntry&) { ++sent; return true; });
+        CHECK(taken == 0 && sent == 0 && m.size() == 2, "proceed() false: nothing taken, reports stay queued");
+    }
+    {
+        Mailbox m;
+        m.push("01", nullptr, 0);
+        m.push("02", nullptr, 0);
+        m.push("03", nullptr, 0);
+        int calls = 0;
+        size_t taken = scanPingDrain(m, 3, [&]() { return ++calls < 2; }, [](const ScanPingEntry&) { return true; });
+        CHECK(taken == 1 && m.size() == 2, "proceed() checked before every report (OTA between reports)");
+    }
+    {
+        Mailbox m;
+        m.push("01", nullptr, 0);
+        m.push("02", nullptr, 0);
+        ScanPingEntry first{};
+        size_t taken = scanPingDrain(m, 2, yes, [&](const ScanPingEntry& e) { first = e; return false; });
+        CHECK(taken == 1 && strcmp(first.uid, "01") == 0 && m.size() == 1,
+              "send() false stops after that report, oldest first");
+    }
+}
+
 static void testBodyFromEntry() {
     printf("-- body from a mailbox entry\n");
     Mailbox m;
@@ -253,6 +327,7 @@ int main() {
     testFresh();
     testStatus();
     testMailbox();
+    testDrain();
     testBodyFromEntry();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

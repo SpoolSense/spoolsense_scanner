@@ -231,3 +231,19 @@ private:
     uint32_t lastAt_ = 0;
     bool haveLast_ = false;
 };
+
+// Takes at most `limit` reports (never more than the ring holds), so a
+// drain ends even while scans keep refilling the ring. proceed() runs
+// before each pop and leaves the report queued when it says stop; send()
+// returns false to stop after the report it was given. Returns reports taken.
+template <typename Lock, typename Proceed, typename Send>
+size_t scanPingDrain(ScanPingMailbox<Lock>& box, size_t limit, Proceed proceed, Send send) {
+    if (limit > SCAN_PING_SLOTS) limit = SCAN_PING_SLOTS;
+    size_t taken = 0;
+    ScanPingEntry e;
+    while (taken < limit && proceed() && box.pop(e)) {
+        ++taken;
+        if (!send(e)) break;
+    }
+    return taken;
+}
