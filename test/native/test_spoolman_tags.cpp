@@ -862,8 +862,8 @@ static void testStoredFormat() {
           strcmp(out, "custom.v2") == 0, "F3 any format Spoolman stores is read (custom.v2)");
     CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "my \"tag\" \\ 2", out, sizeof(out)) &&
           strcmp(out, "my \"tag\" \\ 2") == 0, "F3 quote and backslash are read as they are");
-    CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "bad\tfmt", out, sizeof(out)),
-          "F3 a control character: unknown");
+    CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "bad\tfmt", out, sizeof(out)) &&
+          strcmp(out, "bad\tfmt") == 0, "F3 a control character is read as it is (Spoolman stores it)");
     char fmt[200];
     memset(fmt, 'a', 32); fmt[32] = '\0';
     CHECK(storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", fmt, out, sizeof(out)), "F3 32 chars (Spoolman max) fit");
@@ -879,17 +879,22 @@ static void testStoredFormat() {
     CHECK(!storedTagFormatFor("DEADBEEF0001", "DEADBEEF0001", "openprinttag", small, sizeof(small)),
           "F3 a format that does not fit the buffer: unknown, never cut");
 
-    char body[224];
+    char body[288];
     CHECK(nativeTagBody(body, sizeof(body), "DEADBEEF0001", "my \"tag\" \\ 2") &&
           strcmp(body, "{\"uid\":\"DEADBEEF0001\",\"format\":\"my \\\"tag\\\" \\\\ 2\"}") == 0,
           "F3 body escapes quote and backslash");
-    CHECK(!nativeTagBody(body, sizeof(body), "DEADBEEF0001", "bad\nfmt"), "F3 body refuses a control character");
+    CHECK(nativeTagBody(body, sizeof(body), "DEADBEEF0001", "bad\n\x01" "fmt") &&
+          strcmp(body, "{\"uid\":\"DEADBEEF0001\",\"format\":\"bad\\u000a\\u0001fmt\"}") == 0,
+          "F3 body escapes control characters as \\u00XX");
+    char ctl[40];
+    memset(ctl, '\t', 32); ctl[32] = '\0';
     CHECK(!nativeTagBody(body, 30, "DEADBEEF0001", "openprinttag"), "F3 body that does not fit is refused");
     char uid64[65];
     memset(uid64, 'A', 64); uid64[64] = '\0';
     char worst[40];
     memset(worst, '"', 32); worst[32] = '\0';
     CHECK(nativeTagBody(body, sizeof(body), uid64, worst), "F3 64-char uid with 32 escaped quotes fits");
+    CHECK(nativeTagBody(body, sizeof(body), uid64, ctl), "F3 64-char uid with 32 control characters fits");
     CHECK(nativeTagBody(body, sizeof(body), uid64, out), "F3 64-char uid with 128-byte format fits");
 
     using R = NativeTagResult;
@@ -933,8 +938,8 @@ static void testStoredFormat() {
     {
         F s; s.holderSpool = 8; strcpy(s.format, "bad\tfmt"); s.linkFormat = nullptr;
         R r = s.link(20, true);
-        CHECK(r == R::Linked && strcmp(s.bodies[1], "{\"uid\":\"DEADBEEF0001\"}") == 0,
-              "F3 holder format with a control character: move has no format key");
+        CHECK(r == R::Linked && strcmp(s.bodies[1], "{\"uid\":\"DEADBEEF0001\",\"format\":\"bad\\u0009fmt\"}") == 0,
+              "F3 holder format with a control character: move sends it escaped");
     }
     {
         F s; s.holderSpool = 8; s.linkFormat = nullptr;
@@ -970,7 +975,7 @@ static void testClockAndBody() {
     CHECK(elapsedSince(0x00000100u, 0xFFFFFF00u) == 0x200, "C1 age across a millis() wrap");
     NativeTagTrace t;
     int posts = 0;
-    char longFormat[240];
+    char longFormat[300];
     memset(longFormat, 'x', sizeof(longFormat) - 1);
     longFormat[sizeof(longFormat) - 1] = '\0';
     NativeTagResult r = linkNativeTag(

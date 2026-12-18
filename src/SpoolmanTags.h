@@ -286,8 +286,8 @@ constexpr size_t NATIVE_TAG_FORMAT_BUF = NATIVE_TAG_FORMAT_MAX * 4 + 1;  // as U
 
 // Copies the stored format of a tag row into out when the row's uid is `key`
 // (already normalized) and the format is one Spoolman stores: 1..32
-// characters. Control characters, or a format that does not fit out, leave
-// out untouched and return false: never a cut format.
+// characters, control characters included. A format that does not fit out
+// leaves out untouched and returns false: never a cut format.
 inline bool storedTagFormatFor(const char* key, const char* rowUid, const char* rowFormat,
                                char* out, size_t outSize) {
     if (key == nullptr || rowFormat == nullptr || out == nullptr || outSize == 0) return false;
@@ -295,7 +295,6 @@ inline bool storedTagFormatFor(const char* key, const char* rowUid, const char* 
     if (!spoolmanNormalizeUid(rowUid, norm, sizeof(norm)) || strcmp(norm, key) != 0) return false;
     size_t bytes = 0, chars = 0;
     for (const unsigned char* p = (const unsigned char*)rowFormat; *p != '\0'; ++p, ++bytes) {
-        if (*p < 0x20) return false;
         if ((*p & 0xC0) != 0x80) chars++;
     }
     if (bytes == 0 || chars > NATIVE_TAG_FORMAT_MAX || bytes + 1 > outSize) return false;

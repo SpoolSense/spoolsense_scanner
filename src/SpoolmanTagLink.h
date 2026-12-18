@@ -22,8 +22,8 @@ inline bool parseTagConflictBody(const char* body, int32_t& spoolId, int32_t& fi
     return readTagConflict(reader, spoolId, filamentId);
 }
 
-// The tag POST body with the format JSON-escaped; a null format is left out.
-// False when it does not fit or the format holds a control character.
+// The tag POST body with the format JSON-escaped (control characters as
+// \u00XX); a null format is left out. False when it does not fit.
 inline bool nativeTagBody(char* body, size_t size, const char* key, const char* format) {
     const int n = snprintf(body, size, "{\"uid\":\"%s\"", key);
     if (n < 0 || static_cast<size_t>(n) >= size) return false;
@@ -38,7 +38,13 @@ inline bool nativeTagBody(char* body, size_t size, const char* key, const char* 
             if (!put(*p)) return false;
         }
         for (const unsigned char* p = (const unsigned char*)format; *p != '\0'; ++p) {
-            if (*p < 0x20) return false;
+            if (*p < 0x20) {
+                static const char hex[] = "0123456789abcdef";
+                if (!put('\\') || !put('u') || !put('0') || !put('0') || !put(hex[*p >> 4]) ||
+                    !put(hex[*p & 0xF]))
+                    return false;
+                continue;
+            }
             if ((*p == '"' || *p == '\\') && !put('\\')) return false;
             if (!put(static_cast<char>(*p))) return false;
         }
@@ -84,8 +90,8 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
         return NativeTagResult::Failed;
     }
 
-    char body[224];
-    static_assert(sizeof(body) >= 23 + SPOOLMAN_UID_MAX + 4 * NATIVE_TAG_FORMAT_MAX,
+    char body[288];
+    static_assert(sizeof(body) >= 23 + SPOOLMAN_UID_MAX + 6 * NATIVE_TAG_FORMAT_MAX,
                   "a 64-char uid and any stored format, escaped, must fit");
     if (!nativeTagBody(body, sizeof(body), key, format)) {
         t.step = "body too long";
