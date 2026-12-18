@@ -173,7 +173,22 @@ inline bool spoolmanVersionAtLeast(const char* v, int major, int minor, int patc
 inline bool tagLinkStatusOk(int code) { return code == 200 || code == 201; }
 inline bool tagUnlinkStatusOk(int code) { return code == 200 || code == 204 || code == 404; }
 
-enum class NativeTagResult : uint8_t { Skipped, Linked, LeftAlone, Failed };
+// Skipped: the server has no native tags. NotChecked: support is unknown
+// because the probe failed; nothing was written, a later call probes again.
+enum class NativeTagResult : uint8_t { Skipped, Linked, LeftAlone, Failed, NotChecked };
+
+// The tag is where it should be, or the server has no native tags to write.
+// Anything else must not be reported as success, so the caller retries.
+inline bool nativeTagLinkSettled(NativeTagResult r) {
+    return r == NativeTagResult::Linked || r == NativeTagResult::LeftAlone || r == NativeTagResult::Skipped;
+}
+
+// A spool the user picked is shielded from archive and re-point for the rest
+// of the sync once the scan resolves to it: after the nfc_id PATCH, or as soon
+// as the native tag landed there, even if that PATCH then fails.
+inline bool pendingLinkProtectsSpool(NativeTagResult nativeRes, bool nfcIdPatched) {
+    return nfcIdPatched || nativeRes == NativeTagResult::Linked;
+}
 
 enum class TagConflictAction : uint8_t { AlreadyOurs, UnlinkThenLink, LeaveAndWarn, Fail };
 

@@ -23,19 +23,33 @@ inline bool parseTagConflictBody(const char* body, int32_t& spoolId, int32_t& fi
 }
 
 // Links the native tag `key` (already normalized) to spoolId. Callables:
-//   supported()                          -> bool, false skips without a request
+//   support()                            -> NativeTagSupport; No skips, Unknown
+//                                           returns NotChecked, both without a request
 //   post(spool, body, conflict, size)    -> HTTP code; fills conflict on 409
 //   del(spool, key)                      -> HTTP code
 //   archived(spool)                      -> 1 archived, 0 active, -1 unknown
 // Failed means the tag is not on spoolId and the caller must report it, so it
 // is retried. A move that fails after the unlink puts the tag back on its
 // holder; only if that also fails is the tag left on no spool (trace says so).
-template <typename Supported, typename Post, typename Del, typename Archived>
+template <typename Support, typename Post, typename Del, typename Archived>
 NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* format,
-                              bool allowMoveFromActive, Supported supported, Post post, Del del,
+                              bool allowMoveFromActive, Support support, Post post, Del del,
                               Archived archived, NativeTagTrace& t) {
     t = NativeTagTrace();
-    if (spoolId <= 0 || !supported()) return NativeTagResult::Skipped;
+    if (spoolId <= 0) return NativeTagResult::Skipped;
+    switch (support()) {
+        case NativeTagSupport::No: return NativeTagResult::Skipped;
+        case NativeTagSupport::Unknown: t.step = "support unknown"; return NativeTagResult::NotChecked;
+        case NativeTagSupport::Yes: break;
+    }
+
+    // Spoolman links a tag to an archived spool too, and that spool never
+    // matches a scan. Checked before the holder is touched.
+    int targetArchived = archived(spoolId);
+    if (targetArchived != 0) {
+        t.step = targetArchived > 0 ? "target archived" : "target state unknown";
+        return NativeTagResult::Failed;
+    }
 
     char body[128];
     snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format);

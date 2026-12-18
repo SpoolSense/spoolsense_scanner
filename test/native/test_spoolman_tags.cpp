@@ -318,7 +318,7 @@ struct FakeTagServer {
     int32_t holderSpool = -1;
     int32_t holderFilament = -1;
     bool archived[64] = {};
-    bool supported = true;
+    NativeTagSupport support = NativeTagSupport::Yes;
     const char* conflictBody = nullptr;  // overrides the 409 body when set
     Fault faults[4];
     int faultCount = 0;
@@ -375,7 +375,7 @@ struct FakeTagServer {
         NativeTagTrace t;
         NativeTagResult r = linkNativeTag(
             spool, "DEADBEEF0001", "ntag", allowMove,
-            [this]() { return supported; },
+            [this]() { return support; },
             [this](int32_t sp, const char* body, char* conflict, size_t n) {
                 (void)body;
                 return post(sp, conflict, n);
@@ -434,7 +434,7 @@ static void testLinkFlow() {
     }
     {
         F s; s.holderSpool = 8; s.conflictBody = "{\"spool_id\":8,\"filament";
-        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8 && s.dels == 0 && s.gets == 0,
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8 && s.dels == 0 && s.gets == 1,
               "L10 unreadable 409: failed, no DELETE");
     }
     {
@@ -506,8 +506,47 @@ static void testLinkFlow() {
         CHECK(strcmp(t.step, "move failed, tag not restored") == 0, "L20 trace says not restored");
     }
     {
-        F s; s.supported = false; s.holderSpool = 8;
+        F s; s.support = NativeTagSupport::No; s.holderSpool = 8;
         CHECK(s.link(20, true) == R::Skipped && s.requests() == 0, "L21 unsupported server: skipped, no requests");
+        CHECK(nativeTagLinkSettled(R::Skipped), "L21 skipped counts as settled (sync still succeeds)");
+    }
+    {
+        // /api/v1/info failed before any spool list was seen
+        F s; s.support = NativeTagSupport::Unknown; s.holderSpool = 8;
+        CHECK(s.link(20, true) == R::NotChecked && s.requests() == 0 && s.holderSpool == 8,
+              "L22 support unknown: not checked, no requests, tag stays");
+        CHECK(!nativeTagLinkSettled(R::NotChecked), "L22 not checked is never reported as success");
+        s.support = NativeTagSupport::Yes;
+        CHECK(s.link(20, true) == R::Linked && s.holderSpool == 20, "L22 once support is known the retry links");
+    }
+    {
+        F s; s.archived[20] = true;
+        NativeTagTrace t;
+        CHECK(s.link(20, false, &t) == R::Failed && s.posts == 0 && s.holderSpool == -1,
+              "L23 archived target: failed before any POST");
+        CHECK(strcmp(t.step, "target archived") == 0, "L23 trace says target archived");
+    }
+    {
+        F s; s.holderSpool = 8; s.archived[20] = true;
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8 && s.posts == 0 && s.dels == 0,
+              "L24 archived target, user move: holder untouched");
+    }
+    {
+        F s; s.holderSpool = 8; s.fail(F::Get, 20, -1);
+        CHECK(s.link(20, true) == R::Failed && s.holderSpool == 8 && s.posts == 0 && s.dels == 0,
+              "L25 target state unreadable: failed, holder untouched");
+    }
+    {
+        CHECK(pendingLinkProtectsSpool(R::Linked, false),
+              "L27 user pick: native tag landed, nfc_id PATCH failed -> spool still protected");
+        CHECK(pendingLinkProtectsSpool(R::Skipped, true) && pendingLinkProtectsSpool(R::Linked, true),
+              "L27 user pick: nfc_id PATCH done -> protected");
+        CHECK(!pendingLinkProtectsSpool(R::Skipped, false) && !pendingLinkProtectsSpool(R::LeftAlone, false),
+              "L27 user pick: nothing points at the spool -> not protected, as before");
+    }
+    {
+        CHECK(nativeTagLinkSettled(R::Linked) && nativeTagLinkSettled(R::LeftAlone) &&
+              !nativeTagLinkSettled(R::Failed), "L26 settled: linked and left alone yes, failed no");
     }
 }
 
@@ -532,7 +571,7 @@ static void testPre027Server() {
           "P3 a server downgraded to 0.26 turns support off");
 
     FakeTagServer s;
-    s.supported = (support == NativeTagSupport::Yes);
+    s.support = support;
     CHECK(s.link(5, false) == NativeTagResult::Skipped && s.requests() == 0, "P4 automatic link: no request");
     CHECK(s.link(5, true) == NativeTagResult::Skipped && s.requests() == 0, "P4 user move: no request");
     CHECK(!spoolmanVersionAtLeast("0.26.2", 0, 27, 0), "P5 an empty 0.26 server decided by /info: no");

@@ -191,7 +191,8 @@ private:
     // Tier-1 match over the streamed spool list. Returns id >= 0, -1 not found,
     // -2 lookup failed; source reports which tier matched.
     int matchSpoolListNoLock(const char* uid, UidMatchSource* source);
-    bool nativeTagsEnabledNoLock();
+    NativeTagSupport nativeTagSupportNoLock();
+    bool nativeTagCatchUpNoLock(const SpoolResolution& r, const SpoolmanSyncRequest& req);
     void noteSpoolList(bool complete, uint32_t spools, bool tagsKeySeen);
 
     int32_t lookupCachedSpoolmanId(const char* spoolId) const;

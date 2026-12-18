@@ -621,8 +621,7 @@ void WebServerManager::handleApiRegisterUid() {
 #endif
     // Dual-write the native tag (#334); a re-link of the same spool is
     // idempotent, so a retry after a failed link finds the spool and links it
-    if (spoolId > 0 && SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, "", false) ==
-                           SpoolmanManager::NativeTagResult::Failed) {
+    if (spoolId > 0 && !nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, "", false))) {
         xSemaphoreGive(g_httpMutex);
         sendError(502, "Spool saved, but the Spoolman tag link failed: try again");
         return;
@@ -776,8 +775,7 @@ void WebServerManager::handleApiSpoolmanLink() {
     // Explicit re-assign: the native tag follows, even off another active
     // spool (#334). It moves first: a failed move changes nothing, so the
     // user can simply try again.
-    if (SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true) ==
-        SpoolmanManager::NativeTagResult::Failed) {
+    if (!nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true))) {
         xSemaphoreGive(g_httpMutex);
         sendError(502, "Spoolman tag move failed, nothing changed");
         return;
@@ -2853,8 +2851,7 @@ void WebServerManager::handleApiSpoolmanSaveEnrichment() {
         spoolId = enrichCreateSpool(client, http, baseUrl, filamentId, remainingG, quotedUid, tagFormat);
     }
     const bool tagOk = spoolId <= 0 ||
-        SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, tagFormat, false) !=
-            SpoolmanManager::NativeTagResult::Failed;
+        nativeTagLinkSettled(SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, tagFormat, false));
 
 #ifndef BOARD_NO_SPOOL_CACHE
     if (spoolId > 0) SpoolmanManager::getInstance().requestSpoolCacheRefresh();

@@ -1891,24 +1891,26 @@ void SpoolmanManager::noteSpoolList(bool complete, uint32_t spools, bool tagsKey
 }
 
 // Before a tag write with no spool list seen yet (e.g. an empty Spoolman),
-// /api/v1/info decides. A failed probe stays Unknown and skips this write.
-bool SpoolmanManager::nativeTagsEnabledNoLock() {
+// /api/v1/info decides. A failed probe stays Unknown, never No: the caller
+// does not claim this write and the next call probes again.
+NativeTagSupport SpoolmanManager::nativeTagSupportNoLock() {
     auto s = static_cast<NativeTagSupport>(nativeTagSupport_.load());
-    if (s != NativeTagSupport::Unknown) return s == NativeTagSupport::Yes;
+    if (s != NativeTagSupport::Unknown) return s;
     String resp;
-    if (httpGet("/api/v1/info", resp) != 200) return false;
+    if (httpGet("/api/v1/info", resp) != 200) return NativeTagSupport::Unknown;
     const_buffer_stream stm((const uint8_t*)resp.c_str(), resp.length());
     json_reader reader(stm);
     char version[24];
-    if (!readInfoVersion(reader, version, sizeof(version))) return false;
+    if (!readInfoVersion(reader, version, sizeof(version))) return NativeTagSupport::Unknown;
     bool yes = spoolmanVersionAtLeast(version, 0, 27, 0);
-    nativeTagSupport_.store(static_cast<uint8_t>(yes ? NativeTagSupport::Yes : NativeTagSupport::No));
+    s = yes ? NativeTagSupport::Yes : NativeTagSupport::No;
+    nativeTagSupport_.store(static_cast<uint8_t>(s));
     Serial.printf("SpoolmanManager: Spoolman %s — native NFC tags %s\n", version, yes ? "supported" : "not supported");
-    return yes;
+    return s;
 }
 
 bool SpoolmanManager::unlinkNativeTagNoLock(int32_t spoolId, const char* uid) {
-    if (spoolId <= 0 || !nativeTagsEnabledNoLock()) return false;
+    if (spoolId <= 0 || nativeTagSupportNoLock() != NativeTagSupport::Yes) return false;
     char key[SPOOLMAN_UID_BUF];
     if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return false;
     char path[96];
@@ -1928,7 +1930,7 @@ SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t sp
     NativeTagTrace t;
     NativeTagResult result = linkNativeTag(
         spoolId, key, nativeTagFormat(tagFormat), allowMoveFromActive,
-        [this]() { return nativeTagsEnabledNoLock(); },
+        [this]() { return nativeTagSupportNoLock(); },
         [&path](int32_t spool, const char* body, char* conflict, size_t conflictSize) {
             snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag", (long)spool);
             return httpTagRequest("POST", path, body, conflict, conflictSize);
@@ -1944,6 +1946,11 @@ SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t sp
         },
         t);
     if (result == NativeTagResult::Skipped) return result;
+    if (result == NativeTagResult::NotChecked) {
+        LogBuffer::getInstance().logPrintf("Spoolman: tag %s not linked to spool %ld, native tag support unknown "
+                                           "(/api/v1/info failed), retrying later\n", key, (long)spoolId);
+        return result;
+    }
 
     if (result == NativeTagResult::LeftAlone) {
         LogBuffer::getInstance().logPrintf("WARNING: tag %s stays on %s %ld, not moved to spool %ld\n",
@@ -2202,6 +2209,14 @@ float SpoolmanManager::deductFromSpoolman(const char* rawUid, float grams, bool*
     return 0.0f;
 }
 
+// Dual-write catch-up: a spool found only by extra.nfc_id gets its native
+// tag. False when that link did not settle, so the sync is not reported done
+// and the next one retries it.
+bool SpoolmanManager::nativeTagCatchUpNoLock(const SpoolResolution& r, const SpoolmanSyncRequest& req) {
+    if (r.source != SpoolResolution::Source::NfcId) return true;
+    return nativeTagLinkSettled(linkNativeTagNoLock(r.spoolId, req.spool_id, req.tag_format, false));
+}
+
 bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpoolmanId) {
     if (xSemaphoreTake(httpMutex_, HTTP_MUTEX_TIMEOUT) != pdTRUE) {
         Serial.println("SpoolmanManager: sync mutex timeout");
@@ -2236,8 +2251,9 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         // The user picked this spool: the native tag moves here even from
         // another active spool. It moves first, so a failed move leaves the
         // old link whole and the pick reports failure.
-        if (fresh && linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true) ==
-                         NativeTagResult::Failed) {
+        const NativeTagResult nativeRes =
+            fresh ? linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true) : NativeTagResult::Skipped;
+        if (fresh && !nativeTagLinkSettled(nativeRes)) {
             Serial.printf("SpoolmanManager: Pending link failed, native tag not moved to spool %d\n", linkSpoolId);
             recordLinkResult(linkSpoolId, false, req.spool_id);
         } else if (fresh) {
@@ -2277,9 +2293,11 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
             serializeJson(patchDoc, patchBody);
             String patchResp;
             int patchCode = httpPatch(patchPath, patchBody.c_str(), patchResp);
-            if (patchCode == 200) {
+            if (pendingLinkProtectsSpool(nativeRes, patchCode == 200)) {
                 storeCachedSpoolmanId(req.spool_id, linkSpoolId);
                 justLinkedSpoolId = linkSpoolId;
+            }
+            if (patchCode == 200) {
                 Serial.printf("SpoolmanManager: Linked nfc_id=%s to spool %d via pending link\n", req.spool_id, linkSpoolId);
                 clearNfcIdFromOtherSpools(req.spool_id, linkSpoolId);
             } else {
@@ -2326,15 +2344,13 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
             // sync the weight and leave the filament pointer untouched, matching
             // the old fast path's resilience
             Serial.println("SpoolmanManager: filament unresolved — weight-only sync");
-            if (r.source == SpoolResolution::Source::NfcId) {
-                linkNativeTagNoLock(r.spoolId, req.spool_id, req.tag_format, false);
-            }
-            if (isSyncCacheHit(req.spool_id, r.spoolId, -1, req.remaining_weight_g)) {
+            const bool tagOk = nativeTagCatchUpNoLock(r, req);
+            if (tagOk && isSyncCacheHit(req.spool_id, r.spoolId, -1, req.remaining_weight_g)) {
                 resolvedSpoolmanId = r.spoolId;
                 xSemaphoreGive(httpMutex_);
                 return true;
             }
-            success = updateSpool(r.spoolId, -1, req.remaining_weight_g);
+            success = updateSpool(r.spoolId, -1, req.remaining_weight_g) && tagOk;
             if (success) {
                 resolvedSpoolmanId = r.spoolId;
                 storeCachedSpoolmanId(req.spool_id, resolvedSpoolmanId);
@@ -2374,8 +2390,8 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 }
                 invalidateCachedSpoolmanId(req.spool_id);
                 spoolId = createSpool(filamentId, req);
-                success = (spoolId >= 0);
-                if (success) linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false);
+                success = (spoolId >= 0) && nativeTagLinkSettled(
+                    linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false));
             } else {
                 // Archive failed — reuse rather than mint a duplicate
                 Serial.printf("SpoolmanManager: Archive failed, reusing spool %ld\n", (long)r.spoolId);
@@ -2383,18 +2399,15 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 success = updateSpool(spoolId, filamentId, req.remaining_weight_g);
             }
         } else {
-            // Dual-write catch-up: a spool found only by extra.nfc_id gets its native tag
-            if (r.source == SpoolResolution::Source::NfcId) {
-                linkNativeTagNoLock(r.spoolId, req.spool_id, req.tag_format, false);
-            }
+            const bool tagOk = nativeTagCatchUpNoLock(r, req);
             int syncFilamentId = (action == SpoolReconcileAction::KeepSpoolWeightOnly) ? -1 : filamentId;
-            if (isSyncCacheHit(req.spool_id, r.spoolId, syncFilamentId, req.remaining_weight_g)) {
+            if (tagOk && isSyncCacheHit(req.spool_id, r.spoolId, syncFilamentId, req.remaining_weight_g)) {
                 resolvedSpoolmanId = r.spoolId;
                 xSemaphoreGive(httpMutex_);
                 return true;
             }
             spoolId = r.spoolId;
-            success = updateSpool(spoolId, syncFilamentId, req.remaining_weight_g);
+            success = updateSpool(spoolId, syncFilamentId, req.remaining_weight_g) && tagOk;
             if (success) {
                 resolvedSpoolmanId = spoolId;
                 storeCachedSpoolmanId(req.spool_id, resolvedSpoolmanId);
@@ -2409,8 +2422,10 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         // TagId/Cache tiers and its nfc_id is empty, stamp it (merge-
         // preserving) so identity survives without the tag's id field.
         spoolId = createSpool(filamentId, req);
-        success = (spoolId >= 0);
-        if (success) linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false);
+        // A failed link fails the sync: the next one finds the spool by
+        // nfc_id and links it then
+        success = (spoolId >= 0) && nativeTagLinkSettled(
+            linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false));
     }
 
     if (success && spoolId > 0) {
