@@ -1541,6 +1541,11 @@ void SpoolmanManager::sendScanPings() {
                 return true;
             }
             if (xSemaphoreTake(httpMutex_, SCAN_PING_MUTEX_TIMEOUT) != pdTRUE) {
+                if (web.otaExclusive()) {
+                    // OTA holds the lock: the report waits it out
+                    scanPings_.requeueFront(e);
+                    return false;
+                }
                 LogBuffer::getInstance().logPrintf("ERROR: Spoolman scan report for %s dropped, HTTP busy\n", e.uid);
                 return false;
             }
@@ -2077,7 +2082,9 @@ SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t sp
     if (result == NativeTagResult::Linked && t.changed) {
         // Spoolman never de-duplicates a scan whose answer changed: re-report
         // it so an open page sees the new link at once
-        scanPings_.push(key, tagFormat, millis(), true);
+        if (scanPings_.push(key, tagFormat, millis(), true) == ScanPingPush::BadUid) {
+            Serial.printf("SpoolmanManager: scan re-report for %s skipped, UID longer than 16 hex\n", key);
+        }
     }
     if (result == NativeTagResult::Skipped) return result;
     if (result == NativeTagResult::NotChecked) {
