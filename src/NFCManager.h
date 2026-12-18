@@ -148,7 +148,7 @@ private:
 
     // Cooperative diagnostic pause handshake (self-test wizard, #253)
     std::atomic<uint8_t> pauseHolders_{0};
-    volatile bool scanPaused_ = false;
+    std::atomic<bool> scanPaused_{false};
 
     // Scan task
     static void scanTaskFunc(void* param);

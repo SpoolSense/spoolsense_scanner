@@ -324,6 +324,10 @@ bool WebServerManager::begin(bool apMode, uint16_t port) {
 }
 
 void WebServerManager::handleClient() {
+    if (_restartPending) {
+        delay(200);
+        ESP.restart();
+    }
     if (_initialized) {
         _server.handleClient();
     }

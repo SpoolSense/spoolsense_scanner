@@ -844,6 +844,9 @@ void NFCManager::scanLoop() {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
             scanPaused_ = false;
+            // Look again before any work: a holder that arrived just now may
+            // have read scanPaused_ before it was cleared.
+            continue;
         }
         SCAN_PHASE(1);
         uint8_t uid[8];
