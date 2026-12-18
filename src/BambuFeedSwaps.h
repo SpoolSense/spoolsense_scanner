@@ -16,8 +16,9 @@
 // followed print runs, the printer starting to feed from a tray that no
 // filament is fed from hands every filament of the tray it fed from last to
 // that tray. Moving between the trays of a multi-colour print moves nothing,
-// since each of them feeds a filament. Going back to the first tray later is
-// a swap like any other.
+// since each of them feeds a filament. A tray that feeds no filament now but
+// was planned for some (it ran out and was refilled) takes those filaments
+// back, from wherever they went; it does not take over the last tray's.
 //
 // A swap noted while layer n prints gives the new tray the rows of table
 // layer n - 1 and later, the same cut BambuSpoolShares makes. Swaps are kept
@@ -52,14 +53,18 @@ public:
     // print start gave filament i. Returns how many filaments moved to `to`.
     size_t onFeed(const BambuSlot* planned, size_t filamentCount, const BambuSlot& from, const BambuSlot& to,
                   int32_t layer) {
-        if (!from.valid || !to.valid || BambuTray::same(from, to)) return 0;
+        if (!to.valid || BambuTray::same(from, to)) return 0;
+        bool plannedHere = false;
         for (size_t f = 0; f < filamentCount; f++) {
             if (BambuTray::same(current(f, planned[f]), to)) return 0;
+            if (BambuTray::same(planned[f], to)) plannedHere = true;
         }
+        if (!plannedHere && !from.valid) return 0;
         const uint32_t fromTableLayer = layer > 1 ? static_cast<uint32_t>(layer - 1) : 0;
         size_t moved = 0;
         for (size_t f = 0; f < filamentCount; f++) {
-            if (!BambuTray::same(current(f, planned[f]), from)) continue;
+            const bool take = plannedHere ? BambuTray::same(planned[f], to) : BambuTray::same(current(f, planned[f]), from);
+            if (!take) continue;
             if (count_ >= MAX_SWAPS) {
                 dropped_ = true;
                 continue;

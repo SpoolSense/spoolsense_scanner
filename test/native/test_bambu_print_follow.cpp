@@ -333,6 +333,41 @@ static void testMultiColourBackup() {
           "the backup tray takes filament 0 from layer 2 on, filament 1 stays where it was");
 }
 
+// Filament 0 on T1 runs out and T3 takes over; filament 1 on T2 prints; T1
+// is refilled and filament 0 goes back to it. T1 takes filament 0 back, not
+// filament 1 from T2.
+static void testRefilledPlannedTray(bool tableAtStart, const char* what) {
+    Follow f(tableAtStart);
+    // Filament 0: 1 g a layer, filament 1: 10 g a layer, six layers.
+    std::vector<BambuUsageRow> rows;
+    for (uint16_t n = 0; n < 6; n++) {
+        rows.push_back({n, 0, 1.0f});
+        rows.push_back({n, 1, 10.0f});
+    }
+    f.setRows(rows);
+    f.send(trays("7"));
+    f.send(source(0x0000));
+    f.link(T1, "0A");
+    f.link(T2, "0B");
+    f.link(T3, "0C");
+    startPrint(f, "[0,1]");
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0000, 2));
+    f.send(source(0x0002));               // T1 ran out at layer 2: T3 takes filament 0
+    f.send(sourceLayer(0x0001, 3));       // filament 1 on T2
+    f.send(sourceLayer(0x0000, 4));       // T1 refilled: filament 0 back on T1
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0000, 5));
+    f.send(source(0x0001));
+    f.send(sourceLayer(0x0000, 6));
+    f.send(source(0x0001));
+    f.send(state("FINISH"));
+    CHECK(f.swaps().count() == 2, what);
+    // Filament 0: table layer 0 on T1, layers 1 and 2 on T3, layers 3 to 5 on T1.
+    CHECK(is(f.settle(), {{"0A", 4.0}, {"0B", 60.0}, {"0C", 2.0}}),
+          "the refilled planned tray takes its own filament back; the other filament stays on its tray");
+}
+
 static void testNoSwapOutsidePrinting() {
     Follow f;
     f.setRows(oneFilament());
@@ -364,6 +399,15 @@ static void testSwapRules() {
               BambuTray::same(swaps.trayFor(0, T1, 0), T1),
           "a later swap wins, and before the first layer it covers the whole table");
 
+    BambuFeedSwaps back;
+    back.onFeed(planned, 4, T1, T3, 2);
+    CHECK(back.onFeed(planned, 4, T2, T1, 4) == 2 && BambuTray::same(back.trayFor(0, T1, 3), T1) &&
+              BambuTray::same(back.trayFor(2, T2, 3), T2),
+          "a planned tray fed again takes back its own filaments, not those of the tray fed last");
+    BambuFeedSwaps unknown;
+    unknown.onFeed(planned, 4, T1, T3, 2);
+    CHECK(unknown.onFeed(planned, 4, BambuTray::none(), T1, 3) == 2, "also with no tray known to have fed before");
+
     BambuFeedSwaps full;
     for (size_t i = 0; i < BambuFeedSwaps::MAX_SWAPS; i++) full.onFeed(planned, 1, i % 2 ? T3 : T1, i % 2 ? T1 : T3, 2);
     CHECK(full.count() == BambuFeedSwaps::MAX_SWAPS && !full.dropped(), "the list fills up");
@@ -394,6 +438,8 @@ int main() {
     testBackupLinkChange();
     testMultiColour();
     testMultiColourBackup();
+    testRefilledPlannedTray(true, "a refilled planned tray takes back its filament");
+    testRefilledPlannedTray(false, "also when the table comes after the print");
     testNoSwapOutsidePrinting();
     testSwapRules();
     testTrackerWithSwaps();
