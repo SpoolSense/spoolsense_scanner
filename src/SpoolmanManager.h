@@ -9,6 +9,7 @@
 #include <string>
 
 #include "SpoolCacheJson.h"
+#include "SpoolmanTags.h"
 
 struct AppMessage;
 
@@ -89,6 +90,7 @@ public:
         int32_t filamentId = -1;
         float remainingWeight = -1.0f;
         char nfcId[40] = {0};            // stored double-quoted in Spoolman
+        uint8_t nativeTagCount = 0;      // Spoolman v0.27+ tags[] on this spool (#334)
         char filamentMaterial[32] = {0};
         char filamentColor[16] = {0};
     };
@@ -105,12 +107,13 @@ public:
         bool lookupFailed = false; // transport/parse failure — do not create
         bool coreValid = false;    // core below holds a fresh spool snapshot
         SpoolCore core;
-        enum class Source : uint8_t { None, UserPick, NfcId, TagId, Cache } source = Source::None;
+        enum class Source : uint8_t { None, UserPick, NativeTag, NfcId, TagId, Cache } source = Source::None;
     };
 
     // THE identity resolver (#224): one precedence for every tag→spool client
     // (sync, enrichment, registration, deduction, reader lookup):
-    //   1. global nfc_id match (active spools only, streamed)
+    //   1. global match (active spools only, streamed): a native Spoolman tag
+    //      wins, else extra.nfc_id — same winner rule as the middleware (#334)
     //   2. tag-stored spoolman_id — validated (exists, unarchived, nfc_id
     //      empty-or-matching); a tag pointing at another tag's spool is stale
     //   3. cached uid→id — validated identically; invalid entries are evicted
@@ -119,8 +122,8 @@ public:
     // HTTP mutex — caller must hold g_httpMutex.
     SpoolResolution resolveSpoolByUidNoLock(const char* uid, int32_t tagSpoolmanId = -1);
 
-    // Streaming nfc_id → spool id lookup (no spool-count cap, archived spools
-    // excluded). Does NOT take the HTTP mutex — the caller must already hold the
+    // Streaming UID → spool id lookup, native tag or nfc_id (no spool-count
+    // cap, archived spools excluded). Does NOT take the HTTP mutex — the caller must already hold the
     // shared g_httpMutex. Returns id >= 0 on match, -1 not found, -2 lookup
     // failed (transport/parse) — callers must not create on -2.
     int findSpoolIdByUidNoLock(const char* uid);
@@ -136,6 +139,15 @@ public:
     // Does NOT take the HTTP mutex — caller must hold g_httpMutex. Returns
     // id >= 0, -1 not found, -2 lookup failed — callers must not create on -2.
     int findFilamentNoLock(int vendorId, const char* material, const char* colorHex6, const char* name);
+
+    // Spoolman v0.27+ native tags (#334), dual-written beside extra.nfc_id.
+    // Caller holds g_httpMutex. No-op (Skipped) on servers without native tags.
+    // allowMoveFromActive: only an explicit user action may take a tag from
+    // another active spool; an archived holder always gives it up.
+    enum class NativeTagResult : uint8_t { Skipped, Linked, LeftAlone, Failed };
+    NativeTagResult linkNativeTagNoLock(int32_t spoolId, const char* uid, const char* tagFormat,
+                                        bool allowMoveFromActive);
+    bool unlinkNativeTagNoLock(int32_t spoolId, const char* uid);
 
     // Deduct weight directly in Spoolman for non-writable tags.
     // Returns grams actually deducted. `success` (optional) reports whether
@@ -175,6 +187,11 @@ private:
     // Bounded single-spool GET filling SpoolCore. Returns false on HTTP/parse failure.
     bool fetchSpoolCore(int32_t spoolId, SpoolCore& out);
     static bool spoolUsableForUid(const SpoolCore& core, const char* uid);
+    // Tier-1 match over the streamed spool list. Returns id >= 0, -1 not found,
+    // -2 lookup failed; source reports which tier matched.
+    int matchSpoolListNoLock(const char* uid, UidMatchSource* source);
+    bool nativeTagsEnabledNoLock();
+    void noteSpoolList(bool complete, uint32_t spools, bool tagsKeySeen);
 
     int32_t lookupCachedSpoolmanId(const char* spoolId) const;
     void storeCachedSpoolmanId(const char* spoolId, int32_t spoolmanId);
@@ -200,6 +217,8 @@ private:
     static constexpr TickType_t HTTP_MUTEX_TIMEOUT = pdMS_TO_TICKS(10000);
     static constexpr uint32_t SYNC_CACHE_TTL_MS = 2 * 60 * 60 * 1000;  // 2 hours
     static constexpr uint32_t PENDING_LINK_TIMEOUT_MS = 120000;         // 2 minutes
+
+    std::atomic<uint8_t> nativeTagSupport_{static_cast<uint8_t>(NativeTagSupport::Unknown)};
 
     std::atomic<int32_t> pendingLinkSpoolId_{-1};
     std::atomic<uint32_t> pendingLinkSetAt_{0};

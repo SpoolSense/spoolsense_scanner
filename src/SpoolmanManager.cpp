@@ -8,6 +8,8 @@
 #include <ArduinoJson.h>
 #include <json.hpp>
 #include "JsonPullHelpers.h"
+#include "JsonPullValues.h"
+#include "SpoolListWalker.h"
 
 #include <Arduino.h>
 #ifndef NATIVE_TEST
@@ -26,76 +28,6 @@
 
 using namespace io;
 using namespace json;
-
-static bool readIntValue(json_reader& reader, int& outValue) {
-    if (reader.node_type() != json_node_type::value) {
-        return false;
-    }
-    if (reader.value_type() == json_value_type::integer) {
-        outValue = static_cast<int>(reader.value_int());
-        return true;
-    }
-    if (reader.value_type() == json_value_type::real) {
-        outValue = static_cast<int>(reader.value_real());
-        return true;
-    }
-    return false;
-}
-
-static bool readFloatValue(json_reader& reader, float& outValue) {
-    if (reader.node_type() != json_node_type::value) {
-        return false;
-    }
-    if (reader.value_type() == json_value_type::integer) {
-        outValue = static_cast<float>(reader.value_int());
-        return true;
-    }
-    if (reader.value_type() == json_value_type::real) {
-        outValue = static_cast<float>(reader.value_real());
-        return true;
-    }
-    return false;
-}
-
-
-static bool readStringValue(json_reader& reader, char* out, size_t outSize) {
-    if (out == nullptr || outSize == 0) {
-        return false;
-    }
-    out[0] = '\0';
-    json_node_type node = reader.node_type();
-    if (node != json_node_type::value &&
-        node != json_node_type::value_part &&
-        node != json_node_type::end_value_part) {
-        return false;
-    }
-
-    size_t written = 0;
-    auto append = [&]() {
-        const char* v = reader.value();
-        if (v == nullptr) return;
-        while (*v != '\0' && written + 1 < outSize) {
-            out[written++] = *v++;
-        }
-        out[written] = '\0';
-    };
-
-    append();
-    if (node == json_node_type::value_part) {
-        while (reader.read()) {
-            json_node_type next = reader.node_type();
-            if (next != json_node_type::value_part &&
-                next != json_node_type::end_value_part) {
-                return written > 0;
-            }
-            append();
-            if (next == json_node_type::end_value_part) {
-                break;
-            }
-        }
-    }
-    return written > 0;
-}
 
 static bool parseIdFromObject(const char* jsonText, int& outId) {
     outId = -1;
@@ -200,13 +132,11 @@ static int httpPatch(const char* path, const char* body, String& response) {
     return code;
 }
 
-// Streaming spool search by nfc_id over the given path (which may carry a
-// query, e.g. "?filament.id=N"). Pull-parses the HTTP stream with constant
-// memory — replaces an ArduinoJson filter parse whose filtered document still
-// grew with spool count. Archived spools are skipped and the highest matching
-// id wins, matching the filter version. Returns id >= 0 match, -1 not found,
-// -2 transport/parse failure — callers must NOT create on -2.
-static int streamFindSpoolByNfcId(const char* path, const char* uuid) {
+// One streamed GET of a spool list, matched by SpoolUidMatcher: native tag on
+// an active spool first, then extra.nfc_id (#334, same rule as the middleware).
+// Constant memory — the list size never matters. Returns false on
+// transport/parse failure; callers must NOT create on that.
+static bool streamMatchSpoolList(const char* path, SpoolUidMatcher& matcher) {
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     char url[256];
     snprintf(url, sizeof(url), "%s%s", baseUrl, path);
@@ -220,113 +150,44 @@ static int streamFindSpoolByNfcId(const char* path, const char* uuid) {
     if (code != 200) {
         Serial.printf("SpoolmanManager: streamFind HTTP %d for %s\n", code, path);
         streamHttp.end();
-        return -2;
+        return false;
     }
 
     HttpClientStream stm(*streamHttp.getStreamPtr());
     json_reader reader(stm);
-
-    // nfc_id is stored double-quoted in Spoolman: "\"UUID\"" — compare both forms
-    char quotedUuid[130];
-    snprintf(quotedUuid, sizeof(quotedUuid), "\"%s\"", uuid);
-
-    int bestMatchId = -1;
-    bool sawAnyNode = false;
-    bool parseError = false;
-    bool docComplete = false;  // saw the outer array close — reader stops silently on malformed JSON
-    bool inElement = false;
-    int nestLevel = 0;   // containers nested INSIDE the current element
-    bool inExtra = false;  // directly inside the element's top-level "extra" object
-    int curId = -1;
-    bool curArchived = false;
-    char curNfcId[130];
-    curNfcId[0] = '\0';
-
-    while (reader.read()) {
-        sawAnyNode = true;
-        json_node_type nt = reader.node_type();
-        if (nt == json_node_type::error) { parseError = true; break; }
-
-        if (!inElement) {
-            if (nt == json_node_type::object) {
-                inElement = true;
-                nestLevel = 0;
-                inExtra = false;
-                curId = -1;
-                curArchived = false;
-                curNfcId[0] = '\0';
-            } else if (nt == json_node_type::end_array) {
-                docComplete = true;
-            }
-            continue;
-        }
-
-        if (nt == json_node_type::object || nt == json_node_type::array) {
-            nestLevel++;
-            continue;
-        }
-        if (nt == json_node_type::end_object || nt == json_node_type::end_array) {
-            if (nestLevel > 0) {
-                nestLevel--;
-                if (nestLevel == 0) inExtra = false;
-                continue;
-            }
-            // Element complete — evaluate
-            if (!curArchived && curId >= 0 &&
-                (strcasecmp(curNfcId, uuid) == 0 || strcasecmp(curNfcId, quotedUuid) == 0)) {
-                if (curId > bestMatchId) bestMatchId = curId;
-            }
-            inElement = false;
-            continue;
-        }
-
-        if (nt == json_node_type::field) {
-            char fieldName[16];
-            const char* fv = reader.value();
-            strncpy(fieldName, fv ? fv : "", sizeof(fieldName) - 1);
-            fieldName[sizeof(fieldName) - 1] = '\0';
-            bool topLevelField = (nestLevel == 0);
-            bool fieldInExtra = (nestLevel == 1) && inExtra;
-            if (!reader.read()) break;
-            json_node_type vt = reader.node_type();
-            if (vt == json_node_type::error) { parseError = true; break; }
-            if (vt == json_node_type::object || vt == json_node_type::array) {
-                // Field value is a container — count it so its closing brace
-                // decrements instead of ending the element
-                if (topLevelField && vt == json_node_type::object &&
-                    strcmp(fieldName, "extra") == 0) {
-                    inExtra = true;
-                }
-                nestLevel++;
-                continue;
-            }
-            if (topLevelField) {
-                if (strcmp(fieldName, "id") == 0) {
-                    readIntValue(reader, curId);
-                } else if (strcmp(fieldName, "archived") == 0) {
-                    curArchived = (reader.value_type() == json_value_type::boolean) &&
-                                  reader.value_bool();
-                }
-            } else if (fieldInExtra && strcmp(fieldName, "nfc_id") == 0) {
-                readStringValue(reader, curNfcId, sizeof(curNfcId));
-            }
-        }
-    }
-    bool truncated = (reader.error() != json_error::none);
+    bool ok = walkSpoolListForUid(reader, matcher);
     streamHttp.end();
-
-    // Parse errors and truncated streams must not read as "not found" — the
-    // consumers create on not-found, and creating on a failed lookup mints
-    // duplicate spools (#218 family)
-    if (parseError || !sawAnyNode || truncated || !docComplete) {
+    if (!ok) {
         Serial.printf("SpoolmanManager: streamFind parse/transport failure for %s\n", path);
-        return -2;
     }
+    return ok;
+}
 
-    if (bestMatchId >= 0) {
-        Serial.printf("SpoolmanManager: streamFind matched uuid=%s to spool id=%d\n", uuid, bestMatchId);
+// Tag link/unlink request (#334). The success body (a whole spool) is never
+// read; a 409 body (~100 B: message, spool_id, filament_id) is kept, bounded.
+static int httpTagRequest(const char* method, const char* path, const char* body,
+                          char* conflict, size_t conflictSize) {
+    if (conflict && conflictSize) conflict[0] = '\0';
+    const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
+    char url[256];
+    snprintf(url, sizeof(url), "%s%s", baseUrl, path);
+    spoolmanHttp.begin(spoolmanClient, url);
+    spoolmanHttp.setReuse(false);
+    spoolmanHttp.setTimeout(5000);
+    int code;
+    if (body) {
+        spoolmanHttp.addHeader("Content-Type", "application/json");
+        code = spoolmanHttp.sendRequest(method, (uint8_t*)body, strlen(body));
+    } else {
+        code = spoolmanHttp.sendRequest(method);
     }
-    return bestMatchId >= 0 ? bestMatchId : -1;
+    if (code == 409 && conflict && conflictSize) {
+        String resp = spoolmanHttp.getString();
+        strncpy(conflict, resp.c_str(), conflictSize - 1);
+        conflict[conflictSize - 1] = '\0';
+    }
+    spoolmanHttp.end();
+    return code;
 }
 
 // Streaming vendor search by exact name (case-insensitive) over /api/v1/vendor.
@@ -1023,8 +884,8 @@ static void clearNfcIdFromOtherSpools(const char* uuid, int keepSpoolId) {
     streamHttp.end();
     if (err) return;
 
-    char quotedUuid[130];
-    snprintf(quotedUuid, sizeof(quotedUuid), "\"%s\"", uuid);
+    char key[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uuid, key, sizeof(key))) return;
 
     size_t cleared = 0;
     for (JsonObject spool : doc.as<JsonArray>()) {
@@ -1032,8 +893,9 @@ static void clearNfcIdFromOtherSpools(const char* uuid, int keepSpoolId) {
         if (spool["archived"] | false) continue;
         int id = spool["id"] | -1;
         if (id < 0 || id == keepSpoolId) continue;
-        const char* nfcId = spool["extra"]["nfc_id"] | "";
-        if (strcasecmp(nfcId, uuid) != 0 && strcasecmp(nfcId, quotedUuid) != 0) continue;
+        char stored[SPOOLMAN_UID_BUF];
+        if (!spoolmanNormalizeUid(spool["extra"]["nfc_id"] | "", stored, sizeof(stored)) ||
+            strcmp(stored, key) != 0) continue;
 
         JsonDocument patchDoc;
         JsonObject patchExtra = patchDoc["extra"].to<JsonObject>();
@@ -1698,7 +1560,7 @@ bool SpoolmanManager::spoolCacheEnsureAllocated() {
 }
 
 // Pull-parse /api/v1/spool?archived=false into spoolCache_ in place, same
-// reader setup and docComplete guard as streamFindSpoolByNfcId: a malformed
+// reader setup and docComplete guard as streamMatchSpoolList: a malformed
 // stream that stops the reader silently must never validate the cache.
 // Caller holds httpMutex_ and cacheMutex_. Returns false with the cache left
 // invalid on any transport/parse failure; true with count + freshness set.
@@ -1731,6 +1593,7 @@ bool SpoolmanManager::parseSpoolCacheStream() {
     int nestLevel = 0;         // containers nested INSIDE the current element
     bool inFilament = false;   // element's top-level "filament" object
     bool inVendor = false;     // filament's nested "vendor" object
+    bool tagsKeySeen = false;  // v0.27+ sends "tags" on every spool (#334)
     CachedSpool cur;
     memset(&cur, 0, sizeof(cur));
 
@@ -1784,6 +1647,7 @@ bool SpoolmanManager::parseSpoolCacheStream() {
             if (!reader.read()) break;
             json_node_type vt = reader.node_type();
             if (vt == json_node_type::error) { parseError = true; break; }
+            if (topLevelField && strcmp(fieldName, "tags") == 0) tagsKeySeen = true;
             if (vt == json_node_type::object || vt == json_node_type::array) {
                 if (topLevelField && vt == json_node_type::object &&
                     strcmp(fieldName, "filament") == 0) {
@@ -1832,12 +1696,14 @@ bool SpoolmanManager::parseSpoolCacheStream() {
     bool truncated = (reader.error() != json_error::none);
     streamHttp.end();
 
+    bool complete = !(parseError || !sawAnyNode || truncated || !docComplete);
+    if (complete || overCap) noteSpoolList(true, count, tagsKeySeen);
     if (overCap) {
         Serial.println("SpoolmanManager: >150 spools — picker cache disabled, serving live");
         spoolCacheOverCap_ = true;
         return false;
     }
-    if (parseError || !sawAnyNode || truncated || !docComplete) {
+    if (!complete) {
         Serial.println("SpoolmanManager: spool cache parse/transport failure — cache stays cold");
         return false;
     }
@@ -1983,6 +1849,8 @@ bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out) {
     out.remainingWeight = doc["remaining_weight"] | -1.0f;
     const char* link = doc["extra"]["nfc_link"] | "";
     out.userLinked = (strstr(link, "user") != nullptr);
+    JsonArrayConst tags = doc["tags"].as<JsonArrayConst>();
+    out.nativeTagCount = tags.isNull() ? 0 : (tags.size() > 255 ? 255 : (uint8_t)tags.size());
     const char* nfc = doc["extra"]["nfc_id"] | "";
     strncpy(out.nfcId, nfc, sizeof(out.nfcId) - 1);
     out.nfcId[sizeof(out.nfcId) - 1] = '\0';
@@ -1996,29 +1864,150 @@ bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out) {
 }
 
 // A candidate spool (from tag id or cache) is usable for this tag only if it
-// still exists, is unarchived, and its stored nfc_id is empty or this tag's —
-// a spool already claimed by a DIFFERENT tag means the reference is stale.
+// still exists, is unarchived, and is not claimed by a DIFFERENT tag: its
+// nfc_id is empty or this tag's, and it has no native tag (this tag's own
+// native tag would already have matched in tier 1).
 bool SpoolmanManager::spoolUsableForUid(const SpoolCore& core, const char* uid) {
-    if (core.archived) return false;
-    if (core.nfcId[0] == '\0') return true;
-    char quoted[44];
-    snprintf(quoted, sizeof(quoted), "\"%s\"", uid);
-    return strcasecmp(core.nfcId, uid) == 0 || strcasecmp(core.nfcId, quoted) == 0;
+    return spoolCandidateUsable(core.archived, core.nfcId, core.nativeTagCount, uid);
+}
+
+void SpoolmanManager::noteSpoolList(bool complete, uint32_t spools, bool tagsKeySeen) {
+    auto prev = static_cast<NativeTagSupport>(nativeTagSupport_.load());
+    auto next = nativeTagSupportAfterList(prev, complete, spools, tagsKeySeen);
+    if (next == prev) return;
+    nativeTagSupport_.store(static_cast<uint8_t>(next));
+    Serial.printf("SpoolmanManager: native NFC tags %s\n",
+                  next == NativeTagSupport::Yes ? "supported (Spoolman v0.27+)" : "not supported");
+}
+
+// Before a tag write with no spool list seen yet (e.g. an empty Spoolman),
+// /api/v1/info decides. A failed probe stays Unknown and skips this write.
+bool SpoolmanManager::nativeTagsEnabledNoLock() {
+    auto s = static_cast<NativeTagSupport>(nativeTagSupport_.load());
+    if (s != NativeTagSupport::Unknown) return s == NativeTagSupport::Yes;
+    String resp;
+    if (httpGet("/api/v1/info", resp) != 200) return false;
+    const_buffer_stream stm((const uint8_t*)resp.c_str(), resp.length());
+    json_reader reader(stm);
+    char version[24];
+    if (!readInfoVersion(reader, version, sizeof(version))) return false;
+    bool yes = spoolmanVersionAtLeast(version, 0, 27, 0);
+    nativeTagSupport_.store(static_cast<uint8_t>(yes ? NativeTagSupport::Yes : NativeTagSupport::No));
+    Serial.printf("SpoolmanManager: Spoolman %s — native NFC tags %s\n", version, yes ? "supported" : "not supported");
+    return yes;
+}
+
+bool SpoolmanManager::unlinkNativeTagNoLock(int32_t spoolId, const char* uid) {
+    if (spoolId <= 0 || !nativeTagsEnabledNoLock()) return false;
+    char key[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return false;
+    char path[96];
+    snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag/%s", (long)spoolId, key);
+    int code = httpTagRequest("DELETE", path, nullptr, nullptr, 0);
+    LogBuffer::getInstance().logPrintf("Spoolman: unlink tag %s from spool %ld, HTTP %d\n", key, (long)spoolId, code);
+    return tagUnlinkStatusOk(code);
+}
+
+SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t spoolId, const char* uid,
+                                                                      const char* tagFormat,
+                                                                      bool allowMoveFromActive) {
+    if (spoolId <= 0 || !nativeTagsEnabledNoLock()) return NativeTagResult::Skipped;
+    // Bare canonical UID: the quoted extra.nfc_id form is an HTTP 400 here
+    char key[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(uid, key, sizeof(key))) return NativeTagResult::Skipped;
+    char path[48];
+    snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag", (long)spoolId);
+    char body[128];
+    snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, nativeTagFormat(tagFormat));
+
+    char conflict[256];
+    int code = httpTagRequest("POST", path, body, conflict, sizeof(conflict));
+    if (code != 409) {
+        LogBuffer::getInstance().logPrintf("Spoolman: link tag %s to spool %ld, HTTP %d\n", key, (long)spoolId, code);
+        return tagLinkStatusOk(code) ? NativeTagResult::Linked : NativeTagResult::Failed;
+    }
+
+    int32_t holderSpool = -1;
+    int32_t holderFilament = -1;
+    {
+        const_buffer_stream stm((const uint8_t*)conflict, strlen(conflict));
+        json_reader reader(stm);
+        if (!readTagConflict(reader, holderSpool, holderFilament)) {
+            LogBuffer::getInstance().logPrintf("Spoolman: link tag %s to spool %ld, HTTP 409 unreadable\n",
+                                               key, (long)spoolId);
+            return NativeTagResult::Failed;
+        }
+    }
+    int holderArchived = -1;
+    if (holderSpool > 0 && holderSpool != spoolId) {
+        SpoolCore core;
+        if (fetchSpoolCore(holderSpool, core)) holderArchived = core.archived ? 1 : 0;
+    }
+
+    switch (tagConflictAction(holderSpool, holderFilament, holderArchived, allowMoveFromActive, spoolId)) {
+        case TagConflictAction::AlreadyOurs:
+            return NativeTagResult::Linked;
+        case TagConflictAction::LeaveAndWarn:
+            LogBuffer::getInstance().logPrintf("WARNING: tag %s stays on %s %ld, not moved to spool %ld\n",
+                          key, holderSpool > 0 ? "spool" : "filament",
+                          (long)(holderSpool > 0 ? holderSpool : holderFilament), (long)spoolId);
+            return NativeTagResult::LeftAlone;
+        case TagConflictAction::Fail:
+            LogBuffer::getInstance().logPrintf("Spoolman: link tag %s to spool %ld, HTTP 409 unresolved\n",
+                                               key, (long)spoolId);
+            return NativeTagResult::Failed;
+        case TagConflictAction::UnlinkThenLink:
+            break;
+    }
+
+    if (!unlinkNativeTagNoLock(holderSpool, key)) return NativeTagResult::Failed;
+    code = httpTagRequest("POST", path, body, nullptr, 0);
+    LogBuffer::getInstance().logPrintf("Spoolman: move tag %s from spool %ld to %ld, HTTP %d\n",
+                                       key, (long)holderSpool, (long)spoolId, code);
+    return tagLinkStatusOk(code) ? NativeTagResult::Linked : NativeTagResult::Failed;
+}
+
+int SpoolmanManager::matchSpoolListNoLock(const char* uid, UidMatchSource* source) {
+    if (source) *source = UidMatchSource::None;
+    SpoolUidMatcher matcher;
+    matcher.begin(uid);
+    bool ok = streamMatchSpoolList("/api/v1/spool", matcher);
+    noteSpoolList(ok, matcher.spoolsSeen(), matcher.tagsKeySeen());
+    if (!ok) return -2;
+
+    int32_t winner = matcher.winnerId();
+    if (winner < 0) return -1;
+    if (source) *source = matcher.source();
+
+    int32_t shadowed[SpoolUidMatcher::MAX_LEGACY];
+    bool more = false;
+    size_t n = matcher.shadowedLegacy(shadowed, SpoolUidMatcher::MAX_LEGACY, &more);
+    for (size_t i = 0; i < n; i++) {
+        LogBuffer::getInstance().logPrintf("WARNING: UID %s is a native tag on spool %ld and extra.nfc_id on spool %ld%s, using %ld\n",
+                                           uid, (long)winner, (long)shadowed[i],
+                                           (more && i + 1 == n) ? " (and more)" : "", (long)winner);
+    }
+    Serial.printf("SpoolmanManager: streamFind matched uuid=%s to spool id=%ld (%s)\n", uid, (long)winner,
+                  matcher.source() == UidMatchSource::Native ? "native tag" : "nfc_id");
+    return winner;
 }
 
 SpoolmanManager::SpoolResolution SpoolmanManager::resolveSpoolByUidNoLock(const char* uid, int32_t tagSpoolmanId) {
     SpoolResolution res;
     if (uid == nullptr || uid[0] == '\0') return res;
 
-    // 1. Global nfc_id match — the tag's durable identity in Spoolman
-    int byNfc = streamFindSpoolByNfcId("/api/v1/spool", uid);
+    // 1. Global match — the tag's durable identity in Spoolman: a native tag
+    //    on an active spool, else extra.nfc_id (#334)
+    UidMatchSource matchSource = UidMatchSource::None;
+    int byNfc = matchSpoolListNoLock(uid, &matchSource);
     if (byNfc == -2) {
         res.lookupFailed = true;
         return res;
     }
     if (byNfc >= 0) {
         res.spoolId = byNfc;
-        res.source = SpoolResolution::Source::NfcId;
+        res.source = (matchSource == UidMatchSource::Native) ? SpoolResolution::Source::NativeTag
+                                                             : SpoolResolution::Source::NfcId;
         if (fetchSpoolCore(byNfc, res.core)) {
             res.coreValid = true;
             res.filamentId = res.core.filamentId;
@@ -2075,7 +2064,7 @@ SpoolmanManager::SpoolResolution SpoolmanManager::resolveSpoolByUidNoLock(const 
 int SpoolmanManager::findSpoolIdByUidNoLock(const char* uid) {
     // Pass -2 (transport/parse failure) through unchanged: callers must NOT
     // treat a failed lookup as not-found, or transient errors create duplicates
-    return streamFindSpoolByNfcId("/api/v1/spool", uid);
+    return matchSpoolListNoLock(uid, nullptr);
 }
 
 float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* success) {
@@ -2282,6 +2271,9 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 justLinkedSpoolId = linkSpoolId;
                 Serial.printf("SpoolmanManager: Linked nfc_id=%s to spool %d via pending link\n", req.spool_id, linkSpoolId);
                 clearNfcIdFromOtherSpools(req.spool_id, linkSpoolId);
+                // The user picked this spool: the native tag moves here even
+                // from another active spool
+                linkNativeTagNoLock(linkSpoolId, req.spool_id, req.tag_format, true);
             } else {
                 Serial.printf("SpoolmanManager: Pending link PATCH failed (HTTP %d) for spool %d\n", patchCode, linkSpoolId);
             }
@@ -2326,6 +2318,9 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
             // sync the weight and leave the filament pointer untouched, matching
             // the old fast path's resilience
             Serial.println("SpoolmanManager: filament unresolved — weight-only sync");
+            if (r.source == SpoolResolution::Source::NfcId) {
+                linkNativeTagNoLock(r.spoolId, req.spool_id, req.tag_format, false);
+            }
             if (isSyncCacheHit(req.spool_id, r.spoolId, -1, req.remaining_weight_g)) {
                 resolvedSpoolmanId = r.spoolId;
                 xSemaphoreGive(httpMutex_);
@@ -2363,9 +2358,16 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
 
         if (action == SpoolReconcileAction::ArchiveAndReplace) {
             if (archiveSpool(r.spoolId)) {
+                // Archived spools keep their native tags: free the sticker. If
+                // this fails, the link below meets a 409 on the archived holder
+                // and moves the tag anyway.
+                if (r.source == SpoolResolution::Source::NativeTag) {
+                    unlinkNativeTagNoLock(r.spoolId, req.spool_id);
+                }
                 invalidateCachedSpoolmanId(req.spool_id);
                 spoolId = createSpool(filamentId, req);
                 success = (spoolId >= 0);
+                if (success) linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false);
             } else {
                 // Archive failed — reuse rather than mint a duplicate
                 Serial.printf("SpoolmanManager: Archive failed, reusing spool %ld\n", (long)r.spoolId);
@@ -2373,6 +2375,10 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
                 success = updateSpool(spoolId, filamentId, req.remaining_weight_g);
             }
         } else {
+            // Dual-write catch-up: a spool found only by extra.nfc_id gets its native tag
+            if (r.source == SpoolResolution::Source::NfcId) {
+                linkNativeTagNoLock(r.spoolId, req.spool_id, req.tag_format, false);
+            }
             int syncFilamentId = (action == SpoolReconcileAction::KeepSpoolWeightOnly) ? -1 : filamentId;
             if (isSyncCacheHit(req.spool_id, r.spoolId, syncFilamentId, req.remaining_weight_g)) {
                 resolvedSpoolmanId = r.spoolId;
@@ -2396,6 +2402,7 @@ bool SpoolmanManager::syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpo
         // preserving) so identity survives without the tag's id field.
         spoolId = createSpool(filamentId, req);
         success = (spoolId >= 0);
+        if (success) linkNativeTagNoLock(spoolId, req.spool_id, req.tag_format, false);
     }
 
     if (success && spoolId > 0) {

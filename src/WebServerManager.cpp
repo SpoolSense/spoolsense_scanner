@@ -608,6 +608,8 @@ void WebServerManager::handleApiRegisterUid() {
     }
 
     // --- Success ---
+    // Dual-write the native tag (#334); a re-link of the same spool is idempotent
+    if (spoolId > 0) SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, "", false);
 #ifndef BOARD_NO_SPOOL_CACHE
     SpoolmanManager::getInstance().requestSpoolCacheRefresh();
 #endif
@@ -774,6 +776,8 @@ void WebServerManager::handleApiSpoolmanLink() {
     }
 
     Serial.printf("WebServerManager: Linked nfc_id=%s to spool %d\n", nfcId, newSpoolId);
+    // Explicit re-assign: the native tag follows, even off another active spool (#334)
+    SpoolmanManager::getInstance().linkNativeTagNoLock(newSpoolId, nfcId, "", true);
 
     // Clear old spool's nfc_id AFTER new spool confirmed
     if (oldSpoolId > 0 && oldSpoolId != newSpoolId) {
@@ -2810,6 +2814,7 @@ void WebServerManager::handleApiSpoolmanSaveEnrichment() {
     } else {
         spoolId = enrichCreateSpool(client, http, baseUrl, filamentId, remainingG, quotedUid, tagFormat);
     }
+    if (spoolId > 0) SpoolmanManager::getInstance().linkNativeTagNoLock(spoolId, uid, tagFormat, false);
 
 #ifndef BOARD_NO_SPOOL_CACHE
     if (spoolId > 0) SpoolmanManager::getInstance().requestSpoolCacheRefresh();
