@@ -180,11 +180,18 @@ private:
 
     QueueHandle_t syncQueue = nullptr;
     SemaphoreHandle_t httpMutex_ = nullptr;
-    // A use call whose reply was lost and could not be checked; the next
-    // deduct for that spool settles it first. Guarded by httpMutex_.
-    int32_t unsureUseSpool_ = -1;
-    float unsureUseGrams_ = 0.0f;
-    float unsureUseBefore_ = 0.0f;
+    // Per spool: grams Spoolman confirmed but the caller still holds as
+    // pending, and a use whose reply was lost and could not be read back.
+    // The next deduct for that spool settles it first. RAM only; guarded by
+    // httpMutex_.
+    struct UseLedger {
+        int32_t spoolId = -1;
+        float credited = 0.0f;
+        float unsure = 0.0f;
+        float unsureBefore = 0.0f;
+    };
+    static constexpr int USE_LEDGER_SIZE = 4;
+    UseLedger useLedger_[USE_LEDGER_SIZE];
     TaskHandle_t taskHandle = nullptr;
     SpoolIdCacheEntry spoolIdCache_[8] = {};
     uint8_t spoolIdCacheWriteIndex_ = 0;

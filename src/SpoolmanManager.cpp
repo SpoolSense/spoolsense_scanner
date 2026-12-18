@@ -2115,18 +2115,39 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
     float currentRemaining = doc["remaining_weight"] | 0.0f;
     doc.clear();
 
-    // Settle an earlier use whose reply was lost before sending another.
-    float alreadyUsed = 0.0f;
-    if (unsureUseSpool_ == spoolId) {
-        float tol = fminf(0.05f, unsureUseGrams_ * 0.5f);
-        if (fabsf(currentRemaining - (unsureUseBefore_ - unsureUseGrams_)) < tol) {
-            alreadyUsed = unsureUseGrams_;
-            Serial.printf("SpoolmanManager: earlier use of %.1fg on spool %d was applied\n", alreadyUsed, spoolId);
-        } else if (fabsf(currentRemaining - unsureUseBefore_) >= tol) {
+    // Settle what earlier attempts on this spool left open before sending more.
+    UseLedger* led = nullptr;
+    UseLedger* freeSlot = nullptr;
+    for (auto& e : useLedger_) {
+        if (e.spoolId == spoolId) led = &e;
+        else if (e.spoolId < 0 && !freeSlot) freeSlot = &e;
+    }
+    if (led && led->unsure > 0.0f) {
+        float tol = fminf(0.05f, led->unsure * 0.5f);
+        if (fabsf(currentRemaining - (led->unsureBefore - led->unsure)) < tol) {
+            led->credited += led->unsure;
+            Serial.printf("SpoolmanManager: earlier use of %.1fg on spool %d was applied\n", led->unsure, spoolId);
+        } else if (fabsf(currentRemaining - led->unsureBefore) >= tol) {
             Serial.printf("SpoolmanManager: spool %d changed since a lost use reply, treating it as not applied\n", spoolId);
             LogBuffer::getInstance().logPrintf("WARN: Spoolman spool %d changed after a lost use reply\n", spoolId);
         }
-        unsureUseSpool_ = -1;
+        led->unsure = 0.0f;
+    }
+    if (led && grams + 0.001f < led->credited) {
+        // The pending amount was settled some other way: the credit is stale.
+        led->credited = 0.0f;
+    }
+    if (led && led->credited <= 0.0f) {
+        led->spoolId = -1;
+        if (!freeSlot) freeSlot = led;
+        led = nullptr;
+    }
+    float alreadyUsed = led ? led->credited : 0.0f;
+    if (!led && !freeSlot) {
+        // No room to remember a lost reply: do not send, retry later.
+        Serial.println("SpoolmanManager: use ledger full, deduct deferred");
+        xSemaphoreGive(httpMutex_);
+        return 0.0f;
     }
     float want = grams - alreadyUsed;
     if (want < 0.0f) want = 0.0f;
@@ -2135,6 +2156,8 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
     if (newRemaining < 0.0f) newRemaining = 0.0f;
 
     if (deduction <= 0.0f && alreadyUsed > 0.0f) {
+        led->spoolId = -1;
+        led->credited = 0.0f;
         xSemaphoreGive(httpMutex_);
         if (success) *success = true;
         return alreadyUsed;
@@ -2183,11 +2206,20 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
                 LogBuffer::getInstance().logPrintf("WARN: Spoolman use reply lost for spool %d, kept pending\n", spoolId);
             }
         } else {
-            unsureUseSpool_ = spoolId;
-            unsureUseGrams_ = deduction;
-            unsureUseBefore_ = currentRemaining;
+            if (!led) {
+                led = freeSlot;
+                led->spoolId = spoolId;
+                led->credited = 0.0f;
+            }
+            led->unsure = deduction;
+            led->unsureBefore = currentRemaining;
             Serial.printf("SpoolmanManager: use reply lost (%d) and spool %d unreadable, settled on next deduct\n", code, spoolId);
         }
+    }
+    if (code == 200 && led) {
+        led->spoolId = -1;
+        led->credited = 0.0f;
+        led->unsure = 0.0f;
     }
     xSemaphoreGive(httpMutex_);
 
