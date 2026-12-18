@@ -104,8 +104,10 @@ static bool extract(const Bytes& file, const char* name, size_t tailLen, Bytes* 
     uint32_t dataOffset = 0;
     const uint8_t* local = file.data() + entry.localHeaderOffset;
     if (BambuZip::localDataOffset(local, BambuZip::LOCAL_HEADER_SIZE, &dataOffset) != Result::Ok) return false;
-    const size_t dataAt = entry.localHeaderOffset + dataOffset;
-    if (dataAt + entry.compressedSize > where.offset) return false;
+    // In 64 bits: a 32-bit sum can wrap and point back into the file.
+    const uint64_t dataAt64 = static_cast<uint64_t>(entry.localHeaderOffset) + dataOffset;
+    if (dataAt64 + entry.compressedSize > where.offset) return false;
+    const size_t dataAt = static_cast<size_t>(dataAt64);
 
     out->clear();
     if (entry.method == BambuZip::METHOD_STORED) {
@@ -581,7 +583,8 @@ static bool reportRealFileFrom(FILE* f, const char* name) {
     if (!readAt(f, entry.localHeaderOffset, local, sizeof(local)) ||
         BambuZip::localDataOffset(local, sizeof(local), &dataOffset) != Result::Ok ||
         entry.method != BambuZip::METHOD_DEFLATE ||
-        fseek(f, static_cast<long>(entry.localHeaderOffset + dataOffset), SEEK_SET) != 0) return false;
+        static_cast<uint64_t>(entry.localHeaderOffset) + dataOffset + entry.compressedSize > where.offset ||
+        fseek(f, static_cast<long>(static_cast<uint64_t>(entry.localHeaderOffset) + dataOffset), SEEK_SET) != 0) return false;
 
     static BambuUsageRow rows[8192];
     BambuGcodeUsage usage(rows, 8192);
