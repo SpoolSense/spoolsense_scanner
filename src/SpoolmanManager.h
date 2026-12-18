@@ -196,9 +196,10 @@ private:
     bool lookupSpoolByUid(const char* uid, SpoolDetails& outDetails);
     // Bounded single-spool GET filling SpoolCore. Returns false on HTTP/parse failure.
     // With tagKey set, also copies that tag's stored format into tagFormat
-    // ("" when the spool has no such tag or the format is not a safe token).
+    // ("" when the spool has no such tag or the format is not a safe token),
+    // and sets holdsTag when the spool has that tag.
     bool fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char* tagKey = nullptr,
-                        char* tagFormat = nullptr, size_t tagFormatSize = 0);
+                        char* tagFormat = nullptr, size_t tagFormatSize = 0, bool* holdsTag = nullptr);
     static bool spoolUsableForUid(const SpoolCore& core, const char* uid);
     // Tier-1 match over the streamed spool list. Returns id >= 0, -1 not found,
     // -2 lookup failed; source reports which tier matched.

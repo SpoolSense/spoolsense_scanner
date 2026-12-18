@@ -163,7 +163,9 @@ enum class ScanPingPush : uint8_t { Queued, QueuedDroppedOldest, Debounced, BadU
 template <typename Lock>
 class ScanPingMailbox {
 public:
-    ScanPingPush push(const char* uid, const char* tagFormat, uint32_t now) {
+    // bypassDebounce: the scan's answer changed (tag just linked or moved), so
+    // it goes out even right after the first report.
+    ScanPingPush push(const char* uid, const char* tagFormat, uint32_t now, bool bypassDebounce = false) {
         char key[SPOOLMAN_UID_BUF];
         if (!spoolmanNormalizeUid(uid, key, sizeof(key)) || strlen(key) >= SCAN_PING_UID_BUF) {
             return ScanPingPush::BadUid;
@@ -171,7 +173,7 @@ public:
         const char* format = nativeTagFormat(tagFormat);
         ScanPingPush result = ScanPingPush::Queued;
         lock_.lock();
-        if (scanPingDebounced(haveLast_, lastUid_, lastAt_, key, now, SCAN_PING_DEBOUNCE_MS)) {
+        if (!bypassDebounce && scanPingDebounced(haveLast_, lastUid_, lastAt_, key, now, SCAN_PING_DEBOUNCE_MS)) {
             result = ScanPingPush::Debounced;
         } else {
             strcpy(lastUid_, key);

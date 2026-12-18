@@ -208,6 +208,21 @@ static void testMailbox() {
     }
     CHECK(wrapOk, "push/pop across many index wraps");
 
+    // Re-report after a link change: bypasses the debounce, still bounded by the ring
+    m.clear();
+    CHECK(m.push("C0FFEE", "OpenTag3D", 40000) == ScanPingPush::Queued, "scan reported");
+    CHECK(m.push("C0FFEE", "OpenTag3D", 40300) == ScanPingPush::Debounced, "plain repeat debounced");
+    CHECK(m.push("C0FFEE", "OpenTag3D", 40500, true) == ScanPingPush::Queued && m.size() == 2,
+          "re-report after a link change bypasses the debounce");
+    CHECK(m.pop(e) && m.pop(e) && strcmp(e.uid, "C0FFEE") == 0 && e.format != nullptr &&
+              strcmp(e.format, "opentag3d") == 0 && e.at == 40500,
+          "re-report keeps the format and its own time");
+    CHECK(m.push("C0FFEE", nullptr, 41000) == ScanPingPush::Debounced, "re-report restarts the debounce window");
+    CHECK(m.push("nothex", nullptr, 41000, true) == ScanPingPush::BadUid, "bypass still drops a bad uid");
+    for (int i = 0; i < 6; ++i) m.push("C0FFEE", nullptr, 42000 + i, true);
+    CHECK(m.size() == SCAN_PING_SLOTS, "bypassed reports still bounded by the ring");
+    m.clear();
+
     m.push("AA", nullptr, 30000);
     m.push("BB", nullptr, 30001);
     CHECK(m.clear() == 2 && m.size() == 0 && !m.pop(e), "clear empties the ring");

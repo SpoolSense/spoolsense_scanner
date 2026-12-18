@@ -785,6 +785,12 @@ void ApplicationManager::handleBlankTagDetected(const AppMessage& msg) {
     Serial.printf("EVENT: BlankTagDetected - spool_id=%s\n",
         msg.payload.blankTag.spool_id);
 #ifndef NATIVE_TEST
+    // Spoolman links a new tag by listening to the paired reader (#402)
+    if (SpoolmanManager::getInstance().isConfigured()) {
+        SpoolmanManager::getInstance().reportScan(msg.payload.blankTag.spool_id, nullptr);
+    }
+#endif
+#ifndef NATIVE_TEST
     if (ConfigurationManager::getInstance().isLedEnabled()) {
         // Flash error: target will be restored by LED task after animation completes
         ledManager.showOff();
