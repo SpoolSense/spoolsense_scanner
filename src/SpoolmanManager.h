@@ -189,7 +189,10 @@ private:
     bool syncSpool(const SpoolmanSyncRequest& req, int& resolvedSpoolmanId);
     bool lookupSpoolByUid(const char* uid, SpoolDetails& outDetails);
     // Bounded single-spool GET filling SpoolCore. Returns false on HTTP/parse failure.
-    bool fetchSpoolCore(int32_t spoolId, SpoolCore& out);
+    // With tagKey set, also copies that tag's stored format into tagFormat
+    // ("" when the spool has no such tag or the format is not a safe token).
+    bool fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char* tagKey = nullptr,
+                        char* tagFormat = nullptr, size_t tagFormatSize = 0);
     static bool spoolUsableForUid(const SpoolCore& core, const char* uid);
     // Tier-1 match over the streamed spool list. Returns id >= 0, -1 not found,
     // -2 lookup failed; source reports which tier matched.

@@ -1870,7 +1870,9 @@ int SpoolmanManager::findVendorNoLock(const char* name, char* outName, size_t ou
     return streamFindVendorByName(name, outName, outNameSize);
 }
 
-bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out) {
+bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out, const char* tagKey, char* tagFormat,
+                                     size_t tagFormatSize) {
+    if (tagFormat != nullptr && tagFormatSize > 0) tagFormat[0] = '\0';
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/spool/%ld", (long)spoolId);
     String resp;
@@ -1893,6 +1895,11 @@ bool SpoolmanManager::fetchSpoolCore(int32_t spoolId, SpoolCore& out) {
     out.userLinked = (strstr(link, "user") != nullptr);
     JsonArrayConst tags = doc["tags"].as<JsonArrayConst>();
     out.nativeTagCount = tags.isNull() ? 0 : (tags.size() > 255 ? 255 : (uint8_t)tags.size());
+    if (tagKey != nullptr && tagFormat != nullptr && !tags.isNull()) {
+        for (JsonObjectConst tag : tags) {
+            if (storedTagFormatFor(tagKey, tag["uid"] | "", tag["format"] | "", tagFormat, tagFormatSize)) break;
+        }
+    }
     const char* nfc = doc["extra"]["nfc_id"] | "";
     strncpy(out.nfcId, nfc, sizeof(out.nfcId) - 1);
     out.nfcId[sizeof(out.nfcId) - 1] = '\0';
@@ -1961,9 +1968,9 @@ SpoolmanManager::NativeTagResult SpoolmanManager::linkNativeTagNoLock(int32_t sp
             snprintf(path, sizeof(path), "/api/v1/spool/%ld/tag/%s", (long)spool, k);
             return httpTagRequest("DELETE", path, nullptr, nullptr, 0);
         },
-        [this](int32_t spool) {
+        [this](int32_t spool, const char* k, char* fmt, size_t fmtSize) {
             SpoolCore core;
-            if (!fetchSpoolCore(spool, core)) return -1;
+            if (!fetchSpoolCore(spool, core, k, fmt, fmtSize)) return -1;
             return core.archived ? 1 : 0;
         },
         t);

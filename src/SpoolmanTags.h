@@ -281,6 +281,27 @@ inline const char* nativeTagFormat(const char* tagFormat) {
     return nullptr;
 }
 
+constexpr size_t NATIVE_TAG_FORMAT_BUF = 33;  // Spoolman tag format maxLength 32
+
+// Copies the stored format of a tag row into out when the row's uid is `key`
+// (already normalized) and the format is 1..outSize-1 chars of [a-z0-9_-].
+// Anything else leaves out untouched and returns false: never a cut format.
+inline bool storedTagFormatFor(const char* key, const char* rowUid, const char* rowFormat,
+                               char* out, size_t outSize) {
+    if (key == nullptr || rowFormat == nullptr || out == nullptr || outSize == 0) return false;
+    char norm[SPOOLMAN_UID_BUF];
+    if (!spoolmanNormalizeUid(rowUid, norm, sizeof(norm)) || strcmp(norm, key) != 0) return false;
+    size_t n = 0;
+    for (; rowFormat[n] != '\0'; ++n) {
+        char c = rowFormat[n];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok || n + 1 >= outSize) return false;
+    }
+    if (n == 0) return false;
+    memcpy(out, rowFormat, n + 1);
+    return true;
+}
+
 // nfcIdTruncated: the stored nfc_id did not fit the caller's buffer. What is
 // left of it may read as blank or as this tag, so it counts as another tag's.
 inline bool spoolCandidateUsable(bool archived, const char* nfcIdRaw, uint8_t nativeTagCount,

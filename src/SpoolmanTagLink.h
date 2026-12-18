@@ -22,20 +22,33 @@ inline bool parseTagConflictBody(const char* body, int32_t& spoolId, int32_t& fi
     return readTagConflict(reader, spoolId, filamentId);
 }
 
+// The tag POST body; a null format is left out. False when it does not fit.
+inline bool nativeTagBody(char* body, size_t size, const char* key, const char* format) {
+    const int n = format != nullptr
+        ? snprintf(body, size, "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format)
+        : snprintf(body, size, "{\"uid\":\"%s\"}", key);
+    return n >= 0 && static_cast<size_t>(n) < size;
+}
+
 // Links the native tag `key` (already normalized) to spoolId. A null format
-// is left out of the POST. Callables:
+// is left out of the POST. Spoolman deletes the tag row on unlink, so a move
+// re-sends the holder's stored format (the caller's known format wins) and a
+// restore re-sends the holder's. Callables:
 //   support()                            -> NativeTagSupport; No skips, Unknown
 //                                           returns NotChecked, both without a request
 //   post(spool, body, conflict, size)    -> HTTP code; fills conflict on 409
 //   del(spool, key)                      -> HTTP code
-//   archived(spool)                      -> 1 archived, 0 active, -1 unknown
+//   state(spool, key, fmt, fmtSize)      -> 1 archived, 0 active, -1 unknown; when
+//                                           fmt is set, fills it with the stored
+//                                           format of tag `key` on that spool, or
+//                                           leaves it "" when unknown
 // Failed means the tag is not on spoolId and the caller must report it, so it
 // is retried. A move that fails after the unlink puts the tag back on its
 // holder; only if that also fails is the tag left on no spool (trace says so).
-template <typename Support, typename Post, typename Del, typename Archived>
+template <typename Support, typename Post, typename Del, typename State>
 NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* format,
                               bool allowMoveFromActive, Support support, Post post, Del del,
-                              Archived archived, NativeTagTrace& t) {
+                              State state, NativeTagTrace& t) {
     t = NativeTagTrace();
     if (spoolId <= 0) return NativeTagResult::Skipped;
     switch (support()) {
@@ -46,17 +59,14 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
 
     // Spoolman links a tag to an archived spool too, and that spool never
     // matches a scan. Checked before the holder is touched.
-    int targetArchived = archived(spoolId);
+    int targetArchived = state(spoolId, key, nullptr, 0);
     if (targetArchived != 0) {
         t.step = targetArchived > 0 ? "target archived" : "target state unknown";
         return NativeTagResult::Failed;
     }
 
     char body[128];
-    const int bodyLen = format != nullptr
-        ? snprintf(body, sizeof(body), "{\"uid\":\"%s\",\"format\":\"%s\"}", key, format)
-        : snprintf(body, sizeof(body), "{\"uid\":\"%s\"}", key);
-    if (bodyLen < 0 || static_cast<size_t>(bodyLen) >= sizeof(body)) {
+    if (!nativeTagBody(body, sizeof(body), key, format)) {
         t.step = "body too long";
         return NativeTagResult::Failed;
     }
@@ -72,7 +82,10 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
         return NativeTagResult::Failed;
     }
     int holderArchived = -1;
-    if (t.holderSpool > 0 && t.holderSpool != spoolId) holderArchived = archived(t.holderSpool);
+    char holderFormat[NATIVE_TAG_FORMAT_BUF] = "";
+    if (t.holderSpool > 0 && t.holderSpool != spoolId) {
+        holderArchived = state(t.holderSpool, key, holderFormat, sizeof(holderFormat));
+    }
 
     switch (tagConflictAction(t.holderSpool, t.holderFilament, holderArchived, allowMoveFromActive, spoolId)) {
         case TagConflictAction::AlreadyOurs:
@@ -89,6 +102,8 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
     }
 
     const int32_t holder = t.holderSpool;
+    const char* storedFormat = holderFormat[0] != '\0' ? holderFormat : nullptr;
+    const char* moveFormat = format != nullptr ? format : storedFormat;
     // The spool a 409 names, or -1.
     auto heldBy = [&](int code) {
         int32_t sp = -1, fil = -1;
@@ -99,10 +114,17 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
     // -1 when none is known. A 409 naming the holder means it never left; one
     // naming the target means a move whose reply was lost did land.
     auto restore = [&]() {
+        if (!nativeTagBody(body, sizeof(body), key, storedFormat)) return (int32_t)-1;
         conflict[0] = '\0';
         int code = post(holder, body, conflict, sizeof(conflict));
         return tagLinkStatusOk(code) ? holder : heldBy(code);
     };
+
+    // Built before the unlink, so a body that does not fit touches nothing
+    if (!nativeTagBody(body, sizeof(body), key, moveFormat)) {
+        t.step = "body too long";
+        return NativeTagResult::Failed;
+    }
 
     t.step = "unlink";
     t.code = del(holder, key);
