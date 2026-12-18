@@ -24,6 +24,10 @@
 #include "HardwareNFCConnectionRC522.h"
 #include "BoardPins.h"
 #include "FirmwareBuildInfo.h"
+#ifdef SPOOLSENSE_BAMBU
+#include "BambuLink.h"
+#include "BambuManager.h"
+#endif
 #include <Wire.h>
 
 // main.cpp — ESP32 firmware entry point and hardware init. Manages WiFi, AP mode, NTP, display/LED/
@@ -430,6 +434,24 @@ void setup() {
       Serial.println("Setup: Spoolman sync task not running - Spoolman disabled this boot");
     }
 
+#ifdef SPOOLSENSE_BAMBU
+    if (config.isBambuEnabled()) {
+      BambuLink& bambu = BambuLink::getInstance();
+      // The link works without the manager; the page reports either failure.
+      bool bambuStarted =
+          bambu.begin(config.getBambuHost(), config.getBambuSerial(), config.getBambuAccessCode());
+      if (bambuStarted && !BambuManager::getInstance().begin(config.getBambuSerial())) {
+        Serial.println("Setup: Bambu print tracking not running this boot");
+      }
+      if (bambuStarted) bambuStarted = bambu.startTask();
+      if (!bambuStarted) {
+        Serial.println("Setup: Bambu printer link not running this boot");
+      }
+    } else {
+      Serial.println("Setup: Bambu printer link is off or not set up (see /bambu)");
+    }
+#endif
+
     Serial.printf("Setup: HA config before startTask: enabled=%s host='%s' host_len=%u port=%u user_set=%s\n",
                   config.getHAEnabled() ? "true" : "false",
                   config.getHAMqttHost(),
@@ -460,6 +482,11 @@ void setup() {
   } else if (tftTaskStarted) {
     if (tftManagerPtr && !config.isBambuDashboardEnabled()) {
       tftManagerPtr->showReady();
+#ifdef SPOOLSENSE_BAMBU
+      // The printer may have reported before this point; the ready screen
+      // just drawn would then hide the printer view until the next change.
+      BambuManager::getInstance().refreshScreen();
+#endif
     } else if (tftManagerPtr && config.isBambuDashboardEnabled()) {
       // Show cached dashboard or AMS Ready after full boot (TFT task is running)
       const TrayDashboardState& cached = ApplicationManager::getInstance().getTrayDashboardState();

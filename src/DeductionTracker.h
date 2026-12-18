@@ -198,6 +198,16 @@ public:
         return s.state == State::Free && s.uid[0] == '\0';
     }
 
+    // The uids of the claims in flight, at most `capacity`; returns how many.
+    // The pointers stay good until the next call that changes the tracker.
+    size_t activeUids(const char** out, size_t capacity) const {
+        size_t n = 0;
+        for (size_t i = 0; i < CAPACITY && n < capacity; i++) {
+            if (slots_[i].state != State::Free) out[n++] = slots_[i].uid;
+        }
+        return n;
+    }
+
     size_t activeCount() const {
         size_t n = 0;
         for (size_t i = 0; i < CAPACITY; i++) {

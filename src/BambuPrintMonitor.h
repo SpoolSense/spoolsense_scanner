@@ -36,7 +36,17 @@
 //   - the layer number that was showing before the print was RUNNING is not
 //     believed until it moves (so a print whose first layer has the number
 //     the one before ended on reports that layer one layer late);
+//   - a job's layer never goes back: a lower layer_num than the job's layer
+//     is ignored, so every cut made at a layer (bookings, tray switches,
+//     spool changes) sits at or after the rows already booked;
 //   - subtask_name in a status report is never used.
+// A job also ends when a status report names another task than its
+// project_file did (task_id, when both carry one that is not 0): the printer
+// is on another print, as after a reconnect that missed a cancel and a print
+// started without the scanner. The job is stopped at the last layer seen for
+// it, the report counts for no job, and the other print is untracked. A job
+// not yet seen busy ignores another task's report that is not busy either:
+// that is the print before it, repeated after project_file.
 // A print that was already under way when the monitor started has no job: it
 // raises no job or layer events and runningWithoutJob() says so.
 //
@@ -53,6 +63,10 @@
 // nothing about presence, and the first bits a tray gets only correct it, with
 // no event. Until then, and for good on a unit BambuTray does not know or a
 // printer that never sends the bits, present follows loaded.
+// presenceKnown says whether a report has said anything about presence yet:
+// the bits, a tray_type, or a bare slot. A slot listed with only, say, its
+// remaining filament has not, and its present is no more than a default
+// until one does; that first word is recorded, not announced.
 //
 // The first report that shows a slot or a source only records it; events are
 // for changes. A field missing from a report keeps its last value, since
@@ -65,6 +79,10 @@
 // fields were all rejected is not bare and leaves the tray as it was. A spool that
 // the bits alone take out takes its description with it: SpoolRemoved, then
 // TrayChanged if it was described.
+//
+// Within one report the trays and the source come before the state and the
+// layer, so their events cannot read the report's state or layer from the
+// events that follow: printingNow() and layerNow() already count them.
 //
 // What an event points to is borrowed. `job` and `tray` point into the
 // monitor, which changes them as soon as the callback returns: a JobStopped
@@ -80,6 +98,7 @@ struct BambuTrayState {
     BambuSlot slot;
     bool present;       // a spool is in the slot
     bool presentByBit;  // present comes from tray_exist_bits, not from the type
+    bool presenceKnown; // a report said whether the slot holds a spool
     bool loaded;        // the slot is described: its type is known
     bool hasColor;
     int8_t flatIndex;   // the slot's bit in tray_exist_bits, -1 when BambuTray does not know the unit
@@ -90,6 +109,7 @@ struct BambuTrayState {
 struct BambuJob {
     BambuProject project;
     char subtaskName[BambuReport::SUBTASK_NAME_MAX];
+    char taskId[BambuReport::TASK_ID_MAX];  // empty when project_file had none
 };
 
 enum class BambuPrintEventType : uint8_t {
@@ -105,6 +125,9 @@ struct BambuPrintEvent {
     // Tray and spool events: the tray. ActiveSourceChanged: the new source,
     // not valid when nothing is loaded or BambuTray does not know the unit.
     BambuSlot slot;
+    // ActiveSourceChanged: the last known tray that fed before, skipping
+    // "nothing loaded"; not valid when there was none.
+    BambuSlot from;
     uint32_t sourceId;           // ActiveSourceChanged: the printer's own number
     // Borrowed, good only until the callback returns.
     const BambuJob* job;         // job and layer events: the job the event is about
@@ -124,11 +147,14 @@ public:
         phase_ = Phase::None;
         state_ = BambuGcodeState::Unknown;
         jobLayer_ = 0;
+        layerNow_ = 0;
+        printingNow_ = false;
         shownLayer_ = NO_LAYER;
         totalLayers_ = 0;
         percent_ = 0;
         sourceKnown_ = false;
         sourceId_ = 0;
+        lastFed_ = BambuTray::none();
         trayCount_ = 0;
         traysDropped_ = false;
         hasJob_ = false;
@@ -140,6 +166,9 @@ public:
         if (!report.usable()) return false;
         const bool projectFile = report.hasCommand && report.command == BambuCommand::ProjectFile;
         if (projectFile && report.hasResult && isSuccess(report.result)) startJob(report);
+        if (!projectFile) endIfOtherTask(report);
+        printingNow_ = printingAfter(report);
+        layerNow_ = layerAfter(report);
         updateTrays(report);
         updateSource(report);
         if (report.hasTotalLayers) totalLayers_ = report.totalLayers;
@@ -162,6 +191,14 @@ public:
     BambuGcodeState state() const { return state_; }
     // The last layer of the current job that raised LayerChanged, 0 before the first.
     int32_t jobLayer() const { return jobLayer_; }
+    // jobLayer() as it is once the report being applied is through: inside a
+    // callback it already counts that report's layer_num. Equal to jobLayer()
+    // outside update().
+    int32_t layerNow() const { return layerNow_; }
+    // The current job is running or paused once the report being applied is
+    // through, by the same rule: a report that turns a pending job busy
+    // counts already for its own tray and source events.
+    bool printingNow() const { return printingNow_; }
     // As last reported; between two prints these still describe the print before.
     int32_t totalLayers() const { return totalLayers_; }
     int32_t percent() const { return percent_; }
@@ -186,12 +223,15 @@ private:
     Phase phase_;
     BambuGcodeState state_;
     int32_t jobLayer_;
+    int32_t layerNow_;
+    bool printingNow_;
     int32_t shownLayer_;  // layer_num as last reported, whatever print it belongs to
     int32_t totalLayers_;
     int32_t percent_;
 
     bool sourceKnown_;
     uint32_t sourceId_;
+    BambuSlot lastFed_;  // the last source that was a known tray
 
     size_t trayCount_;
     bool traysDropped_;
@@ -229,6 +269,7 @@ private:
         } else if (type == BambuPrintEventType::ActiveSourceChanged) {
             event.sourceId = sourceId_;
             event.slot = BambuTray::fromSourceId(sourceId_);
+            event.from = lastFed_;
         } else {
             event.job = &job_;
         }
@@ -243,10 +284,26 @@ private:
         job_.project = report.project;
         memset(job_.subtaskName, 0, sizeof(job_.subtaskName));
         if (report.hasSubtaskName) memcpy(job_.subtaskName, report.subtaskName, sizeof(job_.subtaskName));
+        memset(job_.taskId, 0, sizeof(job_.taskId));
+        if (report.hasTaskId) memcpy(job_.taskId, report.taskId, sizeof(job_.taskId));
         hasJob_ = true;
         phase_ = Phase::Pending;
         jobLayer_ = 0;
+        layerNow_ = 0;
+        printingNow_ = false;
         emit(BambuPrintEventType::JobStarted);
+    }
+
+    // "0" is what a print without a cloud task may carry: it names nothing.
+    static bool namesTask(const char* id) { return id[0] != '\0' && strcmp(id, "0") != 0; }
+
+    void endIfOtherTask(const BambuReport& report) {
+        if (phase_ == Phase::None || !report.hasTaskId || !namesTask(report.taskId) || !namesTask(job_.taskId)) return;
+        if (strcmp(report.taskId, job_.taskId) == 0) return;
+        const bool busy = report.hasGcodeState && isBusy(report.gcodeState);
+        if (phase_ == Phase::Pending && !busy) return;
+        phase_ = Phase::None;
+        emit(BambuPrintEventType::JobStopped, jobLayer_);
     }
 
     // The bits cover every slot, also those this report does not list, so
@@ -261,7 +318,7 @@ private:
         for (size_t i = 0; i < trayCount_; i++) {
             BambuTrayState* tray = &trays_[i];
             const BambuTrayState before = *tray;
-            if (!updatePresence(report, tray, true)) continue;
+            if (!updatePresence(report, tray, true, false)) continue;
             if (!tray->present) forget(tray);
             emitPresence(tray);
             if (differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
@@ -277,13 +334,16 @@ private:
     }
 
     // True when presence changed and that is news: the caller emits it.
-    static bool updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce) {
+    // `said` is true when the slot itself said whether it is empty.
+    static bool updatePresence(const BambuReport& report, BambuTrayState* tray, bool announce, bool said) {
         const bool byBit = hasBit(report, *tray);
         if (!byBit && tray->presentByBit) return false;
         const bool present = byBit ? report.spoolPresent(tray->flatIndex) : tray->loaded;
-        const bool news = announce && present != tray->present && byBit == tray->presentByBit;
+        const bool news =
+            announce && tray->presenceKnown && present != tray->present && byBit == tray->presentByBit;
         tray->present = present;
         tray->presentByBit = byBit;
+        if (byBit || said) tray->presenceKnown = true;
         return news;
     }
 
@@ -314,7 +374,7 @@ private:
         }
         const BambuTrayState before = *tray;
         describe(report, tray, seen);
-        if (updatePresence(report, tray, known)) emitPresence(tray);
+        if (updatePresence(report, tray, known, seen.hasType || seen.bare())) emitPresence(tray);
         if (known && differs(before, *tray)) emit(BambuPrintEventType::TrayChanged, 0, tray);
     }
 
@@ -370,6 +430,8 @@ private:
         sourceKnown_ = true;
         sourceId_ = report.sourceId;
         if (changed) emit(BambuPrintEventType::ActiveSourceChanged);
+        const BambuSlot now = BambuTray::fromSourceId(sourceId_);
+        if (now.valid) lastFed_ = now;
     }
 
     void updateState(const BambuReport& report) {
@@ -383,19 +445,35 @@ private:
         else emit(BambuPrintEventType::JobStopped, jobLayer_);
     }
 
-    // A layer number is news only when it differs from the one reported just
-    // before. Until layer_num moves it may still be the last layer of the
-    // print before, and believing that would book that many layers on the new
-    // job.
-    void updateLayer(const BambuReport& report) {
-        if (!report.hasLayerNum) return;
-        const int32_t before = shownLayer_;
+    // After this report's state the job is active (a pending one turns
+    // active on a busy state in this report) and running or paused.
+    bool printingAfter(const BambuReport& report) const {
+        const bool newState = report.hasGcodeState && report.gcodeState != BambuGcodeState::Unknown;
+        const BambuGcodeState state = newState ? report.gcodeState : state_;
+        const bool active = phase_ == Phase::Active || (phase_ == Phase::Pending && newState && isBusy(state));
+        return active && isPrinting(state);
+    }
+
+    // The job's layer once this report is through, counted only while the job
+    // prints (printingNow_ is already this report's). A layer number is news
+    // only when it differs from the one reported just before. Until layer_num
+    // moves it may still be the last layer of the print before, and believing
+    // that would book that many layers on the new job. A lower number than
+    // the job's layer is not news either: the rows below the job's layer may
+    // be booked already, and a cut below them would split grams one way when
+    // the usage table came early and another way when it came late.
+    int32_t layerAfter(const BambuReport& report) const {
+        if (!report.hasLayerNum || !printingNow_) return jobLayer_;
         const int32_t layer = report.layerNum;
-        shownLayer_ = layer;
-        if (phase_ != Phase::Active || !isPrinting(state_)) return;
-        if (layer == before || layer < 1 || layer == jobLayer_) return;
-        jobLayer_ = layer;
-        emit(BambuPrintEventType::LayerChanged, layer);
+        if (layer == shownLayer_ || layer < 1 || layer <= jobLayer_) return jobLayer_;
+        return layer;
+    }
+
+    void updateLayer(const BambuReport& report) {
+        if (report.hasLayerNum) shownLayer_ = report.layerNum;
+        if (layerNow_ == jobLayer_) return;
+        jobLayer_ = layerNow_;
+        emit(BambuPrintEventType::LayerChanged, jobLayer_);
     }
 };
 

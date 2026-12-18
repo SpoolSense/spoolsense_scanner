@@ -18,9 +18,11 @@
 #endif
 #include <cmath>
 #include "SpoolCacheJson.h"
+#include "SpoolmanWeight.h"
 #include "openprinttag_lib.h"
 #include "LogBuffer.h"
 #include "WebServerManager.h"
+#include "DeductionManager.h"
 
 using namespace io;
 using namespace json;
@@ -1239,6 +1241,10 @@ bool SpoolmanManager::getSpoolDetails(int32_t spoolmanId, SpoolDetails& outDetai
 
     outDetails.spoolman_id = doc["id"] | -1;
     float usedWeight = doc["used_weight"] | 0.0f;
+    // Spoolman leaves remaining_weight out when no weight is known for the
+    // spool; the 1000 g fallback below is then not a measurement. Only a
+    // number counts as a weight.
+    outDetails.weight_known = doc["remaining_weight"].is<float>();
     outDetails.remaining_weight_g = doc["remaining_weight"] | 0.0f;
     outDetails.initial_weight_g = doc["initial_weight"] | 0.0f;
 
@@ -1272,10 +1278,8 @@ bool SpoolmanManager::getSpoolDetails(int32_t spoolmanId, SpoolDetails& outDetai
     }
 
     if (outDetails.initial_weight_g == 0.0f) outDetails.initial_weight_g = 1000.0f;
-    if (outDetails.remaining_weight_g == 0.0f) {
-        float calculated = outDetails.initial_weight_g - usedWeight;
-        outDetails.remaining_weight_g = calculated > 0.0f ? calculated : 0.0f;
-    }
+    outDetails.remaining_weight_g = spoolmanRemainingGrams(outDetails.weight_known, outDetails.remaining_weight_g,
+                                                           outDetails.initial_weight_g, usedWeight);
 
     bool hasId = outDetails.spoolman_id > 0;
     bool hasMaterial = outDetails.material_type[0] != '\0';
@@ -1500,12 +1504,23 @@ void SpoolmanManager::taskFunc(void* param) {
 
 void SpoolmanManager::processSyncRequest(const SpoolmanSyncRequest& req, AppMessage& msg) {
     if (req.lookup_only) {
+        if (req.apply_pending) {
+            // A UID-only tag has nowhere else to take grams that waited in
+            // NVS for Spoolman. Booked before the lookup, so the weight it
+            // reads already counts them. Runs with no lock held.
+            const float applied = DeductionManager::getInstance().applyViaSpoolmanIfPending(req.spool_id);
+            if (applied > 0.0f) {
+                LogBuffer::getInstance().logPrintf("Spoolman: booked %.1fg that waited for %s\n", applied,
+                                                   req.spool_id);
+            }
+        }
         Serial.printf("SpoolmanManager: lookup %s\n", req.spool_id);
         SpoolDetails details = {};
         bool found = lookupSpoolByUid(req.spool_id, details);
         msg.payload.spoolmanSynced.success = found;
         msg.payload.spoolmanSynced.spoolman_id = found ? details.spoolman_id : -1;
         msg.payload.spoolmanSynced.kg_remaining = found ? details.remaining_weight_g / 1000.0f : 0.0f;
+        msg.payload.spoolmanSynced.weight_known = found && details.weight_known;
         msg.payload.spoolmanSynced.initial_weight_g = found ? details.initial_weight_g : 0.0f;
         strncpy(msg.payload.spoolmanSynced.material_name,
                 found ? details.material_type : "",
@@ -2074,6 +2089,12 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         Serial.println("SpoolmanManager: deduct mutex timeout");
         return 0.0f;
     }
+    if (WebServerManager::getInstance().otaExclusive()) {
+        // OTA may have started while this call waited on the mutex.
+        xSemaphoreGive(httpMutex_);
+        Serial.println("SpoolmanManager: deduct deferred (OTA)");
+        return 0.0f;
+    }
 
     SpoolResolution r = resolveSpoolByUidNoLock(uid);
     if (r.spoolId < 0) {
@@ -2105,9 +2126,10 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
 
-    if (doc["remaining_weight"].isNull()) {
-        // Absent/null is NOT an empty spool — `| 0.0f` would read it as 0 and the
-        // 0 g shortcut below would claim success, silently discarding the usage.
+    if (!doc["remaining_weight"].is<float>()) {
+        // Absent, null or not a number is NOT an empty spool — `| 0.0f` would read
+        // it as 0 and the 0 g shortcut below would claim success, silently
+        // discarding the usage.
         Serial.printf("SpoolmanManager: spool %d has no remaining_weight — cannot deduct, keeping pending\n", spoolId);
         xSemaphoreGive(httpMutex_);
         return 0.0f;

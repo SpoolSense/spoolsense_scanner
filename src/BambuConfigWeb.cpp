@@ -14,6 +14,9 @@
 #include "gen/WebAssetsGz.h"
 #include "BambuConfigRequest.h"
 #include "BambuConfigRules.h"
+#include "BambuLink.h"
+#include "BambuLinkStatus.h"
+#include "BambuManager.h"
 #include "ConfigurationManager.h"
 #include "DiagnosticsManager.h"
 #include "NFCManager.h"
@@ -186,6 +189,101 @@ void WebServerManager::handleApiGetBambuConfig() {
 
     String body;
     serializeJson(doc, body);
+    _server.send(200, "application/json", body);
+}
+
+void WebServerManager::handleApiGetBambuStatus() {
+    const BambuLink::Stats stats = BambuLink::getInstance().stats();
+    const uint32_t now = millis();
+    BambuLinkStatus::Input in = {};
+    in.enabled = ConfigurationManager::getInstance().isBambuEnabled();
+    in.linkStartFailed = BambuLink::getInstance().startFailed();
+    in.trackingStartFailed = BambuManager::getInstance().startFailed();
+    in.connected = stats.connected;
+    in.mqttState = stats.mqttState;
+    in.connects = stats.connects;
+    in.failures = stats.failures;
+    in.messages = stats.messages;
+    in.msSinceConnect = now - stats.connectedAtMs;
+    in.msSinceLastMessage = now - stats.lastMessageMs;
+    const BambuLinkStatus::View view = BambuLinkStatus::describe(in);
+
+    JsonDocument doc;
+    doc["level"] = BambuLinkStatus::levelName(view.level);
+    doc["text"] = view.text;
+    doc["connected"] = stats.connected;
+    doc["messages"] = stats.messages;
+
+    static const char* const PHASES[] = {"idle", "fetching", "tracking", "no_table", "done"};
+    // About 1 KB and 2 KB: off the web server's stack. One call, so the grams
+    // and the active tray come from the same moment.
+    static BambuManager::Snapshot job;
+    static BambuManager::TrayView views[BambuScreenState::MAX_TRAYS];
+    BambuManager::StagedView stagedSpool;
+    const size_t viewCount =
+        BambuManager::getInstance().status(job, views, BambuScreenState::MAX_TRAYS, &stagedSpool);
+    JsonObject print = doc["print"].to<JsonObject>();
+    print["phase"] = PHASES[static_cast<uint8_t>(job.phase)];
+    print["untracked"] = job.printRunningUntracked;
+    print["name"] = job.name;
+    print["layer"] = job.layer;
+    print["total_layers"] = job.totalLayers;
+    print["unmapped_g"] = job.unmappedGrams;
+    if (job.error[0]) print["error"] = job.error;
+    JsonArray trays = print["trays"].to<JsonArray>();
+    for (size_t i = 0; i < job.trayCount; i++) {
+        JsonObject tray = trays.add<JsonObject>();
+        tray["ams"] = job.trays[i].slot.ams;
+        tray["slot"] = job.trays[i].slot.slot + 1;
+        tray["grams"] = job.trays[i].grams;
+    }
+
+    doc["trays_omitted"] = job.traysOmitted;
+    if (stagedSpool.staged) {
+        JsonObject staged = doc["staged"].to<JsonObject>();
+        staged["uid"] = stagedSpool.uid;
+        staged["type"] = stagedSpool.type;
+        staged["seconds_left"] = stagedSpool.secondsLeft;
+    } else {
+        doc["staged"] = nullptr;
+    }
+    JsonArray printerTrays = doc["printer_trays"].to<JsonArray>();
+    for (size_t i = 0; i < viewCount; i++) {
+        const BambuScreenTray& seen = views[i].tray;
+        JsonObject tray = printerTrays.add<JsonObject>();
+        tray["ams"] = seen.ams;
+        tray["slot"] = seen.slot + 1;
+        tray["present"] = seen.present;
+        tray["type"] = seen.type;
+        char color[7] = "";
+        if (seen.hasColor) snprintf(color, sizeof(color), "%02X%02X%02X", seen.color[0], seen.color[1], seen.color[2]);
+        tray["color"] = color;
+        tray["active"] = seen.active;
+        tray["uid"] = views[i].uid;
+        tray["spoolman_id"] = views[i].spoolmanId;
+        tray["grams_left"] = seen.gramsLeft;
+        tray["spool_type"] = seen.spoolType;
+        char spoolColor[7] = "";
+        if (seen.spoolHasColor) {
+            snprintf(spoolColor, sizeof(spoolColor), "%02X%02X%02X", seen.spoolColor[0], seen.spoolColor[1],
+                     seen.spoolColor[2]);
+        }
+        tray["spool_color"] = spoolColor;
+        JsonArray mismatch = tray["mismatch"].to<JsonArray>();
+        if (seen.materialMismatch) mismatch.add("material");
+        if (seen.colorMismatch) mismatch.add("color");
+    }
+
+    // A document cut short by a failed allocation would show missing trays
+    // as the printer's real state. The String writer counts bytes it could
+    // not append, so the body itself is measured.
+    const size_t expected = measureJson(doc);
+    String body;
+    serializeJson(doc, body);
+    if (doc.overflowed() || expected == 0 || body.length() != expected) {
+        sendError(500, "The printer status did not fit in memory. Try again.");
+        return;
+    }
     _server.send(200, "application/json", body);
 }
 

@@ -6,6 +6,7 @@
 
 #include "NFCTypes.h"
 #include "DeductionTracker.h"
+#include "DeductionHoldBack.h"
 #include "DeductionPolicy.h"
 
 // FreeRTOS headers expose the static-semaphore API to production builds only;
@@ -38,7 +39,8 @@ public:
     bool begin();
 
     // Accumulate a deduction for a UID. Adds to any existing pending amount.
-    void storePending(const char* uid, float grams);
+    // False when nothing was stored: the caller still holds the grams.
+    bool storePending(const char* uid, float grams);
 
     // Apply pending deduction to the tag currently presented. Claims the
     // pending snapshot, enqueues the appropriate write, and leaves NVS intact
@@ -74,13 +76,17 @@ private:
 
     // NVS helpers — private so no caller can bypass claim/settlement.
     float readPendingLocked(const char* uid);
-    void writePendingLocked(const char* uid, float grams);  // grams <= 0 removes key
-    void clearPendingLocked(const char* uid);
+    // Saves the true total of every held-back key it can and frees its place.
+    void persistHeldBackLocked();
 
-    // Subtract the settled snapshot from the LATEST NVS total (which may have
+    // Take the settled snapshot off the LATEST true total (which may have
     // grown while the write was in flight); remove the key only when nothing
     // remains.
     void settleSnapshotLocked(const char* uid, float snapshot);
+
+    // An apply for this uid could be held back if NVS refused its
+    // settlement, counting every claim still in flight (DeductionHoldBack).
+    bool canHoldBack(const char* uid);
 
     // Read-modify-write NVS settlement with UNBOUNDED mutex wait. Used only
     // on lossless paths (definitive write result, post-Spoolman settle).
@@ -116,4 +122,5 @@ private:
 #endif
     SemaphoreHandle_t mutex_ = nullptr;
     DeductionTracker tracker_;
+    DeductionHoldBack holdBack_;  // under mutex_
 };

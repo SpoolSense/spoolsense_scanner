@@ -20,9 +20,9 @@ FWB_VARIANTS = test_firmware_build test_firmware_build_xiao test_firmware_build_
 # parser is skipped and says so.
 ARDUINOJSON_SRC ?= $(firstword $(wildcard ../../.pio/libdeps/*/ArduinoJson/src))
 
-.PHONY: all clean test test_deduction_manager_compile test_bambu_config_request
+.PHONY: all clean test test_deduction_manager_compile test_bambu_config_request bambu_screen_preview
 
-all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_config_rules
+all: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_config_rules test_bambu_inflate test_bambu_zip test_bambu_download_rules test_bambu_link_status test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_tray_links test_bambu_link_store test_bambu_spool_shares test_bambu_print_follow test_bambu_spool_notes test_bambu_match $(FWB_VARIANTS) test_bambu_screen_layout test_spoolman_weight test_deduction_hold_back test_bambu_frame_loss
 
 openprinttag_lib.o: ../../lib/openprinttag/openprinttag_lib.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -72,6 +72,15 @@ test_cc_sizing: test_cc_sizing.cpp ../../src/NFCTypes.h
 test_spool_cache: test_spool_cache.cpp ../../src/SpoolCacheJson.h
 	$(CXX) $(CXXFLAGS) -o $@ test_spool_cache.cpp
 
+test_spoolman_weight: test_spoolman_weight.cpp ../../src/SpoolmanWeight.h
+	$(CXX) $(CXXFLAGS) -o $@ test_spoolman_weight.cpp
+
+test_deduction_hold_back: test_deduction_hold_back.cpp ../../src/DeductionHoldBack.h ../../src/DeductionTracker.h
+	$(CXX) $(CXXFLAGS) -o $@ test_deduction_hold_back.cpp
+
+test_bambu_frame_loss: test_bambu_frame_loss.cpp ../../src/BambuFrameLoss.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_frame_loss.cpp
+
 test_opentag3d_runner: test_opentag3d_runner.c $(OT3D_OBJS)
 	$(CC) $(CFLAGS) -I../../lib/opentag3d -o $@ test_opentag3d_runner.c $(OT3D_OBJS)
 
@@ -115,14 +124,23 @@ test_bambu_gcode_usage: test_bambu_gcode_usage.cpp ../../src/BambuGcodeUsage.h
 test_bambu_tray: test_bambu_tray.cpp ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_tray.cpp
 
-test_bambu_usage_tracker: test_bambu_usage_tracker.cpp ../../src/BambuUsageTracker.h ../../src/BambuGcodeUsage.h ../../src/BambuTray.h
+test_bambu_usage_tracker: test_bambu_usage_tracker.cpp ../../src/BambuUsageTracker.h ../../src/BambuFeedSwaps.h ../../src/BambuGcodeUsage.h ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_usage_tracker.cpp
+
+test_bambu_config_rules: test_bambu_config_rules.cpp ../../src/BambuConfigRules.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_config_rules.cpp
+
+test_bambu_link_status: test_bambu_link_status.cpp ../../src/BambuLinkStatus.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_link_status.cpp
 
 test_bambu_inflate: test_bambu_inflate.cpp bambu_inflate_vectors.h ../../src/BambuInflate.h ../../src/BambuCrc32.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_inflate.cpp
 
 test_bambu_zip: test_bambu_zip.cpp bambu_zip_vectors.h ../../src/BambuZip.h ../../src/BambuInflate.h ../../src/BambuCrc32.h ../../src/BambuGcodeUsage.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_zip.cpp
+
+test_bambu_download_rules: test_bambu_download_rules.cpp ../../src/BambuDownloadRules.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_download_rules.cpp
 
 test_bambu_json_scan: test_bambu_json_scan.cpp ../../src/BambuJsonScan.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_json_scan.cpp
@@ -133,9 +151,6 @@ test_bambu_report: test_bambu_report.cpp ../../src/BambuReport.h ../../src/Bambu
 test_bambu_print_monitor: test_bambu_print_monitor.cpp ../../src/BambuPrintMonitor.h ../../src/BambuReport.h ../../src/BambuJsonScan.h ../../src/BambuTray.h
 	$(CXX) $(CXXFLAGS) -o $@ test_bambu_print_monitor.cpp
 
-test_bambu_config_rules: test_bambu_config_rules.cpp ../../src/BambuConfigRules.h
-	$(CXX) $(CXXFLAGS) -o $@ test_bambu_config_rules.cpp
-
 test_bambu_config_request: test_bambu_config_request.cpp ../../src/BambuConfigRequest.h ../../src/BambuConfigRules.h
 ifneq ($(ARDUINOJSON_SRC),)
 	$(CXX) $(CXXFLAGS) -I$(ARDUINOJSON_SRC) -o test_bambu_config_request_runner test_bambu_config_request.cpp
@@ -144,7 +159,37 @@ else
 	@echo "SKIPPED test_bambu_config_request: ArduinoJson not found, run a pio build first"
 endif
 
-test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_config_rules
+test_bambu_tray_links: test_bambu_tray_links.cpp ../../src/BambuTrayLinks.h ../../src/BambuTray.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_tray_links.cpp
+
+test_bambu_link_store: test_bambu_link_store.cpp ../../src/BambuLinkStore.h ../../src/BambuTrayLinks.h ../../src/BambuTray.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_link_store.cpp
+
+test_bambu_spool_shares: test_bambu_spool_shares.cpp ../../src/BambuSpoolShares.h ../../src/BambuTrayLinks.h ../../src/BambuUsageTracker.h ../../src/BambuFeedSwaps.h ../../src/BambuGcodeUsage.h ../../src/BambuTray.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_spool_shares.cpp
+
+test_bambu_print_follow: test_bambu_print_follow.cpp ../../src/BambuFeedSwaps.h ../../src/BambuPrintMonitor.h ../../src/BambuReport.h ../../src/BambuJsonScan.h ../../src/BambuSpoolShares.h ../../src/BambuTrayLinks.h ../../src/BambuUsageTracker.h ../../src/BambuGcodeUsage.h ../../src/BambuTray.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_print_follow.cpp
+
+test_bambu_spool_notes: test_bambu_spool_notes.cpp ../../src/BambuSpoolNotes.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_spool_notes.cpp
+
+test_bambu_match: test_bambu_match.cpp ../../src/BambuMatch.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_match.cpp
+
+test_bambu_screen_layout: test_bambu_screen_layout.cpp ../../src/BambuScreen.h ../../src/BambuScreenLayout.h ../../src/BambuScreenTypes.h
+	$(CXX) $(CXXFLAGS) -o $@ test_bambu_screen_layout.cpp
+
+# Not part of `test`: draws example states of the Bambu screen into PNGs to look at.
+bambu_screen_preview_bin: bambu_screen_preview.cpp ../../src/BambuScreen.h ../../src/BambuScreenLayout.h ../../src/BambuScreenTypes.h
+	$(CXX) $(CXXFLAGS) -o $@ bambu_screen_preview.cpp
+
+bambu_screen_preview: bambu_screen_preview_bin
+	@mkdir -p bambu_screen_preview_out
+	@./bambu_screen_preview_bin bambu_screen_preview_out > /dev/null
+	@$(PYTHON) -B bambu_screen_preview.py bambu_screen_preview_out
+
+test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidecar test_printer_manager test_opt_ndef_bounds test_diagnostics test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_config_rules test_bambu_inflate test_bambu_zip test_bambu_download_rules test_bambu_link_status test_bambu_json_scan test_bambu_report test_bambu_print_monitor $(FWB_VARIANTS) test_bambu_tray_links test_bambu_link_store test_bambu_spool_shares test_bambu_print_follow test_bambu_spool_notes test_bambu_match test_bambu_screen_layout test_spoolman_weight test_deduction_hold_back test_bambu_frame_loss
 	@echo ""
 	@echo "=== Running PrinterManager tests ==="
 	@./test_printer_manager
@@ -180,6 +225,11 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@echo "=== Running spool cache JSON tests ==="
 	@./test_spool_cache
 	@echo ""
+	@echo "=== Running Spoolman weight tests ==="
+	@./test_spoolman_weight
+	@./test_deduction_hold_back
+	@./test_bambu_frame_loss
+	@echo ""
 	@echo "=== Running OpenTag3D parser tests ==="
 	@./test_opentag3d_runner
 	@echo ""
@@ -196,13 +246,22 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 	@./test_bambu_gcode_usage
 	@./test_bambu_tray
 	@./test_bambu_usage_tracker
+	@./test_bambu_config_rules
 	@./test_bambu_inflate
+	@./test_bambu_link_status
 	@./test_bambu_zip
+	@./test_bambu_download_rules
 	@./test_bambu_json_scan
 	@./test_bambu_report
 	@./test_bambu_print_monitor
-	@./test_bambu_config_rules
 	@$(MAKE) --no-print-directory test_bambu_config_request
+	@./test_bambu_tray_links
+	@./test_bambu_link_store
+	@./test_bambu_spool_shares
+	@./test_bambu_print_follow
+	@./test_bambu_spool_notes
+	@./test_bambu_match
+	@./test_bambu_screen_layout
 	@echo ""
 	@echo "=== Running firmware build info tests ==="
 	@./test_firmware_build
@@ -226,4 +285,4 @@ test: test_deduction_tracker test_deduction_manager_compile test_raw_write_sidec
 clean:
 	rm -f test_printer_manager test_opt_ndef_bounds test_diagnostics \
 	      test_tft_landscape_layout test_tft_panel_curve test_tigertag_parser test_bambutag_parser \
-	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_inflate test_bambu_zip $(FWB_VARIANTS) *.o test_bambu_json_scan test_bambu_report test_bambu_print_monitor test_bambu_config_rules test_bambu_config_request_runner
+	      test_deduction_tracker test_raw_write_sidecar test_write_uid_guard test_cc_sizing test_spool_cache test_spoolman_weight test_opentag3d_runner test_opentag3d_mfi_load test_ndef_mime_builder test_raw_write_slot test_bambu_gcode_usage test_bambu_tray test_bambu_usage_tracker test_bambu_config_rules test_bambu_inflate test_bambu_zip test_bambu_download_rules test_bambu_link_status test_bambu_json_scan test_bambu_report test_bambu_print_monitor $(FWB_VARIANTS) *.o test_bambu_config_request_runner test_bambu_tray_links test_bambu_link_store test_bambu_spool_shares test_bambu_print_follow test_bambu_spool_notes test_bambu_match test_bambu_screen_layout test_deduction_hold_back test_bambu_frame_loss bambu_screen_preview_bin

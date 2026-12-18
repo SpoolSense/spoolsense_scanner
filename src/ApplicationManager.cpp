@@ -21,6 +21,9 @@
   #include <HTTPClient.h>
   #include <Preferences.h>
   #include "U1Manager.h"
+  #ifdef SPOOLSENSE_BAMBU
+  #include "BambuManager.h"
+  #endif
   extern LEDManager ledManager;
 #else
   #include "platform/NativePlatform.h"
@@ -145,6 +148,9 @@ void ApplicationManager::processMessages() {
                 snprintf(line2, sizeof(line2), "Remain: %.0fg", delayedDisplayKgRemaining * 1000.0f);
             }
             display_->showText(line1, line2);
+#ifdef SPOOLSENSE_BAMBU
+            armBambuScreenReturn();
+#endif
 
             pendingTypeRemainDisplay = false;
 
@@ -163,12 +169,29 @@ void ApplicationManager::processMessages() {
 #else
             bool dashEnabled = false;
 #endif
+#ifdef SPOOLSENSE_BAMBU
+            if (bambuScreenReady_) {
+                handleBambuScreen();
+            } else
+#endif
             if (dashEnabled && trayDashboardState_.has_data && display_) {
                 display_->showTrayDashboard(trayDashboardState_);
             }
         }
     }
 
+#ifdef SPOOLSENSE_BAMBU
+    // A scan nobody put in a tray runs out without a printer report to notice.
+    if (static_cast<uint32_t>(millis() - bambuStagingCheckMs_) >= BAMBU_STAGING_CHECK_MS) {
+        bambuStagingCheckMs_ = millis();
+        BambuManager::getInstance().expireStaging();
+        // A printer frame the display could not take or draw is asked for
+        // again, once a second at most, when nothing else holds the screen.
+        if (display_ && dashboardRevertAt_ == 0 && keypadBufferLen_ == 0 && display_->takeLostBambuScreen()) {
+            BambuManager::getInstance().refreshScreen();
+        }
+    }
+#endif
 }
 
 // ── Display ─────────────────────────────────────────────────────────────────
@@ -285,10 +308,16 @@ void ApplicationManager::handleMessage(const AppMessage& msg) {
 
         case AppMessageType::KEYPAD_CONFIRM:
             handleKeypadConfirm();
+#ifdef SPOOLSENSE_BAMBU
+            armBambuScreenReturn();
+#endif
             break;
 
         case AppMessageType::KEYPAD_CANCEL:
             handleKeypadCancel();
+#ifdef SPOOLSENSE_BAMBU
+            armBambuScreenReturn();
+#endif
             break;
 
         case AppMessageType::TRAY_UPDATE:
@@ -298,6 +327,12 @@ void ApplicationManager::handleMessage(const AppMessage& msg) {
         case AppMessageType::TRAY_ASSIGN:
             handleTrayAssign();
             break;
+
+#ifdef SPOOLSENSE_BAMBU
+        case AppMessageType::BAMBU_SCREEN:
+            handleBambuScreen();
+            break;
+#endif
     }
 }
 
@@ -387,6 +422,16 @@ void ApplicationManager::handleSpoolDetected(const AppMessage& msg) {
     // Clear prior Spoolman enrichment data (UID lookup results, temps, etc.)
     smartTagEnrichment_ = SmartTagEnrichment{};
 
+#ifdef SPOOLSENSE_BAMBU
+    stageSpoolForBambu(msg.payload.spoolDetected.spool_id, msg.payload.spoolDetected.spoolman_id,
+                       msg.payload.spoolDetected.material_name,
+                       msg.payload.spoolDetected.kg_remaining > 0.0f
+                           ? static_cast<int32_t>(msg.payload.spoolDetected.kg_remaining * 1000.0f + 0.5f)
+                           : -1,
+                       msg.payload.spoolDetected.has_color ? msg.payload.spoolDetected.primary_color : nullptr,
+                       msg.payload.spoolDetected.weight_is_nominal);
+#endif
+
     #ifndef NATIVE_TEST
     if (ConfigurationManager::getInstance().isLedEnabled()) {
         // Set target first so task restores it after the flash
@@ -453,6 +498,9 @@ void ApplicationManager::handleSpoolDetected(const AppMessage& msg) {
         if (ConfigurationManager::getInstance().isBambuDashboardEnabled() && trayDashboardState_.has_data) {
             dashboardRevertAt_ = millis();
         }
+#endif
+#ifdef SPOOLSENSE_BAMBU
+        armBambuScreenReturn();
 #endif
     } else if (display_) {
         Serial.printf("ApplicationManager: Skipping LCD update for already displayed spool %s\n", msg.payload.spoolDetected.spool_id);
@@ -663,6 +711,9 @@ void ApplicationManager::handleSpoolUpdated(const AppMessage& msg) {
         } else {
             display_->showText("Spool Update", "Failed!");
         }
+#ifdef SPOOLSENSE_BAMBU
+        armBambuScreenReturn();
+#endif
     }
 
 #ifndef NATIVE_TEST
@@ -749,6 +800,9 @@ void ApplicationManager::handleBlankTagDetected(const AppMessage& msg) {
             dashboardRevertAt_ = millis();
         }
 #endif
+#ifdef SPOOLSENSE_BAMBU
+        armBambuScreenReturn();
+#endif
     }
 
     // HA MQTT: publish blank tag detected
@@ -782,6 +836,11 @@ void ApplicationManager::handleGenericTagDetected(const AppMessage& msg) {
     // Cancel status screen timer — new tag event supersedes
     pendingStatusAfterTagRemoved = false;
 
+#ifdef SPOOLSENSE_BAMBU
+    // A plain tag only has its UID; Spoolman's answer fills in type and grams.
+    stageSpoolForBambu(msg.payload.genericTag.spool_id, -1, "", -1, nullptr, false);
+#endif
+
     // Display: suppress redundant updates (dedup by UID)
     if (display_ && strcmp(lastDisplayedBlankId, msg.payload.genericTag.spool_id) != 0) {
         strncpy(lastDisplayedBlankId, msg.payload.genericTag.spool_id, sizeof(lastDisplayedBlankId) - 1);
@@ -794,6 +853,9 @@ void ApplicationManager::handleGenericTagDetected(const AppMessage& msg) {
         if (ConfigurationManager::getInstance().isBambuDashboardEnabled() && trayDashboardState_.has_data) {
             dashboardRevertAt_ = millis();
         }
+#endif
+#ifdef SPOOLSENSE_BAMBU
+        armBambuScreenReturn();
 #endif
     }
 
@@ -818,6 +880,7 @@ void ApplicationManager::handleGenericTagDetected(const AppMessage& msg) {
         SpoolmanSyncRequest req = {};
         strncpy(req.spool_id, msg.payload.genericTag.spool_id, sizeof(req.spool_id) - 1);
         req.lookup_only = true;  // Read-only: enrich display, don't write back
+        req.apply_pending = true;
         SpoolmanManager::getInstance().enqueueSync(req);
     }
 #endif
@@ -882,6 +945,39 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
 
     char materialName[32] = {0};
     strncpy(materialName, msg.payload.spoolmanSynced.material_name, sizeof(materialName) - 1);
+
+#ifdef SPOOLSENSE_BAMBU
+    if (msg.payload.spoolmanSynced.success) {
+        // Spoolman gives "#RRGGBB" for a UID lookup, nothing otherwise.
+        uint8_t rgb[3];
+        const char* hex = msg.payload.spoolmanSynced.color_hex;
+        if (hex[0] == '#') hex++;
+        const bool hasColor = strlen(hex) == 6 && strspn(hex, "0123456789abcdefABCDEF") == 6;
+        if (hasColor) {
+            const unsigned long v = strtoul(hex, nullptr, 16);
+            rgb[0] = static_cast<uint8_t>(v >> 16);
+            rgb[1] = static_cast<uint8_t>(v >> 8);
+            rgb[2] = static_cast<uint8_t>(v);
+        }
+        // A lookup's weight is Spoolman's own when it gave one, so 0 g is an
+        // empty spool. A write sync echoes what was sent, and a nominal tag
+        // sends 0 for "none".
+        const float kg = msg.payload.spoolmanSynced.kg_remaining;
+        const bool weightKnown = msg.payload.spoolmanSynced.is_uid_lookup
+                                     ? msg.payload.spoolmanSynced.weight_known && kg >= 0.0f
+                                     : kg > 0.0f;
+        float grams = kg * 1000.0f;
+        if (weightKnown && msg.payload.spoolmanSynced.is_uid_lookup) {
+            // Grams still waiting in NVS for Spoolman are not in its weight
+            // yet; the spool has already given them.
+            grams -= DeductionManager::getInstance().getPending(msg.payload.spoolmanSynced.spool_id);
+            if (grams < 0.0f) grams = 0.0f;
+        }
+        BambuManager::getInstance().onSpoolInfo(msg.payload.spoolmanSynced.spool_id, materialName,
+                                                weightKnown ? static_cast<int32_t>(grams + 0.5f) : -1,
+                                                hasColor ? rgb : nullptr);
+    }
+#endif
     float kgRemaining = msg.payload.spoolmanSynced.kg_remaining;
 
 #ifndef NATIVE_TEST
@@ -947,6 +1043,9 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
                 spool.totalWeight = msg.payload.spoolmanSynced.initial_weight_g;
                 spool.tagType = 5;  // "Spoolman" pseudo-type for display badge
                 display_->showSpool(spool);
+#ifdef SPOOLSENSE_BAMBU
+                armBambuScreenReturn();
+#endif
             } else {
                 // Smart tag: tag already has data (shown by handleSpoolDetected) — just cache enrichment for web UI
                 smartTagEnrichment_.valid = true;
@@ -972,6 +1071,9 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
 #endif
             if (isGeneric) {
                 display_->showText("Generic Tag", "Not in Spoolman");
+#ifdef SPOOLSENSE_BAMBU
+                armBambuScreenReturn();
+#endif
             }
             // Smart tag lookup failed: tag has its own data, already displayed — no change needed
         } else {
@@ -985,6 +1087,9 @@ void ApplicationManager::handleSpoolmanSynced(const AppMessage& msg) {
                 snprintf(line1, sizeof(line1), "Spool sync");
             }
             display_->showText(line1, "Spoolman Error");
+#ifdef SPOOLSENSE_BAMBU
+            armBambuScreenReturn();
+#endif
 
             // Schedule Type/Remain display after 5 seconds even on error
             if (materialName[0] != '\0' && kgRemaining > 0.0f) {
@@ -1081,6 +1186,9 @@ void ApplicationManager::handleTagRemoved(const AppMessage& msg) {
     // Clear dedup state so next scan re-displays (even if same spool reinserted)
     lastDisplayedSpoolId[0] = '\0';
     lastDisplayedBlankId[0] = '\0';
+#ifdef SPOOLSENSE_BAMBU
+    bambuLastScanned_[0] = '\0';
+#endif
 #ifndef NATIVE_TEST
     NFCManager::getInstance().clearGenericTagSpoolInfo();
 #endif
@@ -1390,6 +1498,37 @@ void ApplicationManager::handleKeypadCancel() {
         display_->showText("Tool entry", "Cleared");
     }
 }
+
+#ifdef SPOOLSENSE_BAMBU
+// ── Bambu direct mode ───────────────────────────────────────────────────────
+
+void ApplicationManager::handleBambuScreen() {
+    BambuManager::getInstance().fillScreen(bambuScreen_);
+    bambuScreenReady_ = true;
+    // A scan result is on the screen: it gets its five seconds, and the
+    // revert timer then draws the printer view. Typed keypad digits stay up
+    // until they are confirmed or cleared.
+    if (display_ && dashboardRevertAt_ == 0 && keypadBufferLen_ == 0) display_->showBambuScreen(bambuScreen_);
+}
+
+// Also for a result that arrives late, after the last timer ran out, and for
+// one shown before the printer's first report: without a fresh timer the next
+// printer update would draw over it at once. When the timer runs out the
+// printer view is drawn only if the printer has reported.
+void ApplicationManager::armBambuScreenReturn() {
+    dashboardRevertAt_ = millis();
+}
+
+void ApplicationManager::stageSpoolForBambu(const char* uid, int32_t spoolmanId, const char* type,
+                                            int32_t gramsLeft, const uint8_t* rgb, bool gramsNominal) {
+    // A tag left on the reader is reported again and again; staging it each
+    // time would keep it waiting for a tray for ever.
+    if (strcmp(bambuLastScanned_, uid) == 0) return;
+    strncpy(bambuLastScanned_, uid, sizeof(bambuLastScanned_) - 1);
+    bambuLastScanned_[sizeof(bambuLastScanned_) - 1] = '\0';
+    BambuManager::getInstance().onSpoolScanned(uid, spoolmanId, type, gramsLeft, rgb, gramsNominal);
+}
+#endif
 
 // ── Tray Dashboard ──────────────────────────────────────────────────────────
 

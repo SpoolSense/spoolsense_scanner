@@ -970,6 +970,27 @@ static void testRejectedReplacement() {
 
 // An object or array where a scalar belongs is a malformed value: the field
 // is rejected, as it is for null, and an earlier value of it does not stand.
+static void testTaskId() {
+    CHECK(parse(printMsg("\"task_id\":\"1578617667\"")) && report.hasTaskId && strcmp(report.taskId, "1578617667") == 0,
+          "task_id as a string, as a P3C sends it");
+    CHECK(parse(printMsg("\"task_id\":1578617667")) && report.hasTaskId && strcmp(report.taskId, "1578617667") == 0,
+          "task_id as a number");
+    CHECK(parse(printMsg("\"task_id\":\"123456789012345678901234567890\"")) && !report.hasTaskId &&
+              report.taskId[0] == '\0' && report.fieldsRejected == 1,
+          "a task_id too long to keep whole is left out");
+    CHECK(parse(printMsg("\"task_id\":true")) && !report.hasTaskId && report.fieldsRejected == 1, "true is no task_id");
+    CHECK(parse(printMsg("\"task_id\":100.0")) && !report.hasTaskId && report.taskId[0] == '\0' && report.fieldsRejected == 1,
+          "a number that is not whole digits is no task_id");
+    CHECK(parse(printMsg("\"task_id\":\"unknown\"")) && !report.hasTaskId && report.fieldsRejected == 1 &&
+              parse(printMsg("\"task_id\":-5")) && !report.hasTaskId && parse(printMsg("\"task_id\":\" 100\"")) &&
+              !report.hasTaskId,
+          "nor is a word, a negative number or digits with a space");
+    CHECK(parse(printMsg("\"task_id\":\"\"")) && report.hasTaskId && report.taskId[0] == '\0' &&
+              report.fieldsRejected == 0,
+          "an empty string is read and names no task, as before");
+    CHECK(parse(printMsg("\"gcode_state\":\"RUNNING\"")) && !report.hasTaskId, "a report without it has none");
+}
+
 static void testContainerAtScalarField() {
     static const char* const FIELDS[][2] = {
         {"command", "\"push_status\""}, {"gcode_state", "\"RUNNING\""}, {"layer_num", "1"}, {"total_layer_num", "1"},
@@ -1200,6 +1221,7 @@ int main() {
     testTooDeepToCheck();
     testRejectedReplacement();
     testContainerAtScalarField();
+    testTaskId();
     testTrayListWithoutUnit();
     testRepeatedParents();
     printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);

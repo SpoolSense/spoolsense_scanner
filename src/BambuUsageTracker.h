@@ -1,6 +1,7 @@
 #ifndef BAMBU_USAGE_TRACKER_H
 #define BAMBU_USAGE_TRACKER_H
 
+#include "BambuFeedSwaps.h"
 #include "BambuGcodeUsage.h"
 #include "BambuTray.h"
 
@@ -18,22 +19,29 @@
 // that runs out early.
 //
 // Grams of a filament with no known tray go to unmappedGrams() and are never
-// booked on a tray. Pure logic: no heap, no Arduino. The caller keeps the row
-// buffer alive while the tracker is in use.
+// booked on a tray. A filament whose tray was swapped for a backup tray
+// (BambuFeedSwaps) is booked on the tray that fed each row; a row whose tray
+// the swaps no longer know (after a switch they could not keep) goes to
+// uncertainGrams(), never to a tray. Pure logic: no
+// heap, no Arduino. The caller keeps the row buffer and the swaps alive while
+// the tracker is in use; swaps noted later count for the rows not yet booked.
 
 class BambuUsageTracker {
 public:
     static constexpr size_t MAX_FILAMENTS = BambuGcodeUsage::MAX_FILAMENTS;
     static constexpr size_t MAX_TRAYS = 16;
 
-    // filamentSlots[i] is the tray that feeds gcode filament i.
+    // filamentSlots[i] is the tray planned for gcode filament i; swaps, when
+    // given, are the trays that took over since.
     void begin(const BambuUsageRow* rows, size_t rowCount,
-               const BambuSlot* filamentSlots, size_t filamentCount) {
+               const BambuSlot* filamentSlots, size_t filamentCount, const BambuFeedSwaps* swaps = nullptr) {
         rows_ = rows;
+        swaps_ = swaps;
         rowCount_ = rowCount;
         next_ = 0;
         trayCount_ = 0;
         unmapped_ = 0.0;
+        uncertain_ = 0.0;
         closed_ = false;
         filamentCount_ = filamentCount < MAX_FILAMENTS ? filamentCount : MAX_FILAMENTS;
         for (size_t i = 0; i < filamentCount_; i++) filamentSlots_[i] = filamentSlots[i];
@@ -71,6 +79,21 @@ public:
     }
 
     float unmappedGrams() const { return static_cast<float>(unmapped_); }
+    // Booked rows of a filament that switched trays more often than the swaps could keep.
+    float uncertainGrams() const { return static_cast<float>(uncertain_); }
+
+    // What the tray had used when the printer reported layerNum, by the same
+    // rule as onLayer() and read from the whole table, whatever has been
+    // booked so far. INT32_MAX gives the tray's whole table.
+    float gramsBefore(const BambuSlot& slot, int32_t layerNum) const {
+        if (layerNum < 1) return 0.0f;
+        const uint32_t limit = static_cast<uint32_t>(layerNum - 1);
+        double grams = 0.0;
+        for (size_t i = 0; i < rowCount_ && rows_[i].layer < limit; i++) {
+            if (BambuTray::same(trayOf(rows_[i]), slot)) grams += rows_[i].grams;
+        }
+        return static_cast<float>(grams);
+    }
 
 private:
     struct TrayTotal {
@@ -79,6 +102,7 @@ private:
     };
 
     const BambuUsageRow* rows_ = nullptr;
+    const BambuFeedSwaps* swaps_ = nullptr;
     size_t rowCount_ = 0;
     size_t next_ = 0;
 
@@ -88,6 +112,7 @@ private:
     TrayTotal trays_[MAX_TRAYS] = {};
     size_t trayCount_ = 0;
     double unmapped_ = 0.0;
+    double uncertain_ = 0.0;
     bool closed_ = false;
 
     void bookBelow(uint32_t layerLimit) {
@@ -97,12 +122,22 @@ private:
         }
     }
 
+    BambuSlot trayOf(const BambuUsageRow& row) const {
+        if (row.filament >= filamentCount_) return BambuTray::none();
+        const BambuSlot& planned = filamentSlots_[row.filament];
+        return swaps_ ? swaps_->trayFor(row.filament, planned, row.layer) : planned;
+    }
+
     void book(const BambuUsageRow& row) {
-        if (row.filament >= filamentCount_ || !filamentSlots_[row.filament].valid) {
+        if (swaps_ && swaps_->uncertain(row.layer)) {
+            uncertain_ += row.grams;
+            return;
+        }
+        const BambuSlot slot = trayOf(row);
+        if (!slot.valid) {
             unmapped_ += row.grams;
             return;
         }
-        const BambuSlot& slot = filamentSlots_[row.filament];
         for (size_t i = 0; i < trayCount_; i++) {
             if (BambuTray::same(trays_[i].slot, slot)) {
                 trays_[i].grams += row.grams;

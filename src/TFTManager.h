@@ -45,6 +45,9 @@ public:
 #include "TrayDashboardTypes.h"
 #include "TFTDashboard.h"
 #include "TFTLandscapeLayout.h"
+#ifdef SPOOLSENSE_BAMBU
+#include "BambuFrameLoss.h"
+#endif
 
 // Tag type constants — one icon per type
 #define TAG_TYPE_UNKNOWN      0
@@ -67,7 +70,10 @@ enum class TFTState {
     WriteResult,
     KeypadEntry,
     Error,
-    TrayDashboard
+    TrayDashboard,
+#ifdef SPOOLSENSE_BAMBU
+    BambuScreen,
+#endif
 };
 
 // ---------------------------------------------------------------------------
@@ -79,7 +85,17 @@ struct TFTMessage {
     char statusText[48];   // used for Boot/Ready/Error/Writing/KeypadEntry
     char statusText2[48];  // second line for generic status display
     bool writeSuccess;     // used for WriteResult
+#ifdef SPOOLSENSE_BAMBU
+    // The two tray views never travel in one message, and the queue holds
+    // eight of these in internal memory.
+    union {
+        TrayDashboardState dashboardState; // valid when state == TrayDashboard
+        BambuScreenState bambuScreen;      // valid when state == BambuScreen
+    };
+    uint32_t bambuFrame;  // BambuFrameLoss number of bambuScreen
+#else
     TrayDashboardState dashboardState; // valid when state == TrayDashboard
+#endif
 };
 
 // ---------------------------------------------------------------------------
@@ -117,6 +133,10 @@ public:
     void showSpool(const DisplaySpoolData& spool) override;
     void showKeypad(const char* digits) override;
     void showTrayDashboard(const TrayDashboardState& state) override;
+#ifdef SPOOLSENSE_BAMBU
+    void showBambuScreen(const BambuScreenState& state) override;
+    bool takeLostBambuScreen() override { return _bambuFrames.take(); }
+#endif
 
 private:
     static void taskFunc(void* param);
@@ -136,6 +156,9 @@ private:
     bool renderWriteResult(bool success, const char* tagFormat);
     bool renderKeypadEntry(const char* toolNumber);
     bool renderTrayDashboard(const TrayDashboardState& state);
+#ifdef SPOOLSENSE_BAMBU
+    bool renderBambuScreen(const BambuScreenState& state);
+#endif
 
     // Shared 240x240 backend: fills the background, runs drawBody over the
     // frame, and pushes it at the panel-aware origin. With a persistent full
@@ -206,6 +229,9 @@ private:
     bool _screenOff;
 
     portMUX_TYPE _stateMux;
+#ifdef SPOOLSENSE_BAMBU
+    BambuFrameLoss _bambuFrames;  // whether the newest printer frame was not drawn
+#endif
 
     // Breathing animation state (low spool)
     uint8_t _breathBrightness;

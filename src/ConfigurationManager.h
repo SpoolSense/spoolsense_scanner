@@ -212,7 +212,12 @@ private:
     bool _lcdEnabled = false;
     bool _ledEnabled = false;
     bool _keypadEnabled = false;
+#ifdef SPOOLSENSE_BAMBU
+    // The Bambu build is for one set of hardware, and its screen is part of it.
+    bool _tftEnabled = true;
+#else
     bool _tftEnabled = false;
+#endif
     char _tftDriver[8] = "st7789";
     uint16_t _lowSpoolThreshold = 100;  // grams
     bool _bambuDashboard = false;

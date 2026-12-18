@@ -870,7 +870,10 @@ void HomeAssistantManager::handleCommand(const char* topic, const char* payload)
             return;
         }
 
-        DeductionManager::getInstance().storePending(uidFromTopic, deductG);
+        if (!DeductionManager::getInstance().storePending(uidFromTopic, deductG)) {
+            publishCommandResponse(command, false, "store_failed");
+            return;
+        }
 
         // If tag is currently on scanner, apply immediately (write to tag or Spoolman)
         CurrentSpoolState deductSpool;
@@ -1001,7 +1004,10 @@ void HomeAssistantManager::handleCommand(const char* topic, const char* payload)
         Serial.printf("HomeAssistantManager: deduct_tray — tray %d → UID %s, %.1fg\n",
                       trayIndex, resolvedUid, deductG);
 
-        DeductionManager::getInstance().storePending(resolvedUid, deductG);
+        if (!DeductionManager::getInstance().storePending(resolvedUid, deductG)) {
+            publishCommandResponse(command, false, "store_failed");
+            return;
+        }
 
         // Spoolman direct deduction (spool not on scanner), routed through the
         // claim/settlement rules (#329) — no blind clearPending. Pending

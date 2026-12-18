@@ -13,7 +13,8 @@
 // printer publishes on its report topic (issue #387).
 //
 // Everything of interest sits under the top-level "print" object:
-//   command, gcode_state, layer_num, total_layer_num, mc_percent, subtask_name
+//   command, gcode_state, layer_num, total_layer_num, mc_percent, subtask_name,
+//   task_id                            the cloud task a status or a print start is about
 //   device.extruder.info[0].snow       what feeds the extruder now
 //   ams.ams[].id and .tray[]           the AMS units and their slots
 //   ams.tray_exist_bits                which slots have a spool in them
@@ -127,6 +128,7 @@ struct BambuReport {
     static constexpr size_t MAX_UNITS = 6;
     static constexpr size_t SUBTASK_NAME_MAX = 96;
     static constexpr size_t RESULT_MAX = 16;
+    static constexpr size_t TASK_ID_MAX = 24;
     static constexpr int TRAY_BITS = 64;
 
     bool scanned;  // the message was one whole JSON document
@@ -145,6 +147,7 @@ struct BambuReport {
     bool subtaskNameTruncated;
     bool hasResult;
     bool hasTrayExistBits;
+    bool hasTaskId;
 
     BambuCommand command;
     BambuGcodeState gcodeState;
@@ -155,6 +158,7 @@ struct BambuReport {
     uint64_t trayExistBits;  // bit n: a spool is in the slot with flat index n
     char subtaskName[SUBTASK_NAME_MAX];
     char result[RESULT_MAX];
+    char taskId[TASK_ID_MAX];  // digits, as a string or a number in the message
 
     uint8_t unitCount;
     BambuReportUnit units[MAX_UNITS];
@@ -228,7 +232,7 @@ private:
         K_SUBTASK_NAME, K_DEVICE, K_EXTRUDER, K_INFO, K_SNOW, K_AMS, K_TRAY, K_ID,
         K_TRAY_TYPE, K_TRAY_COLOR, K_TRAY_INFO_IDX, K_STATE, K_REMAIN, K_RESULT, K_URL,
         K_PARAM, K_MD5, K_PLATE_IDX, K_USE_AMS, K_AMS_MAPPING, K_AMS_MAPPING2, K_AMS_ID,
-        K_SLOT_ID, K_TRAY_EXIST_BITS, KEY_COUNT
+        K_SLOT_ID, K_TRAY_EXIST_BITS, K_TASK_ID, KEY_COUNT
     };
 
     // Same order as Key.
@@ -237,7 +241,7 @@ private:
         "subtask_name", "device", "extruder", "info", "snow", "ams", "tray", "id",
         "tray_type", "tray_color", "tray_info_idx", "state", "remain", "result", "url",
         "param", "md5", "plate_idx", "use_ams", "ams_mapping", "ams_mapping2", "ams_id",
-        "slot_id", "tray_exist_bits",
+        "slot_id", "tray_exist_bits", "task_id",
     };
     static_assert(sizeof(KEYS) / sizeof(KEYS[0]) == KEY_COUNT, "KEYS and Key must match");
     static_assert(K_REMAIN - K_TRAY_TYPE < 8, "the slot fields after the id fit BambuReportSlot::rejected");
@@ -443,6 +447,13 @@ private:
 
     bool takeInt(const BambuJsonValue& v, int32_t* out) { return parseInt(v, out) || reject(); }
 
+    static bool digitsOnly(const char* text) {
+        for (const char* c = text; *c; c++) {
+            if (*c < '0' || *c > '9') return false;
+        }
+        return true;
+    }
+
     // False for anything but a string, which leaves `out` empty. `cut` learns
     // whether the text was shortened.
     bool takeText(const BambuJsonValue& v, char* out, size_t capacity, bool* cut = nullptr) {
@@ -490,6 +501,18 @@ private:
             case K_MC_PERCENT:      r.hasPercent = takeInt(v, &r.percent); return true;
             case K_SUBTASK_NAME:
                 r.hasSubtaskName = takeText(v, r.subtaskName, sizeof(r.subtaskName), &r.subtaskNameTruncated);
+                return true;
+            case K_TASK_ID:
+                // A number or a string of digits; one too long to keep whole
+                // is left out, and so is anything else, such as 100.0 or a
+                // word: compared as text it would name another task. An empty
+                // string names no task, as "0" does.
+                r.hasTaskId = (v.type == BambuJsonType::String || v.type == BambuJsonType::Number) &&
+                              copyText(v, r.taskId, sizeof(r.taskId)) && digitsOnly(r.taskId);
+                if (!r.hasTaskId) {
+                    r.taskId[0] = '\0';
+                    reject();
+                }
                 return true;
             default: return false;
         }

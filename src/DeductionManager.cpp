@@ -18,6 +18,7 @@
   #include "SpoolmanManager.h"
   #include "LogBuffer.h"
   #include "opentag3d_lib.h"
+  #include "nvs.h"
 #endif
 
 DeductionManager& DeductionManager::getInstance() {
@@ -62,57 +63,107 @@ float DeductionManager::readPendingLocked(const char* uid) {
     prefs.begin("deductions", true);  // RO mode
     float value = prefs.getFloat(key, 0.0f);
     prefs.end();
-    return value;
+    return holdBack_.lenientTotal(key, value);
 #else
     (void)uid;
     return 0.0f;
 #endif
 }
 
-void DeductionManager::writePendingLocked(const char* uid, float grams) {
+#ifndef NATIVE_TEST
+// The raw NVS calls, for their error codes: Preferences answers a failed read
+// or probe the same way as a missing key. Only ESP_ERR_NVS_NOT_FOUND, for the
+// namespace or the key, means nothing is stored. Preferences stores a float
+// as a 4-byte blob, so the same form is read and written here.
+static bool nvsReadTotal(const char* key, float* out) {
+    float value = 0.0f;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("deductions", NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        size_t length = sizeof(value);
+        err = nvs_get_blob(handle, key, &value, &length);
+        nvs_close(handle);
+        if (err == ESP_OK && length != sizeof(value)) return false;
+    }
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        value = 0.0f;
+    } else if (err != ESP_OK) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+// grams <= 0 erases the key; a key already gone counts as erased. True only
+// when the change is committed.
+static bool nvsWriteTotal(const char* key, float grams) {
+    nvs_handle_t handle;
+    if (nvs_open("deductions", NVS_READWRITE, &handle) != ESP_OK) return false;
+    esp_err_t err;
+    if (grams > 0.0f) {
+        err = nvs_set_blob(handle, key, &grams, sizeof(grams));
+    } else {
+        err = nvs_erase_key(handle, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    }
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err == ESP_OK;
+}
+#endif
+
+void DeductionManager::persistHeldBackLocked() {
+#ifndef NATIVE_TEST
+    const size_t saved = holdBack_.persistAll(nvsReadTotal, nvsWriteTotal);
+    if (saved > 0) {
+        LogBuffer::getInstance().logPrintf("Deduction: NVS took %u held-back settlement%s\n",
+                                           static_cast<unsigned>(saved), saved == 1 ? "" : "s");
+    }
+#endif
+}
+
+// Take the settled snapshot off the LATEST true total (deductions added while
+// the write was in flight survive); remove the key only when nothing remains.
+void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
 #ifndef NATIVE_TEST
     char key[16];
     makeNvsKey(uid, key, sizeof(key));
-
-    Preferences prefs;
-    prefs.begin("deductions", false);  // RW mode
-    if (grams > 0.0f) {
-        prefs.putFloat(key, grams);
-    } else {
-        prefs.remove(key);
-    }
-    prefs.end();
-#else
-    (void)uid;
-    (void)grams;
-#endif
-}
-
-void DeductionManager::clearPendingLocked(const char* uid) {
-    writePendingLocked(uid, 0.0f);
-#ifndef NATIVE_TEST
-    Serial.printf("DeductionManager: Cleared pending deduction for %s\n", uid);
-#endif
-}
-
-// Subtract the settled snapshot from the LATEST NVS total — deductions added
-// while the write was in flight survive — and remove the key only when no
-// remainder exists.
-void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
-#ifndef NATIVE_TEST
-    float latest = readPendingLocked(uid);
-    float remainder = latest - snapshot;
-    if (remainder > 0.0f) {
-        writePendingLocked(uid, remainder);
+    const DeductionHoldBack::Settled settled = holdBack_.settle(key, snapshot, nvsReadTotal, nvsWriteTotal);
+    if (!settled.known) {
+        Serial.printf("DeductionManager: could not read the pending total for %s to settle %.1fg\n", uid, snapshot);
+    } else if (settled.remainder > 0.0f) {
         Serial.printf("DeductionManager: Settled %.1fg for %s (%.1fg added during write stays pending)\n",
-                      snapshot, uid, remainder);
+                      snapshot, uid, settled.remainder);
     } else {
-        clearPendingLocked(uid);
+        Serial.printf("DeductionManager: Cleared pending deduction for %s\n", uid);
+    }
+    // Applied, but NVS did not take it: held back in RAM, never applied again
+    // and never sent to Spoolman again to make up for the failed write.
+    if (settled.outcome == DeductionHoldBack::Settled::Outcome::Held) {
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it: held back until the next save\n",
+                                           snapshot, uid);
+    } else if (settled.outcome == DeductionHoldBack::Settled::Outcome::NoRoom) {
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it and no room to hold it back: "
+                                           "it may be applied again\n",
+                                           snapshot, uid);
     }
 #else
     (void)uid;
     (void)snapshot;
 #endif
+}
+
+bool DeductionManager::canHoldBack(const char* uid) {
+    char key[DeductionHoldBack::KEY_SIZE];
+    makeNvsKey(uid, key, sizeof(key));
+    const char* active[DeductionTracker::CAPACITY];
+    const size_t activeCount = tracker_.activeUids(active, DeductionTracker::CAPACITY);
+    char activeKeys[DeductionTracker::CAPACITY][DeductionHoldBack::KEY_SIZE];
+    size_t others = 0;
+    for (size_t i = 0; i < activeCount; i++) {
+        if (strcmp(active[i], uid) != 0) makeNvsKey(active[i], activeKeys[others++], sizeof(activeKeys[0]));
+    }
+    return holdBack_.roomFor(key, activeKeys, others);
 }
 
 bool DeductionManager::takeMutex() {
@@ -132,7 +183,7 @@ void DeductionManager::giveMutex() {
 
 // ── Public entry points ─────────────────────────────────────
 
-void DeductionManager::storePending(const char* uid, float grams) {
+bool DeductionManager::storePending(const char* uid, float grams) {
 #ifndef NATIVE_TEST
     // Unbounded wait: this persists user-visible deduction data, and a silent
     // drop here loses grams while MQTT reports success (#329 review). Safe
@@ -140,14 +191,27 @@ void DeductionManager::storePending(const char* uid, float grams) {
     // outside the manager mutex — so the wait is bounded by NVS I/O only.
     if (!takeMutexForever()) {
         Serial.println("DeductionManager: storePending mutex missing — skipped (fail closed)");
-        return;
+        return false;
     }
-    float current = readPendingLocked(uid);
-    float total = current + grams;
-    writePendingLocked(uid, total);
+    // A total that cannot be read is not taken as 0: writing grams alone
+    // over it would lose what was stored. A held-back key adds to its held
+    // total, which stays as it was when the write fails.
+    char key[16];
+    makeNvsKey(uid, key, sizeof(key));
+    float total = 0.0f;
+    const bool ok = holdBack_.store(key, grams, nvsReadTotal, nvsWriteTotal, &total);
     giveMutex();
 
+    if (!ok) {
+        Serial.printf("DeductionManager: could not store %.1fg pending for %s\n", grams, uid);
+        return false;
+    }
     Serial.printf("DeductionManager: Stored %.1fg pending for %s (total: %.1fg)\n", grams, uid, total);
+    return true;
+#else
+    (void)uid;
+    (void)grams;
+    return true;
 #endif
 }
 
@@ -375,9 +439,25 @@ float DeductionManager::applyInternal(const char* uid, TagKind kind, bool prefer
         }
     }
 
+    // Held-back settlements are saved first when NVS takes them now: a spool
+    // whose grams were held back reads as nothing pending, so its own scans
+    // would never save them, and its place would stay taken.
+    persistHeldBackLocked();
+
     float pending = readPendingLocked(uid);
     if (pending <= 0.0f) {
         giveMutex();
+        return 0.0f;
+    }
+    // Applied grams that NVS then refuses to settle are held back in RAM. A
+    // claim only starts when its grams would find a place there next to what
+    // every claim already in flight could need; otherwise they could be
+    // applied twice, so they wait in NVS until a successful save frees one.
+    // The check and the claim below run under the same lock.
+    if (!canHoldBack(uid)) {
+        giveMutex();
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s waits: NVS refused too many settlements\n", pending,
+                                           uid);
         return 0.0f;
     }
 
