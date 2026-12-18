@@ -76,14 +76,10 @@ private:
 
     // NVS helpers — private so no caller can bypass claim/settlement.
     float readPendingLocked(const char* uid);
-    // Like readPendingLocked(), but false when the stored total could not be
-    // read; only a key that is not there reads as 0. For read-modify-write.
-    bool readStoredLocked(const char* uid, float* out);
-    bool writePendingLocked(const char* uid, float grams);  // grams <= 0 removes key; false when NVS refused
     // Saves the true total of every held-back key it can and frees its place.
     void persistHeldBackLocked();
 
-    // Subtract the settled snapshot from the LATEST NVS total (which may have
+    // Take the settled snapshot off the LATEST true total (which may have
     // grown while the write was in flight); remove the key only when nothing
     // remains.
     void settleSnapshotLocked(const char* uid, float snapshot);

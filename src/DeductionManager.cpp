@@ -63,8 +63,7 @@ float DeductionManager::readPendingLocked(const char* uid) {
     prefs.begin("deductions", true);  // RO mode
     float value = prefs.getFloat(key, 0.0f);
     prefs.end();
-    value -= holdBack_.grams(key);
-    return value > 0.0f ? value : 0.0f;
+    return holdBack_.lenientTotal(key, value);
 #else
     (void)uid;
     return 0.0f;
@@ -113,42 +112,9 @@ static bool nvsWriteTotal(const char* key, float grams) {
 }
 #endif
 
-bool DeductionManager::readStoredLocked(const char* uid, float* out) {
-#ifndef NATIVE_TEST
-    char key[16];
-    makeNvsKey(uid, key, sizeof(key));
-    float value = 0.0f;
-    if (!nvsReadTotal(key, &value)) return false;
-    value -= holdBack_.grams(key);
-    *out = value > 0.0f ? value : 0.0f;
-    return true;
-#else
-    (void)uid;
-    *out = 0.0f;
-    return true;
-#endif
-}
-
-bool DeductionManager::writePendingLocked(const char* uid, float grams) {
-#ifndef NATIVE_TEST
-    char key[16];
-    makeNvsKey(uid, key, sizeof(key));
-    const bool ok = nvsWriteTotal(key, grams);
-    if (ok) holdBack_.drop(key);  // the stored total is the true one again
-    return ok;
-#else
-    (void)uid;
-    (void)grams;
-    return true;
-#endif
-}
-
 void DeductionManager::persistHeldBackLocked() {
 #ifndef NATIVE_TEST
-    const size_t saved = holdBack_.persistAll([](const char* key, float held) {
-        float stored = 0.0f;
-        return nvsReadTotal(key, &stored) && nvsWriteTotal(key, stored > held ? stored - held : 0.0f);
-    });
+    const size_t saved = holdBack_.persistAll(nvsReadTotal, nvsWriteTotal);
     if (saved > 0) {
         LogBuffer::getInstance().logPrintf("Deduction: NVS took %u held-back settlement%s\n",
                                            static_cast<unsigned>(saved), saved == 1 ? "" : "s");
@@ -156,42 +122,30 @@ void DeductionManager::persistHeldBackLocked() {
 #endif
 }
 
-// Subtract the settled snapshot from the LATEST NVS total — deductions added
-// while the write was in flight survive — and remove the key only when no
-// remainder exists.
+// Take the settled snapshot off the LATEST true total (deductions added while
+// the write was in flight survive); remove the key only when nothing remains.
 void DeductionManager::settleSnapshotLocked(const char* uid, float snapshot) {
 #ifndef NATIVE_TEST
-    float latest = 0.0f;
-    // Unreadable: the total is left as it is and the snapshot held back, as
-    // for a refused write. Rewriting it from a guess could drop grams added
-    // while the write was in flight.
-    const bool known = readStoredLocked(uid, &latest);
-    if (!known) latest = snapshot;
-    float remainder = latest - snapshot;
-    bool saved = false;
-    if (!known) {
-        Serial.printf("DeductionManager: could not read the pending total for %s to settle %.1fg\n", uid, snapshot);
-    } else if (remainder > 0.0f) {
-        saved = writePendingLocked(uid, remainder);
-        Serial.printf("DeductionManager: Settled %.1fg for %s (%.1fg added during write stays pending)\n",
-                      snapshot, uid, remainder);
-    } else {
-        saved = writePendingLocked(uid, 0.0f);
-        Serial.printf("DeductionManager: Cleared pending deduction for %s\n", uid);
-    }
-    if (saved) return;
-    // Applied, but still in NVS: held back in RAM, never applied again and
-    // never sent to Spoolman again to make up for the failed write.
     char key[16];
     makeNvsKey(uid, key, sizeof(key));
-    const float applied = remainder > 0.0f ? snapshot : latest;
-    if (holdBack_.add(key, applied)) {
-        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it: held back until the next save\n",
-                                           applied, uid);
+    const DeductionHoldBack::Settled settled = holdBack_.settle(key, snapshot, nvsReadTotal, nvsWriteTotal);
+    if (!settled.known) {
+        Serial.printf("DeductionManager: could not read the pending total for %s to settle %.1fg\n", uid, snapshot);
+    } else if (settled.remainder > 0.0f) {
+        Serial.printf("DeductionManager: Settled %.1fg for %s (%.1fg added during write stays pending)\n",
+                      snapshot, uid, settled.remainder);
     } else {
+        Serial.printf("DeductionManager: Cleared pending deduction for %s\n", uid);
+    }
+    // Applied, but NVS did not take it: held back in RAM, never applied again
+    // and never sent to Spoolman again to make up for the failed write.
+    if (settled.outcome == DeductionHoldBack::Settled::Outcome::Held) {
+        LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it: held back until the next save\n",
+                                           snapshot, uid);
+    } else if (settled.outcome == DeductionHoldBack::Settled::Outcome::NoRoom) {
         LogBuffer::getInstance().logPrintf("Deduction %.1fg for %s applied, NVS kept it and no room to hold it back: "
                                            "it may be applied again\n",
-                                           applied, uid);
+                                           snapshot, uid);
     }
 #else
     (void)uid;
@@ -240,11 +194,12 @@ bool DeductionManager::storePending(const char* uid, float grams) {
         return false;
     }
     // A total that cannot be read is not taken as 0: writing grams alone
-    // over it would lose what was stored.
-    float current = 0.0f;
-    const bool read = readStoredLocked(uid, &current);
-    const float total = current + grams;
-    const bool ok = read && writePendingLocked(uid, total);
+    // over it would lose what was stored. A held-back key adds to its held
+    // total, which stays as it was when the write fails.
+    char key[16];
+    makeNvsKey(uid, key, sizeof(key));
+    float total = 0.0f;
+    const bool ok = holdBack_.store(key, grams, nvsReadTotal, nvsWriteTotal, &total);
     giveMutex();
 
     if (!ok) {
