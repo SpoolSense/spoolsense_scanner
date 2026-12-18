@@ -168,6 +168,21 @@ static int httpPost(const char* path, const char* body, String& response) {
     return code;
 }
 
+static int httpPut(const char* path, const char* body, String& response) {
+    const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
+    char url[256];
+    snprintf(url, sizeof(url), "%s%s", baseUrl, path);
+    spoolmanHttp.begin(spoolmanClient, url);
+    spoolmanHttp.setReuse(false);
+    spoolmanHttp.addHeader("Content-Type", "application/json");
+    int code = spoolmanHttp.PUT(body);
+    if (code > 0) {
+        response = spoolmanHttp.getString();
+    }
+    spoolmanHttp.end();
+    return code;
+}
+
 static int httpPatch(const char* path, const char* body, String& response) {
     const char* baseUrl = ConfigurationManager::getInstance().getSpoolmanURL();
     char url[256];
@@ -2080,8 +2095,12 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
 
+    // Only remaining_weight is read, so the filament, vendor and extra fields
+    // are not kept on the heap.
+    JsonDocument weightOnly;
+    weightOnly["remaining_weight"] = true;
     JsonDocument doc;
-    if (deserializeJson(doc, response)) {
+    if (deserializeJson(doc, response, DeserializationOption::Filter(weightOnly))) {
         xSemaphoreGive(httpMutex_);
         return 0.0f;
     }
@@ -2094,6 +2113,7 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
     float currentRemaining = doc["remaining_weight"] | 0.0f;
+    doc.clear();
     float deduction = (grams > currentRemaining) ? currentRemaining : grams;
     float newRemaining = currentRemaining - deduction;
     if (newRemaining < 0.0f) newRemaining = 0.0f;
@@ -2108,16 +2128,51 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return 0.0f;
     }
 
-    // PATCH with new remaining weight
-    JsonDocument patchDoc;
-    patchDoc["remaining_weight"] = newRemaining;
+    // Spoolman's use endpoint subtracts on the server, so a change made by
+    // something else between the GET above and this call is not overwritten,
+    // and it sets the spool's first and last used dates. The GET still caps
+    // the amount at what is left, as before.
+    JsonDocument useDoc;
+    useDoc["use_weight"] = deduction;
     String body;
-    serializeJson(patchDoc, body);
+    serializeJson(useDoc, body);
 
-    code = httpPatch(path, body.c_str(), response);
+    char usePath[72];
+    snprintf(usePath, sizeof(usePath), "/api/v1/spool/%d/use", spoolId);
+    code = httpPut(usePath, body.c_str(), response);
+
+    // A transport error can come after Spoolman applied the use: read the
+    // spool again so a retry does not take the same grams off twice.
+    if (code < 0) {
+        String check;
+        JsonDocument now;
+        // Under half the deduction, so an unchanged weight never matches.
+        float tol = fminf(0.05f, deduction * 0.5f);
+        if (httpGet(path, check) == 200 &&
+            !deserializeJson(now, check, DeserializationOption::Filter(weightOnly)) &&
+            !now["remaining_weight"].isNull()) {
+            float seen = now["remaining_weight"] | 0.0f;
+            if (fabsf(seen - newRemaining) < tol) {
+                Serial.printf("SpoolmanManager: use reply lost (%d), spool %d shows it applied\n", code, spoolId);
+                code = 200;
+                response = check;
+            } else if (fabsf(seen - currentRemaining) >= tol) {
+                Serial.printf("SpoolmanManager: use reply lost (%d), spool %d changed to %.1fg, cannot tell if applied\n",
+                              code, spoolId, seen);
+                LogBuffer::getInstance().logPrintf("WARN: Spoolman use reply lost for spool %d, kept pending\n", spoolId);
+            }
+        }
+    }
     xSemaphoreGive(httpMutex_);
 
     if (code == 200) {
+        // What Spoolman says is left now, for the log; it may differ from the
+        // estimate when the spool changed in between.
+        JsonDocument after;
+        if (!deserializeJson(after, response, DeserializationOption::Filter(weightOnly)) &&
+            !after["remaining_weight"].isNull()) {
+            newRemaining = after["remaining_weight"] | newRemaining;
+        }
         Serial.printf("SpoolmanManager: Deducted %.1fg from spool %d (%.1fg -> %.1fg)\n",
                       deduction, spoolId, currentRemaining, newRemaining);
         LogBuffer::getInstance().logPrintf("Spoolman: Deducted %.1fg from spool %d\n", deduction, spoolId);
@@ -2128,7 +2183,7 @@ float SpoolmanManager::deductFromSpoolman(const char* uid, float grams, bool* su
         return deduction;
     }
 
-    Serial.printf("SpoolmanManager: deductFromSpoolman — PATCH failed (HTTP %d)\n", code);
+    Serial.printf("SpoolmanManager: deductFromSpoolman — use failed (HTTP %d)\n", code);
     LogBuffer::getInstance().logPrintf("ERROR: Spoolman deduction failed, HTTP %d\n", code);
     return 0.0f;
 }
