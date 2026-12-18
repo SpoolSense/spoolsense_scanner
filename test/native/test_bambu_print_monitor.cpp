@@ -641,6 +641,13 @@ static void testPartialSlots() {
           "a colour alone changes the colour and keeps the type");
     CHECK(is(send(m, tray(0, "\"id\":\"1\",\"tray_type\":null,\"remain\":5")), NOTHING) && shows(m, 0, 1) == "present/type/PLA",
           "a tray_type the report rejected counts as missing");
+    CHECK(is(send(m, "{\"print\":{\"ams\":{\"ams\":[{\"id\":0,\"tray\":[{\"id\":1,\"remain\":null}]}]}}}"), NOTHING) &&
+          lastAccepted && shows(m, 0, 1) == "present/type/PLA" && m.findTray(0, 1)->color == 0x445566FF,
+          "no bits: a slot whose only field was rejected is not an empty slot");
+    CHECK(is(send(m, tray(0, "\"id\":\"1\",\"tray_type\":5")), NOTHING) && is(send(m, tray(0, "\"id\":\"1\",\"tray_color\":\"zz\"")), NOTHING) &&
+          is(send(m, tray(0, "\"id\":\"1\",\"state\":null")), NOTHING) && is(send(m, tray(0, "\"id\":\"1\",\"state\":3,\"remain\":{}")), NOTHING) &&
+          shows(m, 0, 1) == "present/type/PLA",
+          "nor is one whose other fields were all rejected");
     CHECK(is(send(m, tray(0, "\"id\":\"1\",\"state\":160")), {"Out(0,1)", "Tray(0,1)"}) && shows(m, 0, 1) == "absent/type/undescribed" &&
           m.findTray(0, 1)->type[0] == '\0',
           "no bits: a slot with only an id and a state is an empty slot");

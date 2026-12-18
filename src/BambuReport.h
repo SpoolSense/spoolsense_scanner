@@ -35,11 +35,16 @@
 // older printer may send a slot with only the field that changed. So each
 // slot field has its flag too, and a slot without a tray_type is merely not
 // described by this message. Whether it is empty is for the reader to decide,
-// from the bit or from the slot being bare().
+// from the bit or from the slot being bare(). A slot with a field that was
+// rejected is not bare: it said something, only not in a form this parser reads.
 //
 // A key that comes twice in one object is read like any JSON reader would:
-// the last one counts. That holds for the lists as well: a second ams_mapping,
-// ams_mapping2, unit list or tray list replaces the first one whole.
+// the last one counts. That holds for the lists and for the objects the fields
+// sit in as well: a second print, ams, device or extruder object, info list,
+// ams_mapping, ams_mapping2, unit list or tray list replaces the first one
+// whole. One of the wrong kind, such as an array or a plain value where an
+// object belongs, clears the first one as well and is counted in
+// fieldsRejected.
 //
 // The printer is not consistent about types: plate_idx is "1" in one message
 // and 1 in another, unit and slot ids are strings of digits. Whole numbers are
@@ -75,6 +80,7 @@ struct BambuReportSlot {
     bool hasInfoIdx;
     bool hasState;
     bool hasRemain;
+    uint8_t rejected;  // one bit per field whose last value was rejected; the id has none
     uint32_t color;  // 0xRRGGBBAA
     int32_t state;
     int32_t remain;  // percent left; the printer sends -1 when it cannot tell
@@ -82,8 +88,9 @@ struct BambuReportSlot {
     char infoIdx[INFO_IDX_MAX];
 
     // Nothing but an id and perhaps a state: how a P3C shows a slot it has
-    // nothing to say about, an empty one above all.
-    bool bare() const { return !hasType && !hasColor && !hasInfoIdx && !hasRemain; }
+    // nothing to say about, an empty one above all. A field that was there
+    // but rejected makes the slot malformed, not bare.
+    bool bare() const { return !hasType && !hasColor && !hasInfoIdx && !hasRemain && rejected == 0; }
 };
 
 struct BambuReportUnit {
@@ -233,6 +240,7 @@ private:
         "slot_id", "tray_exist_bits",
     };
     static_assert(sizeof(KEYS) / sizeof(KEYS[0]) == KEY_COUNT, "KEYS and Key must match");
+    static_assert(K_REMAIN - K_TRAY_TYPE < 8, "the slot fields after the id fit BambuReportSlot::rejected");
 
     BambuJsonScan scan_;
     BambuReport* report_ = nullptr;
@@ -261,29 +269,100 @@ private:
         static_cast<BambuReportParser*>(context)->opened(scan);
     }
 
+    enum class Kind : uint8_t { Value, Object, Array };
+
     // A container sits at depth - 1 levels, like a value, and is rejected
-    // where a single value belongs. Each list starts afresh where its array
-    // opens, so a key that comes twice leaves the last list and nothing of the
-    // one before.
+    // where a single value belongs. Each object or list the parser reads
+    // fields from starts afresh where it opens, so a key that comes twice
+    // leaves the last one and nothing of the one before.
     void opened(const BambuJsonScan& scan) {
         const size_t depth = scan.depth();
+        replaced(scan, depth - 1, scan.isArray(depth - 1) ? Kind::Array : Kind::Object);
         handle(scan, depth - 1, CONTAINER);
-        if (scan.key(0) != K_PRINT || !scan.isArray(depth - 1)) return;
+    }
+
+    // A value of any kind at `depth` levels. Where fields are read from what
+    // sits there, whatever an earlier one of the same key gave is cleared;
+    // a value that is not the object or list wanted there is also rejected.
+    void replaced(const BambuJsonScan& scan, size_t depth, Kind kind) {
+        if (depth == 0 || scan.key(0) != K_PRINT) return;
         const uint16_t field = scan.key(1);
-        if (depth == 3 && field == K_AMS_MAPPING) {
-            flatSeen_ = 0;
-            memset(flatSlots_, 0, sizeof(flatSlots_));
-        } else if (depth == 3 && field == K_AMS_MAPPING2) {
-            pairSeen_ = 0;
-            memset(pairAms_, -1, sizeof(pairAms_));
-            memset(pairSlot_, -1, sizeof(pairSlot_));
-        } else if (depth == 4 && field == K_AMS && scan.key(2) == K_AMS) {
-            closeUnit();
-            forgetUnit();
-            report_->unitCount = 0;
-        } else if (depth == 6 && field == K_AMS && scan.key(2) == K_AMS && scan.key(4) == K_TRAY) {
-            trayListOpened(scan.index(3));
+        Kind wanted = Kind::Object;
+        if (depth == 1) {
+            clearPrint();
+        } else if (depth == 2 && field == K_AMS) {
+            clearAms();
+        } else if (field == K_DEVICE && sourcePath(scan, depth)) {
+            clearSource();
+            if (depth == 4) wanted = Kind::Array;
+        } else {
+            wanted = Kind::Array;
+            if (depth == 2 && field == K_AMS_MAPPING) {
+                clearFlat();
+            } else if (depth == 2 && field == K_AMS_MAPPING2) {
+                clearPairs();
+            } else if (depth == 3 && field == K_AMS && scan.key(2) == K_AMS) {
+                clearUnits();
+            } else if (depth == 5 && field == K_AMS && scan.key(2) == K_AMS &&
+                       scan.index(3) != BambuJsonScan::NO_INDEX && scan.key(4) == K_TRAY) {
+                trayListOpened(scan.index(3));
+            } else {
+                return;
+            }
         }
+        if (kind != wanted) reject();
+    }
+
+    // print.device, print.device.extruder or print.device.extruder.info
+    static bool sourcePath(const BambuJsonScan& scan, size_t depth) {
+        if (depth == 2) return true;
+        if (depth < 2 || depth > 4 || scan.key(2) != K_EXTRUDER) return false;
+        return depth == 3 || scan.key(3) == K_INFO;
+    }
+
+    // Everything read under print. The counts of what was dropped or rejected
+    // cover the whole message and stay.
+    void clearPrint() {
+        closeUnit();
+        forgetUnit();
+        BambuReport& r = *report_;
+        const uint32_t unitsDropped = r.unitsDropped;
+        const uint32_t slotsDropped = r.slotsDropped;
+        const uint32_t fieldsRejected = r.fieldsRejected;
+        memset(static_cast<void*>(&r), 0, sizeof(r));
+        r.unitsDropped = unitsDropped;
+        r.slotsDropped = slotsDropped;
+        r.fieldsRejected = fieldsRejected;
+        clearFlat();
+        clearPairs();
+    }
+
+    void clearAms() {
+        clearUnits();
+        report_->hasTrayExistBits = false;
+        report_->trayExistBits = 0;
+    }
+
+    void clearUnits() {
+        closeUnit();
+        forgetUnit();
+        report_->unitCount = 0;
+    }
+
+    void clearSource() {
+        report_->hasSourceId = false;
+        report_->sourceId = 0;
+    }
+
+    void clearFlat() {
+        flatSeen_ = 0;
+        memset(flatSlots_, 0, sizeof(flatSlots_));
+    }
+
+    void clearPairs() {
+        pairSeen_ = 0;
+        memset(pairAms_, -1, sizeof(pairAms_));
+        memset(pairSlot_, -1, sizeof(pairSlot_));
     }
 
     // Only the unit being filled can have had a tray list before this one.
@@ -294,7 +373,9 @@ private:
     }
 
     static void onValue(void* context, const BambuJsonScan& scan, const BambuJsonValue& value) {
-        static_cast<BambuReportParser*>(context)->handle(scan, scan.depth(), value);
+        BambuReportParser* self = static_cast<BambuReportParser*>(context);
+        self->replaced(scan, scan.depth(), Kind::Value);
+        self->handle(scan, scan.depth(), value);
     }
 
     static bool isString(const BambuJsonValue& v) { return v.type == BambuJsonType::String; }
@@ -499,6 +580,7 @@ private:
     }
 
     void slotField(BambuReportSlot* slot, uint16_t field, const BambuJsonValue& v) {
+        const uint32_t rejectedBefore = report_->fieldsRejected;
         int32_t id = 0;
         switch (field) {
             case K_ID:
@@ -516,8 +598,12 @@ private:
             case K_TRAY_INFO_IDX: slot->hasInfoIdx = takeText(v, slot->infoIdx, sizeof(slot->infoIdx)); break;
             case K_STATE:         slot->hasState = takeInt(v, &slot->state); break;
             case K_REMAIN:        slot->hasRemain = takeInt(v, &slot->remain); break;
-            default: break;
+            default: return;
         }
+        if (field == K_ID) return;
+        const uint8_t bit = static_cast<uint8_t>(1u << (field - K_TRAY_TYPE));
+        if (report_->fieldsRejected != rejectedBefore) slot->rejected |= bit;
+        else slot->rejected &= static_cast<uint8_t>(~bit);
     }
 
     static uint64_t hexNumber(const char* hex, size_t digits) {

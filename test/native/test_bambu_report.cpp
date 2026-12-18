@@ -590,8 +590,8 @@ static void testUnitsAndSlots() {
           !slot(0, 0).hasColor && report.slotsDropped == 1 && report.fieldsRejected == 4,
           "a slot field that is an array or an object is not read, and is rejected");
     CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}],\"ams\":{\"x\":{\"id\":\"7\"}}}")) &&
-          report.unitCount == 1 && report.units[0].id == 0 && report.units[0].slotCount == 1 && report.unitsDropped == 0,
-          "a unit list that is an object holds no units, also after a real one");
+          report.unitCount == 0 && report.unitsDropped == 0 && report.fieldsRejected == 1,
+          "a unit list that is an object holds no units, clears a real one before it and is rejected");
     CHECK(parse(amsMsg("\"0\",7,[{\"id\":\"1\"}],{\"id\":\"2\"}")) && report.unitCount == 1 && report.units[0].id == 2,
           "elements of the unit list that are not objects are passed over");
 }
@@ -618,8 +618,21 @@ static void testSlotFlags() {
     CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_type\":null,\"tray_info_idx\":\"GFA00\",\"tray_info_idx\":7,"
                        "\"tray_color\":\"112233FF\",\"tray_color\":7,\"remain\":5,\"remain\":\"x\"}]}")) &&
           !slot(0, 0).hasType && !slot(0, 0).loaded && !slot(0, 0).hasInfoIdx && !slot(0, 0).hasColor && !slot(0, 0).hasRemain &&
-          slot(0, 0).bare() && report.fieldsRejected == 4,
-          "a field that was rejected the second time counts as not said");
+          !slot(0, 0).bare() && report.fieldsRejected == 4,
+          "a field that was rejected the second time counts as not said, and the slot is not bare");
+    for (const char* field : {"\"remain\":null", "\"tray_type\":5", "\"tray_color\":\"zz\"", "\"tray_info_idx\":[]",
+                              "\"state\":null", "\"remain\":{}"}) {
+        CHECK(parse(amsMsg(std::string("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",") + field + "}]}")) &&
+              report.units[0].slotCount == 1 && !slot(0, 0).bare() && report.fieldsRejected == 1,
+              (std::string("a slot with a field it could not read is not bare: ") + field).c_str());
+    }
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"state\":null,\"state\":3,\"remain\":\"x\",\"remain\":5,\"remain\":null,\"remain\":2}]}")) &&
+          slot(0, 0).hasState && slot(0, 0).hasRemain && slot(0, 0).remain == 2 &&
+          parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"state\":null,\"state\":3}]}")) && slot(0, 0).bare(),
+          "a field read well the last time counts as read: a state that came good leaves the slot bare");
+    CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"remain\":null},{\"id\":\"2\"}]}")) &&
+          !slot(0, 0).bare() && slot(0, 1).bare(),
+          "a rejected field marks its own slot only");
 }
 
 static void testDroppedUnitsAndSlots() {
@@ -785,8 +798,9 @@ static void testRepeatedLists() {
           "a second ams_mapping replaces the first: nothing of [0,1] is left");
     CHECK(parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":[]")) && mapIs({}) &&
           parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":[[9],[9],[9],5]")) && mapIs({-1, 0, -1, 0, -1, 0, 1, 1}) &&
-          parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":{\"0\":7}")) && mapIs({0, 0, 0, 1, 0, 2}),
-          "also when the second one is empty or starts with something else; one that is no array changes nothing");
+          parse(printMsg("\"ams_mapping\":[0,1,2],\"ams_mapping\":{\"0\":7}")) && mapIs({}) && report.fieldsRejected == 1 &&
+          parse(printMsg("\"ams_mapping2\":[" + pair(1, 1) + "],\"ams_mapping2\":null")) && mapIs({}) && report.fieldsRejected == 1,
+          "also when the second one is empty or starts with something else; one that is no array clears it and is rejected");
     CHECK(parse(printMsg("\"ams_mapping\":[0,1,[9],3]")) && mapIs({0, 0, 0, 1, -1, 0, 0, 3}) &&
           parse(printMsg("\"ams_mapping\":[0,1,[9]]")) && mapIs({0, 0, 0, 1, -1, 0}) &&
           parse("{\"print\":{\"ams_mapping\":[0,1],\"ams_mapping2\":[" + pair(1, 1) + "],\"zz\":{\"ams_mapping\":[],\"ams_mapping2\":[]}},"
@@ -985,9 +999,9 @@ static void testContainerAtScalarField() {
     CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_type\":{},\"tray_color\":\"112233FF\","
                        "\"tray_color\":[],\"tray_info_idx\":\"GFA00\",\"tray_info_idx\":{},\"state\":3,\"state\":[0],\"remain\":5,"
                        "\"remain\":{\"a\":1}}]}")) &&
-          report.unitCount == 1 && report.units[0].slotCount == 1 && report.units[0].slots[0].bare() &&
+          report.unitCount == 1 && report.units[0].slotCount == 1 && !report.units[0].slots[0].bare() &&
           !report.units[0].slots[0].hasState && !report.units[0].slots[0].loaded && report.fieldsRejected == 5,
-          "the fields of a slot");
+          "the fields of a slot; the slot is malformed, not bare");
     CHECK(parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":{},\"tray_type\":\"PLA\"}]}")) && report.units[0].slotCount == 0 &&
           report.slotsDropped == 1 && report.fieldsRejected == 1,
           "a slot id");
@@ -1048,6 +1062,72 @@ static void testTrayListWithoutUnit() {
     CHECK(parser.finish() && g.report.unitCount == 1 && g.report.units[0].slotCount == 1 && g.report.units[0].slots[0].index == 3 &&
           guardsIntact(g),
           "a second tray list under a live unit still replaces the first");
+}
+
+// The objects the fields sit in follow the last-key rule like the lists do.
+static void testRepeatedParents() {
+    CHECK(parse("{\"print\":{\"gcode_state\":\"FINISH\"},\"print\":{}}") && !report.hasGcodeState,
+          "a second print object replaces the first: no gcode_state is left");
+
+    static BambuReport alone;
+    const std::string first =
+        "\"command\":\"project_file\",\"result\":\"SUCCESS\",\"url\":\"ftp://a\",\"param\":\"p\",\"md5\":\"00112233445566778899aabbccddeeff\","
+        "\"plate_idx\":1,\"use_ams\":true,\"subtask_name\":\"Old\",\"gcode_state\":\"RUNNING\",\"layer_num\":7,\"total_layer_num\":9,"
+        "\"mc_percent\":5,\"ams_mapping\":[0,1],\"ams_mapping2\":[" + pair(0, 0) + "],"
+        "\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]}},"
+        "\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\",\"tray_type\":\"PLA\"}]}],\"tray_exist_bits\":\"2\"}";
+    const std::string second = "\"layer_num\":3";
+    parseInto(&alone, printMsg(second));
+    CHECK(parse("{\"print\":{" + first + "},\"print\":{" + second + "}}") && memcmp(&alone, &report, sizeof(report)) == 0,
+          "nothing of the first print object is left, lists and units included");
+    CHECK(parse("{\"print\":{" + first + "},\"print\":{" + first + "},\"print\":{" + second + "}}") &&
+          memcmp(&alone, &report, sizeof(report)) == 0,
+          "also after several");
+    CHECK(parse("{\"print\":{\"layer_num\":3},\"print\":[1]}") && !report.hasLayerNum && report.fieldsRejected == 1 &&
+          parse("{\"print\":{\"layer_num\":3},\"print\":\"x\"}") && !report.hasLayerNum && report.fieldsRejected == 1 &&
+          parse("{\"print\":{\"layer_num\":3},\"print\":null,\"print\":{\"mc_percent\":4}}") && !report.hasLayerNum &&
+          report.hasPercent && report.fieldsRejected == 1,
+          "a print that is no object clears the one before as well and is rejected");
+
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}]}],\"tray_exist_bits\":\"2\"},\"ams\":{}")) &&
+          report.unitCount == 0 && !report.hasTrayExistBits && report.trayExistBits == 0,
+          "a second ams object replaces the first: no unit and no bits are left");
+    CHECK(parse(printMsg("\"ams\":{\"tray_exist_bits\":\"2\"},\"ams\":{\"ams\":[{\"id\":\"1\"}]}")) && !report.hasTrayExistBits &&
+          report.unitCount == 1 && report.units[0].id == 1 && report.unitsDropped == 0,
+          "only what the last ams object says is kept");
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"tray\":[{\"id\":\"0\"}]}]},\"ams\":{}")) && report.unitCount == 0 &&
+          report.unitsDropped == 1,
+          "a unit without id in the first ams object is still counted as dropped");
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\"}],\"tray_exist_bits\":\"2\"},\"ams\":[]")) && !report.hasTrayExistBits &&
+          report.unitCount == 0 && report.fieldsRejected == 1 &&
+          parse(printMsg("\"ams\":{\"tray_exist_bits\":\"2\"},\"ams\":7")) && !report.hasTrayExistBits && report.fieldsRejected == 1,
+          "an ams that is no object clears the one before as well and is rejected");
+    CHECK(parse(printMsg("\"ams\":{\"ams\":[{\"id\":\"0\"}],\"ams\":{}}")) && report.unitCount == 0 && report.fieldsRejected == 1 &&
+          parse(amsMsg("{\"id\":\"0\",\"tray\":[{\"id\":\"1\"}],\"tray\":\"x\"}")) && report.unitCount == 1 &&
+          report.units[0].slotCount == 0 && report.fieldsRejected == 1,
+          "so does a unit list or a tray list that is no array");
+
+    CHECK(parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]}},\"device\":{}")) && !report.hasSourceId &&
+          parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]},\"extruder\":{}}")) && !report.hasSourceId &&
+          parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}],\"info\":[]}}")) && !report.hasSourceId,
+          "a second device, extruder or info list takes the source with it");
+    CHECK(parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]}},\"device\":{\"extruder\":{\"info\":[{\"snow\":3}]}}")) &&
+          report.hasSourceId && report.sourceId == 3 &&
+          parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}],\"info\":{}}}")) && !report.hasSourceId &&
+          report.fieldsRejected == 1 &&
+          parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]},\"extruder\":[]}")) && !report.hasSourceId &&
+          report.fieldsRejected == 1 &&
+          parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]}},\"device\":5")) && !report.hasSourceId &&
+          report.fieldsRejected == 1,
+          "the last one gives the source; a device, extruder or info of the wrong kind clears it and is rejected");
+    CHECK(parse(printMsg("\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]},\"zz\":{}},\"zz\":{\"device\":{}}")) && report.sourceId == 2 &&
+          parse("{\"print\":{\"device\":{\"extruder\":{\"info\":[{\"snow\":2}]}}},\"system\":{\"device\":{},\"print\":{}}}") &&
+          report.sourceId == 2,
+          "objects of the same name somewhere else replace nothing");
+
+    CHECK(sameInChunks("{\"print\":{" + first + "},\"print\":{" + second + "}}") &&
+          sameInChunks(printMsg("\"ams\":{\"ams\":[{\"tray\":[{\"id\":\"0\"}]}]},\"ams\":{\"ams\":[{\"id\":\"1\"}]}")),
+          "the same in any chunking");
 }
 
 static void testReuse() {
@@ -1121,6 +1201,7 @@ int main() {
     testRejectedReplacement();
     testContainerAtScalarField();
     testTrayListWithoutUnit();
+    testRepeatedParents();
     printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;
 }

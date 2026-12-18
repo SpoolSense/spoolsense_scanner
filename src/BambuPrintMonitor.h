@@ -61,7 +61,8 @@
 // only its remaining filament keeps its type and colour. A slot loses its
 // description, colour included, when the report gives it an empty tray_type,
 // when the report's bit says the slot is empty and no type came with it, or,
-// for a tray that never had a bit, when the slot is listed bare. A spool that
+// for a tray that never had a bit, when the slot is listed bare. A slot whose
+// fields were all rejected is not bare and leaves the tray as it was. A spool that
 // the bits alone take out takes its description with it: SpoolRemoved, then
 // TrayChanged if it was described.
 //
@@ -344,8 +345,8 @@ private:
     // A slot listed without a tray_type: is that because it is empty? The bit
     // says so when this report has one. A tray that goes by its bit is not
     // judged without it. Otherwise a slot with nothing but an id and a state
-    // is how a printer shows an empty slot, and a slot with any other field
-    // is a partial update.
+    // is how a printer shows an empty slot, and a slot with any other field,
+    // read or rejected, is a partial update.
     static bool emptied(const BambuReport& report, const BambuTrayState& tray, const BambuReportSlot& seen) {
         if (hasBit(report, tray)) return !report.spoolPresent(tray.flatIndex);
         return !tray.presentByBit && seen.bare();
