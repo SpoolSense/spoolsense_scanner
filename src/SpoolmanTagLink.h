@@ -11,6 +11,7 @@ struct NativeTagTrace {
     int code = 0;              // HTTP status of the last request, < 0 transport error
     int32_t holderSpool = -1;
     int32_t holderFilament = -1;
+    bool changed = false;      // Linked by a POST that put the tag on the spool (new or moved)
 };
 
 // The 409 holder, when the body names a spool or filament.
@@ -63,13 +64,15 @@ inline bool nativeTagBody(char* body, size_t size, const char* key, const char* 
 //                                           returns NotChecked, both without a request
 //   post(spool, body, conflict, size)    -> HTTP code; fills conflict on 409
 //   del(spool, key)                      -> HTTP code
-//   state(spool, key, fmt, fmtSize)      -> 1 archived, 0 active, -1 unknown; when
+//   state(spool, key, fmt, fmtSize, holds) -> 1 archived, 0 active, -1 unknown; when
 //                                           fmt is set, fills it with the stored
 //                                           format of tag `key` on that spool, or
-//                                           leaves it "" when unknown
+//                                           leaves it "" when unknown; when holds
+//                                           is set, true if the spool has tag `key`
 // Failed means the tag is not on spoolId and the caller must report it, so it
 // is retried. A move that fails after the unlink puts the tag back on its
 // holder; only if that also fails is the tag left on no spool (trace says so).
+// t.changed: Linked, and the tag was not on spoolId before this call.
 template <typename Support, typename Post, typename Del, typename State>
 NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* format,
                               bool allowMoveFromActive, Support support, Post post, Del del,
@@ -84,7 +87,8 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
 
     // Spoolman links a tag to an archived spool too, and that spool never
     // matches a scan. Checked before the holder is touched.
-    int targetArchived = state(spoolId, key, nullptr, 0);
+    bool targetHolds = false;
+    int targetArchived = state(spoolId, key, nullptr, 0, &targetHolds);
     if (targetArchived != 0) {
         t.step = targetArchived > 0 ? "target archived" : "target state unknown";
         return NativeTagResult::Failed;
@@ -102,7 +106,11 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
 
     t.step = "link";
     t.code = post(spoolId, body, conflict, sizeof(conflict));
-    if (t.code != 409) return tagLinkStatusOk(t.code) ? NativeTagResult::Linked : NativeTagResult::Failed;
+    if (t.code != 409) {
+        if (!tagLinkStatusOk(t.code)) return NativeTagResult::Failed;
+        t.changed = !targetHolds;  // Spoolman answers a re-link like a new one
+        return NativeTagResult::Linked;
+    }
 
     if (!parseTagConflictBody(conflict, t.holderSpool, t.holderFilament)) {
         t.step = "409 unreadable";
@@ -111,7 +119,7 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
     int holderArchived = -1;
     char holderFormat[NATIVE_TAG_FORMAT_BUF] = "";
     if (t.holderSpool > 0 && t.holderSpool != spoolId) {
-        holderArchived = state(t.holderSpool, key, holderFormat, sizeof(holderFormat));
+        holderArchived = state(t.holderSpool, key, holderFormat, sizeof(holderFormat), nullptr);
     }
 
     switch (tagConflictAction(t.holderSpool, t.holderFilament, holderArchived, allowMoveFromActive, spoolId)) {
@@ -164,11 +172,15 @@ NativeTagResult linkNativeTag(int32_t spoolId, const char* key, const char* form
     t.step = "move";
     conflict[0] = '\0';
     t.code = post(spoolId, body, conflict, sizeof(conflict));
-    if (tagLinkStatusOk(t.code) || heldBy(t.code) == spoolId) return NativeTagResult::Linked;
+    if (tagLinkStatusOk(t.code) || heldBy(t.code) == spoolId) {
+        t.changed = true;
+        return NativeTagResult::Linked;
+    }
 
     int32_t now = restore();
     if (now == spoolId) {
         t.step = "move landed, reply lost";
+        t.changed = true;
         return NativeTagResult::Linked;
     }
     t.step = (now == holder) ? "move failed, restored" : "move failed, tag not restored";

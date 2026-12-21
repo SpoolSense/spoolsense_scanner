@@ -466,10 +466,12 @@ struct FakeTagServer {
         if (holderSpool == spool) { holderSpool = grabAfterDel; format[0] = '\0'; code = 204; }
         return f ? f->code : code;
     }
-    int state(int32_t spool, const char* key, char* fmt, size_t fmtSize) {
+    int state(int32_t spool, const char* key, char* fmt, size_t fmtSize, bool* holds) {
         gets++;
         if (fmt != nullptr && fmtSize > 0) fmt[0] = '\0';
+        if (holds != nullptr) *holds = false;
         if (fault(Get, spool)) return -1;
+        if (holds != nullptr) *holds = spool == holderSpool;
         if (fmt != nullptr && spool == holderSpool) storedTagFormatFor(key, "DEADBEEF0001", format, fmt, fmtSize);
         return archived[spool] ? 1 : 0;
     }
@@ -487,7 +489,10 @@ struct FakeTagServer {
                 (void)key;
                 return del(sp);
             },
-            [this](int32_t sp, const char* k, char* fmt, size_t n) { return state(sp, k, fmt, n); }, t);
+            [this](int32_t sp, const char* k, char* fmt, size_t n, bool* holds) {
+                return state(sp, k, fmt, n, holds);
+            },
+            t);
         if (trace) *trace = t;
         return r;
     }
@@ -642,6 +647,72 @@ static void testLinkFlow() {
     {
         CHECK(nativeTagLinkSettled(R::Linked) && nativeTagLinkSettled(R::LeftAlone) &&
               !nativeTagLinkSettled(R::Failed), "L26 settled: linked and left alone yes, failed no");
+    }
+
+    // changed: the tag was put on the spool by this call (re-report the scan, #402)
+    NativeTagTrace t;
+    {
+        F s;
+        CHECK(s.link(20, false, &t) == R::Linked && t.changed, "N1 free tag linked: changed");
+    }
+    {
+        F s; s.holderSpool = 20;
+        CHECK(s.link(20, false, &t) == R::Linked && !t.changed && s.posts == 1,
+              "N2 re-link to the spool that holds it (POST 200): not changed");
+    }
+    {
+        F s; s.holderSpool = 8; s.conflictBody = "{\"message\":\"x\",\"spool_id\":20,\"filament_id\":null}";
+        CHECK(s.link(20, true, &t) == R::Linked && !t.changed && strcmp(t.step, "already linked") == 0,
+              "N3 409 naming the target (already linked): not changed");
+    }
+    {
+        F s; s.holderSpool = 8;
+        CHECK(s.link(20, true, &t) == R::Linked && t.changed && s.holderSpool == 20, "N4 moved off an active holder: changed");
+    }
+    {
+        F s; s.holderSpool = 8; s.archived[8] = true;
+        CHECK(s.link(20, false, &t) == R::Linked && t.changed, "N5 moved off an archived holder: changed");
+    }
+    {
+        F s; s.holderSpool = 8;
+        s.passFirstPost(20);
+        s.fail(F::Post, 20, -11, true);
+        CHECK(s.link(20, true, &t) == R::Linked && t.changed, "N6 move reply lost but applied: changed");
+    }
+    {
+        F s; s.holderSpool = 8;
+        s.passFirstPost(20);
+        s.fail(F::Post, 20, 500, true);
+        CHECK(s.link(20, true, &t) == R::Linked && t.changed && strcmp(t.step, "move landed, reply lost") == 0,
+              "N7 move landed, found by the restore: changed");
+    }
+    {
+        F s; s.holderSpool = 8;
+        CHECK(s.link(20, false, &t) == R::LeftAlone && !t.changed, "N8 left on holder: not changed");
+    }
+    {
+        F s; s.fail(F::Post, 20, 500);
+        CHECK(s.link(20, false, &t) == R::Failed && !t.changed, "N9 failed: not changed");
+    }
+    {
+        F s; s.support = NativeTagSupport::No;
+        CHECK(s.link(20, false, &t) == R::Skipped && !t.changed, "N10 skipped: not changed");
+    }
+    {
+        F s; s.holderSpool = 20; s.fail(F::Get, 20, -1);
+        CHECK(s.link(20, false, &t) == R::Failed && !t.changed, "N11 target state unreadable: not changed");
+    }
+    {
+        // A stale trace never leaks into the next call
+        F s;
+        s.link(20, false, &t);
+        F s2; s2.support = NativeTagSupport::No;
+        CHECK(s2.link(20, false, &t) == R::Skipped && !t.changed, "N12 trace reset per call");
+    }
+    {
+        CHECK(tagRowIsKey("DEADBEEF0001", "de:ad:be:ef:00:01") && !tagRowIsKey("DEADBEEF0001", "DEADBEEF0002") &&
+                  !tagRowIsKey("DEADBEEF0001", "zz") && !tagRowIsKey(nullptr, "DEADBEEF0001"),
+              "N13 tag row match by canonical uid");
     }
 }
 
@@ -981,7 +1052,7 @@ static void testClockAndBody() {
     NativeTagResult r = linkNativeTag(
         20, "DEADBEEF0001", longFormat, false, []() { return NativeTagSupport::Yes; },
         [&](int32_t, const char*, char*, size_t) { posts++; return 201; },
-        [](int32_t, const char*) { return 204; }, [](int32_t, const char*, char*, size_t) { return 0; }, t);
+        [](int32_t, const char*) { return 204; }, [](int32_t, const char*, char*, size_t, bool*) { return 0; }, t);
     CHECK(r == NativeTagResult::Failed && posts == 0 && strcmp(t.step, "body too long") == 0,
           "C2 a link body that does not fit is never sent cut short");
 
@@ -997,13 +1068,13 @@ static void testClockAndBody() {
     };
     r = linkNativeTag(20, "DEADBEEF0001", nativeTagFormat("OpenPrintTag"), true,
                       []() { return NativeTagSupport::Yes; }, record,
-                      [](int32_t, const char*) { return 204; }, [](int32_t, const char*, char*, size_t) { return 0; }, t);
+                      [](int32_t, const char*) { return 204; }, [](int32_t, const char*, char*, size_t, bool*) { return 0; }, t);
     CHECK(n >= 1 && strcmp(bodies[0], "{\"uid\":\"DEADBEEF0001\",\"format\":\"openprinttag\"}") == 0,
           "F2 known format is sent");
     n = 0;
     r = linkNativeTag(20, "DEADBEEF0001", nativeTagFormat(""), true,
                       []() { return NativeTagSupport::Yes; }, record,
-                      [](int32_t, const char*) { return 204; }, [](int32_t, const char*, char*, size_t) { return 0; }, t);
+                      [](int32_t, const char*) { return 204; }, [](int32_t, const char*, char*, size_t, bool*) { return 0; }, t);
     bool allBare = n == 3;
     for (int i = 0; i < n; i++) allBare = allBare && strcmp(bodies[i], "{\"uid\":\"DEADBEEF0001\"}") == 0;
     CHECK(allBare, "F2 unknown format: link, move and restore POSTs all carry no format");
