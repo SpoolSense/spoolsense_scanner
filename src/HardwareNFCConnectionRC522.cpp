@@ -1,7 +1,6 @@
 #include "HardwareNFCConnectionRC522.h"
 
 #include "BoardPins.h"
-#include "ConfigurationManager.h"
 #include "SharedSPIBus.h"
 #include "NfcSpiBus.h"
 
@@ -44,6 +43,12 @@ HardwareNFCConnectionRC522::HardwareNFCConnectionRC522() {
     hal_.user_ctx = this;
 }
 
+HardwareNFCConnectionRC522::HardwareNFCConnectionRC522(const NfcReaderPins& pins)
+    : HardwareNFCConnectionRC522() {
+    pins_ = pins;
+    explicitPins_ = true;
+}
+
 HardwareNFCConnectionRC522::~HardwareNFCConnectionRC522() {
     releaseReader();
 }
@@ -62,32 +67,11 @@ void HardwareNFCConnectionRC522::releaseReader() {
 }
 
 bool HardwareNFCConnectionRC522::begin() {
-    // Implements NFCConnectionI::begin(). Pin values come from the same
-    // ConfigurationManager slots used by PN5180/PN532; BUSY is not used.
-    auto& cfg = ConfigurationManager::getInstance();
-    pinRst_ = cfg.getNfcPin(NfcPinId::Rst);
-    pinSs_ = cfg.getNfcPin(NfcPinId::Nss);
-    pinSck_ = cfg.getNfcPin(NfcPinId::Sck);
-    pinMosi_ = cfg.getNfcPin(NfcPinId::Mosi);
-    pinMiso_ = cfg.getNfcPin(NfcPinId::Miso);
+    if (!explicitPins_ && !prepareDefaultNfcReader(NfcReaderType::RC522, pins_)) return false;
 
     Serial.printf("RC522: starting — RST=%u SS=%u SCK=%u MOSI=%u MISO=%u SPI=%lu Hz\n",
-                  pinRst_, pinSs_, pinSck_, pinMosi_, pinMiso_,
+                  pins_.rst, pins_.nss, pins_.sck, pins_.mosi, pins_.miso,
                   static_cast<unsigned long>(RC522_SPI_HZ));
-
-#if defined(BOARD_SHARED_SPI)
-    if (!SharedSPIBus::begin(pinSck_, pinMiso_, pinMosi_, pinSs_, PIN_TFT_CS)) {
-        Serial.println("RC522: shared SPI initialization failed");
-        return false;
-    }
-    SPIClass* spiBus = &SharedSPIBus::bus();
-#else
-    // Arduino's global SPI is the TFT's host on the WROOM (VSPI) and the
-    // S3-Zero (SPI2). Take the peripheral the PN5180 uses on this board.
-    static SPIClass nfcSpi(PN5180_SPI_BUS);
-    nfcSpi.begin(pinSck_, pinMiso_, pinMosi_, pinSs_);
-    SPIClass* spiBus = &nfcSpi;
-#endif
 
     SharedSPIBus::Guard spiGuard;
     if (!spiGuard) {
@@ -99,20 +83,20 @@ bool HardwareNFCConnectionRC522::begin() {
 
     // Most RC522 breakouts expose the MFRC522 NRSTPD pin as RST. Give the
     // chip a deterministic power-down/reset pulse before the library's soft reset.
-    pinMode(pinRst_, OUTPUT);
-    digitalWrite(pinRst_, LOW);
+    pinMode(pins_.rst, OUTPUT);
+    digitalWrite(pins_.rst, LOW);
     delay(5);
-    digitalWrite(pinRst_, HIGH);
+    digitalWrite(pins_.rst, HIGH);
     delay(50);
 
-    chipSelect_ = new MFRC522DriverPinSimple(pinSs_);
+    chipSelect_ = new MFRC522DriverPinSimple(pins_.nss);
     if (!chipSelect_) {
         Serial.println("RC522: failed to allocate chip-select driver");
         return false;
     }
 
     driver_ = new MFRC522DriverSPI(
-        *chipSelect_, *spiBus, SPISettings(RC522_SPI_HZ, MSBFIRST, SPI_MODE0));
+        *chipSelect_, nfcSpiBus(), SPISettings(RC522_SPI_HZ, MSBFIRST, SPI_MODE0));
     if (!driver_) {
         Serial.println("RC522: failed to allocate SPI driver");
         releaseReader();
@@ -186,9 +170,9 @@ bool HardwareNFCConnectionRC522::hardwareReset() {
         return false;
     }
 
-    digitalWrite(pinRst_, LOW);
+    digitalWrite(pins_.rst, LOW);
     delay(5);
-    digitalWrite(pinRst_, HIGH);
+    digitalWrite(pins_.rst, HIGH);
     delay(50);
     if (!reader_->PCD_Init()) return false;
 

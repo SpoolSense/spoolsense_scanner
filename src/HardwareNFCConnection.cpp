@@ -1,5 +1,4 @@
 #include "HardwareNFCConnection.h"
-#include "ConfigurationManager.h"
 #include "LogBuffer.h"
 #include <Arduino.h>
 #include <cstring>
@@ -46,6 +45,12 @@ static void pn5180TimeoutToLogBuffer(const char* phase) {
 HardwareNFCConnection::HardwareNFCConnection() {
     memset(currentUid_, 0, sizeof(currentUid_));
     memset(&hal_, 0, sizeof(hal_));
+}
+
+HardwareNFCConnection::HardwareNFCConnection(const NfcReaderPins& pins)
+    : HardwareNFCConnection() {
+    pins_ = pins;
+    explicitPins_ = true;
 }
 
 HardwareNFCConnection::~HardwareNFCConnection() {
@@ -107,57 +112,41 @@ void HardwareNFCConnection::getReaderInfo(char* buf, size_t len) const {
 }
 
 bool HardwareNFCConnection::begin() {
-    // Configure additional input pins for future use
-    // Shared-SPI boards use explicit -1 sentinels for signals that are not
-    // connected, preserving scarce GPIOs for the TFT control lines.
-    if (PIN_PN5180_IRQ >= 0) pinMode(PIN_PN5180_IRQ, INPUT);
-    if (PIN_PN5180_GPIO >= 0) pinMode(PIN_PN5180_GPIO, INPUT);
-    if (PIN_PN5180_AUX >= 0) pinMode(PIN_PN5180_AUX, INPUT);
+    if (!explicitPins_ && !prepareDefaultNfcReader(NfcReaderType::PN5180, pins_)) return false;
 
-    // Runtime pin overrides (#201): board defaults unless remapped in config
-    {
-        auto& cfg = ConfigurationManager::getInstance();
-        pinRst_  = cfg.getNfcPin(NfcPinId::Rst);
-        pinNss_  = cfg.getNfcPin(NfcPinId::Nss);
-        pinBusy_ = cfg.getNfcPin(NfcPinId::Busy);
-        pinSck_  = cfg.getNfcPin(NfcPinId::Sck);
-        pinMosi_ = cfg.getNfcPin(NfcPinId::Mosi);
-        pinMiso_ = cfg.getNfcPin(NfcPinId::Miso);
-    }
-
-    nfc_ = new PN5180ISO15693(pinNss_, pinBusy_, pinRst_,
-                               pinSck_, pinMiso_, pinMosi_);
-    iso14443a_ = new PN5180ISO14443(pinNss_, pinBusy_, pinRst_,
-                                    pinSck_, pinMiso_, pinMosi_);
+    nfc_ = new PN5180ISO15693(pins_.nss, pins_.busy, pins_.rst,
+                               pins_.sck, pins_.miso, pins_.mosi);
+    iso14443a_ = new PN5180ISO14443(pins_.nss, pins_.busy, pins_.rst,
+                                    pins_.sck, pins_.miso, pins_.mosi);
 
     // Boot lines go through LogBuffer (Serial + web /logs ring) so a reader
     // that dies in the field can be diagnosed without a USB cable (#293).
     auto& logBuf = LogBuffer::getInstance();
     logBuf.logPrintf("HardwareNFCConnection: Starting PN5180...\n");
     logBuf.logPrintf("HardwareNFCConnection: Pins — NSS=%d BUSY=%d RST=%d SCK=%d MISO=%d MOSI=%d\n",
-                  pinNss_, pinBusy_, pinRst_,
-                  pinSck_, pinMiso_, pinMosi_);
+                  pins_.nss, pins_.busy, pins_.rst,
+                  pins_.sck, pins_.miso, pins_.mosi);
     // Bench diagnostics: confirms whether a PN5180_SPI_HZ build-flag override
     // reached this image. "Requested" because Arduino-ESP32 derives a hardware
     // divider from this — e.g. 7 MHz actually runs at ~6.67 MHz on the wire.
     logBuf.logPrintf("HardwareNFCConnection: PN5180 requested SPI clock %lu Hz\n",
                   (unsigned long)PN5180_SPI_HZ);
     PN5180::setTimeoutLogSink(pn5180TimeoutToLogBuffer);
-    nfc_->begin();
-    iso14443a_->begin();
+    // Both protocol adapters address the same physical reader.
+    nfc_->beginControlPins();
     logBuf.logPrintf("HardwareNFCConnection: SPI begin done, resetting...\n");
-    logBuf.logPrintf("HardwareNFCConnection: BUSY pin=%d before reset\n", digitalRead(pinBusy_));
+    logBuf.logPrintf("HardwareNFCConnection: BUSY pin=%d before reset\n", digitalRead(pins_.busy));
 
     // Manual reset with timeout: PN5180::reset() library call has no timeout, blocking on hung chips
-    digitalWrite(pinRst_, LOW);
+    digitalWrite(pins_.rst, LOW);
     delay(10);
-    digitalWrite(pinRst_, HIGH);
+    digitalWrite(pins_.rst, HIGH);
     logBuf.logPrintf("HardwareNFCConnection: RST pin released, waiting for boot...\n");
 
     // BUSY signal indicates RF subsystem boot state; timeout detects dead/unreliable chips
     unsigned long start = millis();
     bool busyLow = true;
-    while (digitalRead(pinBusy_) == HIGH) {
+    while (digitalRead(pins_.busy) == HIGH) {
         if (millis() - start > 2000) {
             logBuf.logPrintf("HardwareNFCConnection: TIMEOUT waiting for BUSY LOW after reset!\n");
             busyLow = false;
@@ -231,14 +220,14 @@ bool HardwareNFCConnection::hardwareReset() {
     Serial.println("HardwareNFC: hardwareReset() - toggling RST pin");
 
     // Toggle RST pin to force full hardware reset
-    digitalWrite(pinRst_, LOW);
+    digitalWrite(pins_.rst, LOW);
     delay(10);
-    digitalWrite(pinRst_, HIGH);
+    digitalWrite(pins_.rst, HIGH);
     PN5180::clearBusWedged();  // fresh chip — release the fail-fast latch
 
     // Wait for BUSY to go LOW with timeout
     unsigned long start = millis();
-    while (digitalRead(pinBusy_) == HIGH) {
+    while (digitalRead(pins_.busy) == HIGH) {
         if (millis() - start > 2000) {
             Serial.println("HardwareNFC: hardwareReset TIMEOUT waiting for BUSY LOW");
             return false;

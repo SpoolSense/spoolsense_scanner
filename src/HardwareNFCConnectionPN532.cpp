@@ -1,5 +1,4 @@
 #include "HardwareNFCConnectionPN532.h"
-#include "ConfigurationManager.h"
 #include "openprinttag_adafruit_pn532.h"
 #include "BoardPins.h"
 #include "SharedSPIBus.h"
@@ -22,31 +21,18 @@ HardwareNFCConnectionPN532::HardwareNFCConnectionPN532() {
     memset(currentUid_, 0, sizeof(currentUid_));
 }
 
+HardwareNFCConnectionPN532::HardwareNFCConnectionPN532(const NfcReaderPins& pins)
+    : HardwareNFCConnectionPN532() {
+    pins_ = pins;
+    explicitPins_ = true;
+}
+
 HardwareNFCConnectionPN532::~HardwareNFCConnectionPN532() {
     delete pn532_;
 }
 
 bool HardwareNFCConnectionPN532::begin() {
-    // Runtime pin overrides (#201): PN532 shares the NFC pin slots (SS=NSS; BUSY unused).
-    // BOARD_SHARED_SPI injects the same global bus used by the TFT.
-    {
-        auto& cfg = ConfigurationManager::getInstance();
-        pinRst_ = cfg.getNfcPin(NfcPinId::Rst);
-        pinSs_  = cfg.getNfcPin(NfcPinId::Nss);
-        pinSck_ = cfg.getNfcPin(NfcPinId::Sck);
-        pinMosi_ = cfg.getNfcPin(NfcPinId::Mosi);
-        pinMiso_ = cfg.getNfcPin(NfcPinId::Miso);
-    }
-#if defined(BOARD_SHARED_SPI)
-    if (!SharedSPIBus::begin(pinSck_, pinMiso_, pinMosi_, pinSs_, PIN_TFT_CS)) {
-        Serial.println("PN532: shared SPI initialization failed");
-        return false;
-    }
-    SPIClass* spiBus = &SharedSPIBus::bus();
-#else
-    SPI.begin(pinSck_, pinMiso_, pinMosi_, pinSs_);
-    SPIClass* spiBus = &SPI;
-#endif
+    if (!explicitPins_ && !prepareDefaultNfcReader(NfcReaderType::PN532, pins_)) return false;
 
     SharedSPIBus::Guard spiGuard;
     if (!spiGuard) {
@@ -54,7 +40,7 @@ bool HardwareNFCConnectionPN532::begin() {
         return false;
     }
 
-    pn532_ = new Adafruit_PN532(pinSs_, spiBus);
+    pn532_ = new Adafruit_PN532(pins_.nss, &SPI);
     if (!pn532_) {
         Serial.println("PN532: Failed to allocate");
         return false;
@@ -116,10 +102,10 @@ bool HardwareNFCConnectionPN532::hardwareReset() {
     }
 
     // Toggle RST pin for hardware reset: forces state machine reboot
-    pinMode(pinRst_, OUTPUT);
-    digitalWrite(pinRst_, LOW);
+    pinMode(pins_.rst, OUTPUT);
+    digitalWrite(pins_.rst, LOW);
     delay(10);
-    digitalWrite(pinRst_, HIGH);
+    digitalWrite(pins_.rst, HIGH);
     delay(50);  // PN532 boot time before first SPI command
 
     if (pn532_) {

@@ -37,6 +37,10 @@
   static SPIClass pn5180_spi(PN5180_SPI_BUS);
 #endif
 
+SPIClass& nfcSpiBus() {
+  return pn5180_spi;
+}
+
 class PN5180SPITransaction {
 public:
   PN5180SPITransaction(SPIClass& spi, const SPISettings& settings)
@@ -93,13 +97,16 @@ PN5180::PN5180(uint8_t SSpin, uint8_t BUSYpin, uint8_t RSTpin,
   PN5180_SPI_SETTINGS = SPISettings(PN5180_SPI_HZ, MSBFIRST, SPI_MODE0);
 }
 
-void PN5180::begin() {
-  pinMode(PN5180_NSS, OUTPUT);
+void PN5180::beginControlPins() {
   pinMode(PN5180_BUSY, INPUT);
   pinMode(PN5180_RST, OUTPUT);
-
-  digitalWrite(PN5180_NSS, HIGH); // disable
   digitalWrite(PN5180_RST, HIGH); // no reset
+}
+
+void PN5180::begin() {
+  pinMode(PN5180_NSS, OUTPUT);
+  digitalWrite(PN5180_NSS, HIGH); // disable
+  beginControlPins();
 
 #if defined(BOARD_SHARED_SPI)
   if (!SharedSPIBus::begin(PN5180_SCK, PN5180_MISO, PN5180_MOSI,

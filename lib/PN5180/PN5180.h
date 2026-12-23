@@ -140,6 +140,8 @@ public:
          int8_t SCKpin = -1, int8_t MISOpin = -1, int8_t MOSIpin = -1);
 
   void begin();
+  // Initialize only BUSY and RST when the caller already prepared SPI and NSS.
+  void beginControlPins();
   void end();
 
   /*
